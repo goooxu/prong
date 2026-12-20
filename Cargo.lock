@@ -6377,21 +6377,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "xai-grok-active-sessions"
-version = "0.1.0"
-dependencies = [
- "agent-client-protocol",
- "chrono",
- "libc",
- "serde",
- "serde_json",
- "tempfile",
- "tracing",
- "windows",
- "xai-grok-config",
-]
-
-[[package]]
 name = "xai-grok-agent"
 version = "0.1.0"
 dependencies = [
@@ -6901,7 +6886,6 @@ dependencies = [
  "xai-dirs",
  "xai-fast-worktree",
  "xai-file-utils",
- "xai-grok-active-sessions",
  "xai-grok-agent",
  "xai-grok-announcements",
  "xai-grok-cloud-config",
