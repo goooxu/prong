@@ -993,14 +993,6 @@ pub(crate) async fn persist_setting(
         format!("persist_setting({key}) expected {expected}, got {got:?}")
     }
     match key {
-        "compact_mode" => {
-            let SettingValue::Bool(b) = value else {
-                return Err(kind_mismatch("compact_mode", "Bool", &value));
-            };
-            xai_grok_shell::util::config::set_compact_mode(b)
-                .await
-                .map_err(|e| e.to_string())
-        }
         "trace_upload" => {
             let SettingValue::Bool(b) = value else {
                 return Err(kind_mismatch("trace_upload", "Bool", &value));
@@ -1368,27 +1360,11 @@ pub(crate) async fn persist_setting(
                 .await
                 .map_err(|e| e.to_string())
         }
-        "max_thoughts_width" => {
-            let SettingValue::Int(i) = value else {
-                return Err(kind_mismatch("max_thoughts_width", "Int", &value));
-            };
-            xai_grok_shell::util::config::set_max_thoughts_width(i)
-                .await
-                .map_err(|e| e.to_string())
-        }
         "auto_update" => {
             let SettingValue::Bool(b) = value else {
                 return Err(kind_mismatch("auto_update", "Bool", &value));
             };
             xai_grok_shell::util::config::set_auto_update(b)
-                .await
-                .map_err(|e| e.to_string())
-        }
-        "fork_secondary_model" => {
-            let SettingValue::String(s) = value else {
-                return Err(kind_mismatch("fork_secondary_model", "String", &value));
-            };
-            xai_grok_shell::util::config::set_fork_secondary_model(s)
                 .await
                 .map_err(|e| e.to_string())
         }

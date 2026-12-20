@@ -514,10 +514,6 @@ pub enum Action {
     SetVoiceSttLanguage(String),
     /// Toggle timestamp display on messages.
     ToggleTimestamps,
-    /// Toggle compact mode (reduce user message padding).
-    ToggleCompactMode,
-    /// Set compact mode (reduce user message padding).
-    SetCompactMode(bool),
     /// Set timestamp display on messages.
     SetTimestamps(bool),
     /// Set timeline sidebar visibility (per-turn tick rail).
@@ -562,15 +558,6 @@ pub enum Action {
     /// Clear the persisted default model (`cfg.models.default = None`).
     /// Active session's model is unchanged; next session resolves via the shell's default-resolution chain.
     ClearDefaultModel,
-    /// Commit the max-thoughts-width (column budget for the thoughts panel).
-    /// Payload is `i64`; clamped to `u16` at the shell helper boundary.
-    SetMaxThoughtsWidth(i64),
-    /// Commit the fork-secondary model. Typed `ModelId` payload, persisted to `[ui].fork_secondary_model`.
-    /// Rebroadcast via `ConfigUpdate::Ui` so running agents pick up the change.
-    SetForkSecondaryModel(acp::ModelId),
-    /// Clear the persisted fork-secondary model, restoring the built-in default.
-    /// Active agent keeps its value; next fork uses the default.
-    ClearForkSecondaryModel,
     /// Commit the `auto_update` preference. Persisted to `[cli].auto_update`.
     /// Restart-required: auto-update check fires once at startup.
     SetAutoUpdate(bool),

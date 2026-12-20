@@ -6,21 +6,11 @@ use xai_grok_status_line::StatusLineConfig;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UiConfig {
-    pub max_thoughts_width: u16,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub theme: Option<String>,
-    /// Model ID to use for the secondary agent when forking.
-    /// Defaults to the main default model (from default_models.json).
-    pub fork_secondary_model: String,
-    /// Read by `util::config`, declared here for `serde_ignored`.
-    #[serde(default)]
-    pub yolo: bool,
     /// UI theme alias. Read by `util::config`, declared here for `serde_ignored`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ui_theme: Option<String>,
-    /// Read by pager, declared here for `serde_ignored`.
-    #[serde(default)]
-    pub compact_mode: bool,
     /// Read by pager, declared here for `serde_ignored`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub simple_mode: Option<bool>,
@@ -218,8 +208,6 @@ impl ContextualHints {
     }
 }
 
-const DEFAULT_MAX_THOUGHTS_WIDTH: u16 = 120;
-
 fn deserialize_keep_text_selection<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -243,12 +231,8 @@ where
 impl Default for UiConfig {
     fn default() -> Self {
         Self {
-            max_thoughts_width: DEFAULT_MAX_THOUGHTS_WIDTH,
             theme: None,
-            fork_secondary_model: xai_grok_models::default_model().to_string(),
-            yolo: false,
             ui_theme: None,
-            compact_mode: false,
             simple_mode: None,
             permission_mode: None,
             approval_mode: None,

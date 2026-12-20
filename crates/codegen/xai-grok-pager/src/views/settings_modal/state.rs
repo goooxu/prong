@@ -911,7 +911,6 @@ fn build_rows(registry: &SettingsRegistry, visibility: RowVisibility) -> Vec<Row
 /// Construct the typed `Action::Set*` for a Bool setting.
 pub(super) fn action_for_bool(key: SettingKey, new: bool) -> Option<Action> {
     match key {
-        "compact_mode" => Some(Action::SetCompactMode(new)),
         "show_timestamps" => Some(Action::SetTimestamps(new)),
         "show_timeline" => Some(Action::SetTimeline(new)),
         "simple_mode" => Some(Action::SetSimpleMode(new)),
@@ -1040,15 +1039,6 @@ pub(super) fn action_for_string(
                     .map(Action::SetDefaultModel)
             }
         }
-        "fork_secondary_model" => {
-            if value.is_empty() {
-                Some(Action::ClearForkSecondaryModel)
-            } else {
-                snapshot
-                    .resolve_model_name(&value)
-                    .map(Action::SetForkSecondaryModel)
-            }
-        }
 
         _ => {
             let _ = value;
@@ -1061,7 +1051,6 @@ pub(super) fn action_for_string(
 /// Construct `Action::Set*` commit variant for an Int setting.
 pub(super) fn action_for_int(key: SettingKey, value: i64) -> Option<Action> {
     match key {
-        "max_thoughts_width" => Some(Action::SetMaxThoughtsWidth(value)),
         "scroll_speed" => Some(Action::SetScrollSpeed(value)),
         "scroll_lines" => Some(Action::SetScrollLines(value)),
         _ => None,

@@ -76,11 +76,6 @@ pub async fn follow_up_steer_enabled() -> bool {
     enabled
 }
 
-/// Persist `[ui].compact_mode` via `update_config`.
-pub async fn set_compact_mode(value: bool) -> Result<()> {
-    update_config(|cfg| cfg.ui.compact_mode = value).await
-}
-
 /// Persist `[ui].show_timestamps` via `update_config`.
 /// `UiConfig::show_timestamps` is `Option<bool>` (pager-side `None` means "use default"), so we wrap.
 pub async fn set_show_timestamps(value: bool) -> Result<()> {
@@ -329,37 +324,6 @@ pub(super) fn write_feature_override(
         }
         Ok(())
     })
-}
-
-/// Persist `[ui].fork_secondary_model` via `update_config`. Caller must validate against the model catalog. Empty string restores the built-in default. A length over [`MAX_DEFAULT_MODEL_LEN`] returns `Err`.
-pub async fn set_fork_secondary_model(value: String) -> Result<()> {
-    if value.len() > MAX_DEFAULT_MODEL_LEN {
-        anyhow::bail!(
-            "fork_secondary_model name too long ({} > {} bytes)",
-            value.len(),
-            MAX_DEFAULT_MODEL_LEN
-        );
-    }
-    update_config(|cfg| {
-        cfg.ui.fork_secondary_model = if value.is_empty() {
-            crate::models::default_model().to_string()
-        } else {
-            value
-        };
-    })
-    .await
-}
-
-/// Bounds for [`set_max_thoughts_width`].
-/// They mirror the pager's registry consts; a CI test pins the agreement.
-const MAX_THOUGHTS_WIDTH_SHELL_MIN: i64 = 40;
-const MAX_THOUGHTS_WIDTH_SHELL_MAX: i64 = 500;
-
-/// Persist `[ui].max_thoughts_width` via `update_config`.
-/// Defensively clamps to `[40, 500]` at the shell boundary.
-pub async fn set_max_thoughts_width(value: i64) -> Result<()> {
-    let clamped = value.clamp(MAX_THOUGHTS_WIDTH_SHELL_MIN, MAX_THOUGHTS_WIDTH_SHELL_MAX) as u16;
-    update_config(|cfg| cfg.ui.max_thoughts_width = clamped).await
 }
 
 /// Persist `[ui].scroll_speed` via `update_config`.

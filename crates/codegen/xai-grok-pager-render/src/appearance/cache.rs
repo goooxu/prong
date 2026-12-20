@@ -570,7 +570,7 @@ pub fn set_render_mermaid(value: RenderMermaid) {
 
 /// Seed all caches from the live `UiConfig` at startup so subsequent `load*()` calls never hit disk on the render hot path.
 pub fn prime(ui: &UiConfig) {
-    set(ui.compact_mode);
+    set(COMPACT_DEFAULT);
     set_timestamps(ui.show_timestamps.unwrap_or(TIMESTAMPS_DEFAULT));
     set_show_timeline(ui.show_timeline_enabled());
     set_page_flip_on_send(ui.page_flip_on_send_enabled());

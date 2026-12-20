@@ -3,12 +3,12 @@
 use super::setters::{
     pr13_effective_default, set_ask_user_question_timeout_enabled_inner, set_auto_dark_theme_inner,
     set_auto_light_theme_inner, set_auto_update_inner, set_collapsed_edit_blocks_inner,
-    set_combine_queued_prompts_inner, set_compact_mode, set_compact_mode_inner,
+    set_combine_queued_prompts_inner,
     set_confirm_before_rewind_inner, set_contextual_hint_inner, set_default_model_inner,
     set_default_selected_permission_inner, set_display_refresh_auto_cadence_inner,
-    set_follow_up_behavior_inner, set_fork_secondary_model_inner, set_group_tool_verbs_inner,
+    set_follow_up_behavior_inner, set_group_tool_verbs_inner,
     set_invert_scroll_inner, set_keep_text_selection_inner,
-    set_max_thoughts_width_inner, set_multiline_mode, set_page_flip_on_send_inner,
+    set_multiline_mode, set_page_flip_on_send_inner,
     set_prompt_suggestions_inner, set_remember_tool_approvals_inner, set_render_mermaid_inner,
     set_respect_manual_folds_inner, set_screen_mode_inner, set_scroll_lines_inner,
     set_scroll_mode_inner, set_scroll_speed_inner, set_show_thinking_blocks_inner,
@@ -420,14 +420,6 @@ pub(in crate::app::dispatch) fn dispatch_toggle_multiline(app: &mut AppView) -> 
     set_multiline_mode(app, new)
 }
 
-/// Toggle compact mode (keybinding path).
-/// Delegates to the registry-driven `set_compact_mode` so the cache, modal snapshot, and `Effect::PersistSetting` all flow through one path.
-pub(in crate::app::dispatch) fn dispatch_toggle_compact_mode(app: &mut AppView) -> Vec<Effect> {
-    // Toggle the user value: `appearance.prompt.compact` is the derived render value, which auto-compact forces on short terminals regardless of it
-    let new = !app.current_ui.compact_mode;
-    set_compact_mode(app, new)
-}
-
 /// Toggle vim-style scrollback keybindings (`/vim-mode` slash command path).
 /// Off is the default: bare-letter and Shift+letter scrollback bindings (j/k/h/l/g/G/y/Y/o/O/r/x/e/E/L/H and the `i` FocusPrompt alt) are suppressed.
 /// Delegates to the registry-driven `set_vim_mode` so the cache, modal snapshot, toast, and `Effect::PersistSetting` all flow through one path.
@@ -645,7 +637,6 @@ pub(in crate::app::dispatch) fn action_for_reset(
 ) -> Option<Action> {
     use crate::settings::SettingValue;
     match (key, value) {
-        ("compact_mode", SettingValue::Bool(b)) => Some(Action::SetCompactMode(*b)),
         ("show_timestamps", SettingValue::Bool(b)) => Some(Action::SetTimestamps(*b)),
         ("show_timeline", SettingValue::Bool(b)) => Some(Action::SetTimeline(*b)),
         ("page_flip_on_send", SettingValue::Bool(b)) => Some(Action::SetPageFlipOnSend(*b)),
@@ -753,8 +744,6 @@ pub(in crate::app::dispatch) fn action_for_reset(
                 None
             }
         }
-        // max_thoughts_width: direct round-trip.
-        ("max_thoughts_width", SettingValue::Int(i)) => Some(Action::SetMaxThoughtsWidth(*i)),
         // coding_data_sharing: "opt-in" / "opt-out" map to bool; both arms are needed (registry default is "opt-out")
         ("coding_data_sharing", SettingValue::Enum("opt-in")) => {
             Some(Action::SetCodingDataSharing { opted_in: true })
@@ -784,20 +773,6 @@ pub(in crate::app::dispatch) fn action_for_reset(
         ("voice_stt_language", SettingValue::Enum(s)) => {
             Some(Action::SetVoiceSttLanguage((*s).to_string()))
         }
-        // fork_secondary_model: empty becomes Clear, non-empty is a skew guard
-        ("fork_secondary_model", SettingValue::String(s)) => {
-            if s.is_empty() {
-                Some(Action::ClearForkSecondaryModel)
-            } else {
-                tracing::error!(
-                    target: "settings",
-                    value = %s,
-                    "action_for_reset(fork_secondary_model) received non-empty default — \
-                     registry/dispatch skew (default should be empty string)",
-                );
-                None
-            }
-        }
 
         _ => None,
     }
@@ -819,7 +794,6 @@ pub(in crate::app::dispatch) fn apply_setting_rollback(
     use crate::settings::SettingValue;
     let mut companion_effects: Vec<Effect> = Vec::new();
     match (key, rollback_value) {
-        ("compact_mode", SettingValue::Bool(b)) => set_compact_mode_inner(app, *b),
         ("show_timestamps", SettingValue::Bool(b)) => set_timestamps_inner(app, *b),
         ("show_timeline", SettingValue::Bool(b)) => set_timeline_inner(app, *b),
         ("page_flip_on_send", SettingValue::Bool(b)) => set_page_flip_on_send_inner(app, *b),
@@ -989,8 +963,6 @@ pub(in crate::app::dispatch) fn apply_setting_rollback(
                 }
             }
         }
-        // max_thoughts_width: direct inner call.
-        ("max_thoughts_width", SettingValue::Int(i)) => set_max_thoughts_width_inner(app, *i),
         // scroll_speed: direct inner call (clamp handled by inner).
         ("scroll_speed", SettingValue::Int(i)) => set_scroll_speed_inner(app, *i as u8),
         // scroll_mode: restore the cache mirror to the canonical value.
@@ -1069,15 +1041,6 @@ pub(in crate::app::dispatch) fn apply_setting_rollback(
             } else {
                 set_auto_update_inner(app, *b);
             }
-        }
-        // fork_secondary_model: empty rollback restores baseline default.
-        ("fork_secondary_model", SettingValue::String(s)) => {
-            let restored = if s.is_empty() {
-                xai_grok_shell::models::default_model().to_string()
-            } else {
-                s.clone()
-            };
-            set_fork_secondary_model_inner(app, restored);
         }
 
         _ => {
