@@ -1059,32 +1059,6 @@ impl AgentView {
                     });
                 }
 
-                if let crossterm::event::Event::Key(key) = ev
-                    && key.kind == crossterm::event::KeyEventKind::Press
-                    && key.modifiers == crossterm::event::KeyModifiers::CONTROL
-                    && matches!(
-                        key.code,
-                        crossterm::event::KeyCode::Char('d') | crossterm::event::KeyCode::Char('D')
-                    )
-                {
-                    let target_idx = if entry_map.get(state.selected).and_then(|e| e.as_ref()).is_some() {
-                        state.selected
-                    } else if let Some(first_sel) = entry_map.iter().position(|e| e.is_some()) {
-                        state.selected = first_sel;
-                        first_sel
-                    } else {
-                        state.selected
-                    };
-                    *pending_delete =
-                        crate::views::session_picker::pending_delete_from_selection(
-                            target_idx,
-                            &entry_map,
-                            entries.as_deref(),
-                            content_results.as_deref(),
-                        );
-                    return InputOutcome::Changed;
-                }
-
                 let selected_before = state.selected;
                 let outcome = handle_picker_input(ev, state, entry_count, &config);
                 if pending_delete.is_some() && state.selected != selected_before {
