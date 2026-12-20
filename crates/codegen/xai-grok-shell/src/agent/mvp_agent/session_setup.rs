@@ -618,11 +618,6 @@ impl MvpAgent {
         };
         let session_model_id = model_id.clone();
         self.report_setup_phase(SessionSetupPhase::PersistenceInit);
-        if !is_chat_kind {
-            self.newly_created_grok_sessions
-                .borrow_mut()
-                .push(session_info.clone());
-        }
         let (persistence, root_identity) = if is_chat_kind {
             (crate::session::persistence::PersistenceHandle::noop(), None)
         } else {

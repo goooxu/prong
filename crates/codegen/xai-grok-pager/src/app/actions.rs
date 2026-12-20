@@ -2054,14 +2054,6 @@ pub enum Effect {
     },
     /// Clear the auth copy feedback after a delay if its generation is still current.
     ScheduleClearAuthCopyFeedback { generation: u64 },
-    /// Register the current session in the active-session registry
-    /// (`~/.grok/active_sessions.json`).
-    RegisterActiveSession {
-        session_id: acp::SessionId,
-        cwd: String,
-    },
-    /// Unregister a session from the active-sessions registry (clean exit).
-    UnregisterActiveSession { session_id: acp::SessionId },
     /// Quit the application.
     Quit,
     /// Toggle coding data sharing via ACP.

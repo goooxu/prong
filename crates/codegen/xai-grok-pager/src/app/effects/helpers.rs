@@ -1613,28 +1613,3 @@ pub(super) fn parse_auto_topup_response(
         Err(_) => AutoTopupFetch::Unchanged,
     }
 }
-/// A blocking flock on the shared, possibly-network `~/.grok` lock must never
-/// stall the event-loop thread (and would hang exit on `/quit`); the registry
-/// is best-effort, so skip on contention.
-pub(super) fn unregister_active_session_best_effort(session_id: &acp::SessionId) {
-    unregister_active_session_best_effort_in(
-        &xai_grok_shell::util::grok_home::grok_home(),
-        session_id,
-    );
-}
-pub(super) fn unregister_active_session_best_effort_in(
-    root: &Path,
-    session_id: &acp::SessionId,
-) {
-    match xai_grok_active_sessions::try_unregister_in(root, session_id) {
-        Ok(true) => {}
-        Ok(false) => {
-            tracing::debug!(
-            session_id = %session_id.0,
-            "Skipped active-session unregister under lock contention; \
-             pruned by the next register"
-        )
-        }
-        Err(e) => tracing::warn!(?e, "Failed to unregister active session"),
-    }
-}

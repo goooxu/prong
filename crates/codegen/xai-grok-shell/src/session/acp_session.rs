@@ -1393,7 +1393,10 @@ impl SessionActor {
 const PROMPT_CONTEXT_FILENAME: &str = "prompt_context.json";
 /// Persist the structured prompt context to `{session_dir}/prompt_context.json`.
 /// The saved JSON enables deterministic re-rendering and `grok prompt --json` inspection.
-fn save_prompt_context(session_info: &SessionInfo, prompt_context: &xai_grok_agent::PromptContext) {
+pub(crate) fn save_prompt_context(
+    session_info: &SessionInfo,
+    prompt_context: &xai_grok_agent::PromptContext,
+) {
     let dir = match crate::session::persistence::ensure_owner_only_session_dir(session_info) {
         Ok(dir) => dir,
         Err(e) => {
@@ -1417,7 +1420,10 @@ const SYSTEM_PROMPT_FILENAME: &str = "system_prompt.txt";
 /// Synchronously and atomically rewrite `{session_dir}/chat_history.jsonl`.
 /// `chat_state_handle.replace_conversation` persists the same content, but only after two async actor hops.
 /// Whichever atomic `rename` lands last wins and the content is identical, so the two writers can never produce a torn file.
-fn persist_chat_history_jsonl_sync(session_info: &SessionInfo, conversation: &[ConversationItem]) {
+pub(crate) fn persist_chat_history_jsonl_sync(
+    session_info: &SessionInfo,
+    conversation: &[ConversationItem],
+) {
     let dir = match crate::session::persistence::ensure_owner_only_session_dir(session_info) {
         Ok(dir) => dir,
         Err(e) => {
@@ -1449,7 +1455,7 @@ fn persist_chat_history_jsonl_sync(session_info: &SessionInfo, conversation: &[C
 /// Persist the exact rendered system prompt to `{session_dir}/system_prompt.txt`.
 /// Should match the first System entry in `chat_history.jsonl` modulo trailing newlines (`canonical_system_prompt_eq`).
 /// A trailing-newline-only difference is benign; this artifact is a convenience mirror, and the conversation head stays the source of truth.
-fn save_system_prompt(session_info: &SessionInfo, system_prompt: &str) {
+pub(crate) fn save_system_prompt(session_info: &SessionInfo, system_prompt: &str) {
     let dir = match crate::session::persistence::ensure_owner_only_session_dir(session_info) {
         Ok(dir) => dir,
         Err(e) => {

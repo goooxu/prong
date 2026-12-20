@@ -102,7 +102,7 @@ use super::status::{
     dispatch_show_context_info, dispatch_show_queue, dispatch_show_release_notes,
     dispatch_show_session_info, dispatch_show_tasks, dispatch_show_usage, set_coding_data_sharing,
 };
-use super::task_result::{dispatch_task_result, unregister_all_active_sessions};
+use super::task_result::dispatch_task_result;
 use super::transcript::{
     dispatch_copy_assistant_message, dispatch_copy_block_content, dispatch_copy_block_meta,
     dispatch_dump_input_log, dispatch_export_conversation, dispatch_open_block_viewer,
@@ -145,9 +145,7 @@ pub(in crate::app::dispatch) fn confirmed_quit(app: &mut AppView) -> Vec<Effect>
     if let Some(tx) = &app.voice_cmd_tx {
         let _ = tx.try_send(xai_grok_voice::VoiceCommand::Shutdown);
     }
-    let mut effects = unregister_all_active_sessions(app);
-    effects.push(Effect::Quit);
-    effects
+    vec![Effect::Quit]
 }
 /// Every action enters here, including the nested dispatches a slash command or task result issues.
 /// Only the outermost call shows the image notices the whole tree queued, so a nested action's own
@@ -166,10 +164,8 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
     let effects = match action {
         Action::Quit | Action::QuitConfirmed => confirmed_quit(app),
         Action::QuitForUpdate => {
-            let mut effects = unregister_all_active_sessions(app);
             app.quit_for_update = true;
-            effects.push(Effect::Quit);
-            effects
+            vec![Effect::Quit]
         }
         Action::ResumeForeignSession => {
             let Some(hint) = app.take_foreign_resume_hint() else {
@@ -204,9 +200,7 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
                     session_id,
                 });
             }
-            let mut effects = unregister_all_active_sessions(app);
-            effects.push(Effect::Quit);
-            effects
+            vec![Effect::Quit]
         }
         Action::NewSession => dispatch_new_session(app),
         Action::LeaveHome => leave_welcome_for_session(app),

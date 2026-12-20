@@ -130,21 +130,6 @@ pub(crate) fn execute(
     let mut meta = EffectMeta::default();
     let effect_is_send_now = matches!(effect, Effect::SendPromptNow { .. });
     match effect {
-        Effect::RegisterActiveSession { session_id, cwd } => {
-            crate::app::signal_handler::set_current_session_id(Some(session_id.clone()));
-            if let Err(e) = xai_grok_active_sessions::register(xai_grok_active_sessions::ActiveSession {
-                session_id,
-                pid: std::process::id(),
-                cwd,
-                opened_at: chrono::Utc::now(),
-            }) {
-                tracing::warn!(?e, "Failed to register active session");
-            }
-        }
-        Effect::UnregisterActiveSession { session_id } => {
-            crate::app::signal_handler::clear_current_session_id_if(&session_id);
-            unregister_active_session_best_effort(&session_id);
-        }
         Effect::Quit => {
             ulog::info("pager quit", None, None);
             return (true, meta);
