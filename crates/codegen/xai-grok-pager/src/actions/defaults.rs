@@ -734,21 +734,6 @@ pub(super) fn default_actions(
         },
         // ── Agent ────────────────────────────────────────────────────
         ActionDef {
-            id: ActionId::ToggleYolo,
-            label: "yolo",
-            description: "Toggle always-approve",
-            default_key: key!('o', CONTROL),
-            alt_keys: vec![],
-            category: Category::Session,
-            context: When::AgentScreen,
-            hint_priority: None,
-            hint_key_display: None,
-            requires_confirmation: false,
-            long_help: Some(
-                "Turns auto-approve (YOLO) on or off for this session.\nWhile on, the agent runs every tool call (edits, shell, deletes) with no per-action confirmation.\nSame state as the Shift+Tab cycle's Always-Approve; use with care.",
-            ),
-        },
-        ActionDef {
             id: ActionId::NewSession,
             label: "new",
             description: "New session",

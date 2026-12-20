@@ -74,7 +74,6 @@ pub enum ActionId {
     // Agent
     NextModel,
     CancelTurn,
-    ToggleYolo,
     ToggleMultiline,
 
     // Focus

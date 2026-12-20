@@ -595,10 +595,6 @@ impl AgentView {
                     } else if let Some(outcome) = self.try_send_now_queued_from_prompt() {
                         return outcome;
                     }
-                    if registry.matches_id(ActionId::ToggleYolo, key) {
-                        return self
-                            .handle_agent_action_with_registry(ActionId::ToggleYolo, registry);
-                    }
                     return InputOutcome::Changed;
                 }
                 ActionId::ToggleMultiline => {

@@ -471,11 +471,6 @@ pub(crate) fn default_palette_entries(
             command: PaletteCommand::SlashCommand("/effort ".into()),
         },
         PaletteEntry {
-            label: "Always Approve Mode".into(),
-            shortcut: "/always-approve".into(),
-            command: PaletteCommand::SlashCommand("/always-approve".into()),
-        },
-        PaletteEntry {
             label: "Multiline Input".into(),
             shortcut: "/multiline".into(),
             command: PaletteCommand::SlashCommand("/multiline".into()),

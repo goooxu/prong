@@ -1949,7 +1949,6 @@ fn resolve_action(action_id: Option<ActionId>) -> Option<InputOutcome> {
         | ActionId::CommandPalette
         | ActionId::ModelPicker => return None,
         ActionId::DumpInputLog => return None,
-        ActionId::ToggleYolo => return None,
         ActionId::ToggleMultiline => return None,
         ActionId::InterjectPrompt => return None,
         ActionId::StashPrompt => return None,

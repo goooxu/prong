@@ -962,12 +962,12 @@ pub async fn run(
         .as_ref()
         .and_then(|s| s.permission_mode.as_deref());
     let launch_yolo = xai_grok_shell::util::config::effective_yolo_for_launch(
-        args.yolo,
+        false,
         args.permission_mode_flag.as_deref(),
         remote_permission_mode,
     );
     let launch_auto = xai_grok_shell::util::config::effective_auto_for_launch(
-        args.yolo,
+        false,
         args.permission_mode_flag.as_deref(),
         remote_permission_mode,
         xai_grok_shell::util::config::default_interactive_permission_mode(),
