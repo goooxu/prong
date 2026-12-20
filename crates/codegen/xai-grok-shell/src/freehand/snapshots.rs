@@ -79,6 +79,23 @@ impl WorkspaceSnapshots {
         Self::with_store_root(session_dir, workdir, &freehand_snapshots_root())
     }
 
+    /// Construct a permanently disabled snapshot tracker (used by ephemeral subagents so they
+    /// never take redundant git snapshots or contend on the parent session's snapshot lock).
+    pub fn disabled(session_dir: &Path, workdir: &Path, reason: impl Into<String>) -> Self {
+        let canon = dunce::canonicalize(workdir).unwrap_or_else(|_| workdir.to_path_buf());
+        Self {
+            git_dir: session_dir.join("snapshots.git"),
+            index_path: session_dir.join("snapshots.json"),
+            owner_id: session_dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_string(),
+            workdir: canon,
+            disabled_reason: Some(reason.into()),
+        }
+    }
+
     pub fn with_store_root(session_dir: &Path, workdir: &Path, store_root: &Path) -> Self {
         let canon = dunce::canonicalize(workdir).unwrap_or_else(|_| workdir.to_path_buf());
         let own = session_dir.join("snapshots.git");

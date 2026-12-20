@@ -862,7 +862,8 @@ impl ChildRunner for ProngChildRunner {
                     }
                 };
 
-            if let Ok(toolkit) = ProngToolkit::new(ProngToolkitOptions {
+            child_agent.disable_snapshots("subagent");
+            let toolkit = match ProngToolkit::new(ProngToolkitOptions {
                 session_id: acp::SessionId::new(child_sid.clone()),
                 cwd: cwd.clone(),
                 session_dir: session_dir.clone(),
@@ -877,8 +878,29 @@ impl ChildRunner for ProngChildRunner {
             })
             .await
             {
-                child_agent.attach_prong_toolkit(toolkit);
-            }
+                Ok(tk) => tk,
+                Err(err) => {
+                    let _ = std::fs::remove_dir_all(&session_dir);
+                    return ChildRunOutput {
+                        result: SubagentResult {
+                            success: false,
+                            output: Arc::from(""),
+                            error: Some(format!(
+                                "failed initializing subagent toolkit/security review: {err}"
+                            )),
+                            cancelled: false,
+                            subagent_id,
+                            child_session_id: child_sid,
+                            subagent_type,
+                            duration_ms: started.elapsed().as_millis() as u64,
+                            ..Default::default()
+                        },
+                        completion_data: (),
+                        snapshot_ref: None,
+                    };
+                }
+            };
+            child_agent.attach_prong_toolkit(toolkit);
 
             let prompt = req.request.prompt.clone();
             match child_agent

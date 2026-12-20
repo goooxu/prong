@@ -1618,6 +1618,12 @@ struct DeferredSessionInit {
     initial_conversation: Option<Vec<ConversationItem>>,
     pending_git_head: Option<(Option<String>, Option<String>)>,
     pending_signals: Option<SessionSignals>,
+    pending_current_model: Option<(
+        acp::ModelId,
+        PersistedAgent,
+        Option<Option<ReasoningEffort>>,
+        Option<Option<std::num::NonZeroU64>>,
+    )>,
 }
 
 fn conversation_has_real_turns(items: &[ConversationItem]) -> bool {
@@ -2167,6 +2173,17 @@ impl SessionPersistence {
         if let Some(signals) = init.pending_signals {
             let _ = self.storage.write_signals(&self.info, &signals).await;
         }
+        if let Some((model_id, agent, reasoning_effort, context_window)) =
+            init.pending_current_model
+        {
+            self.dispatch_message(PersistenceMsg::CurrentModel {
+                model_id,
+                agent,
+                reasoning_effort,
+                context_window,
+            })
+            .await;
+        }
         Ok(())
     }
 
@@ -2219,9 +2236,16 @@ impl SessionPersistence {
                         }
                         continue;
                     }
-                    PersistenceMsg::CurrentModel { model_id, .. } => {
+                    PersistenceMsg::CurrentModel {
+                        model_id,
+                        agent,
+                        reasoning_effort,
+                        context_window,
+                    } => {
                         if let Some(ref mut init) = self.deferred_init {
-                            init.model_id = model_id;
+                            init.model_id = model_id.clone();
+                            init.pending_current_model =
+                                Some((model_id, agent, reasoning_effort, context_window));
                         }
                         continue;
                     }
@@ -3102,6 +3126,7 @@ pub(crate) async fn new(
         initial_conversation: None,
         pending_git_head: None,
         pending_signals: None,
+        pending_current_model: None,
     };
     let storage: Arc<dyn StorageAdapter> = Arc::new(storage);
     let _ = (storage_mode, auth_manager);
