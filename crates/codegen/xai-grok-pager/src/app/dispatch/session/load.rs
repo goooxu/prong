@@ -415,6 +415,10 @@ pub(in crate::app::dispatch) fn dispatch_pick_session(
     if chat_kind {
         return dispatch_load_session(app, session_id, None, true);
     }
+    if crate::minimal_api::is_freehand_session_mode() {
+        let session_cwd = (!cwd.is_empty()).then(|| std::path::PathBuf::from(&cwd));
+        return dispatch_load_session(app, session_id, session_cwd, false);
+    }
     let local_cwd = app.cwd.to_string_lossy().to_string();
     if xai_grok_shell::session::resolve_local_session(&session_id, &local_cwd).is_some() {
         return dispatch_load_session(app, session_id, None, false);
@@ -1047,6 +1051,10 @@ pub(in crate::app::dispatch) fn dispatch_pick_content_session(
     invalidate_picker_fetch_on_dismiss(app);
     if chat_kind {
         return dispatch_load_session(app, session_id, None, true);
+    }
+    if crate::minimal_api::is_freehand_session_mode() {
+        let session_cwd = (!cwd.is_empty()).then(|| std::path::PathBuf::from(&cwd));
+        return dispatch_load_session(app, session_id, session_cwd, false);
     }
     let local_cwd = app.cwd.to_string_lossy().to_string();
     if xai_grok_shell::session::resolve_local_session(&session_id, &local_cwd).is_some() {
