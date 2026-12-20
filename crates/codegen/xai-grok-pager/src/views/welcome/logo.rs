@@ -153,11 +153,18 @@ struct ProngLogoPalette {
     nose: Color,
 }
 
-/// Brand palette mirroring `assets/icon.svg` (sky-blue → teal → emerald lyre horns,
-/// slate swept-back ears, dual-facet origami head, and teal muzzle accent),
-/// adapted for dark RGB, light RGB (`GrokDay`), polarity-safe `terminal_native`,
-/// and ANSI-16 (`ColorLevel::Basic`) terminals.
-fn prong_palette(kind: ThemeKind, level: ColorLevel, terminal_native: bool) -> ProngLogoPalette {
+/// Brand palettes per session mode, adapted for dark RGB, light RGB (`GrokDay`),
+/// polarity-safe `terminal_native`, ANSI-16 (`ColorLevel::Basic`), and `NO_COLOR`:
+/// - Default `prong`: Sky-blue → Teal → Emerald (mirrors `assets/icon.svg`)
+/// - `--grok`:        Amber → Orange → Coral
+/// - `--freehand`:    Violet → Indigo → Orchid
+fn prong_palette(
+    mode: xai_grok_shell::freehand::SessionMode,
+    kind: ThemeKind,
+    level: ColorLevel,
+    terminal_native: bool,
+) -> ProngLogoPalette {
+    use xai_grok_shell::freehand::SessionMode;
     match level {
         ColorLevel::None => ProngLogoPalette {
             horn_top: Color::Reset,
@@ -169,62 +176,161 @@ fn prong_palette(kind: ThemeKind, level: ColorLevel, terminal_native: bool) -> P
             face_right: Color::Reset,
             nose: Color::Reset,
         },
-        ColorLevel::Basic => ProngLogoPalette {
-            horn_top: Color::LightBlue,
-            horn_mid: Color::Cyan,
-            horn_bot: Color::Green,
-            ear_left: Color::DarkGray,
-            ear_right: Color::DarkGray,
-            face_left: Color::Reset,
-            face_right: Color::DarkGray,
-            nose: Color::Cyan,
+        ColorLevel::Basic => match mode {
+            SessionMode::Prong => ProngLogoPalette {
+                horn_top: Color::LightBlue,
+                horn_mid: Color::Cyan,
+                horn_bot: Color::Green,
+                ear_left: Color::DarkGray,
+                ear_right: Color::DarkGray,
+                face_left: Color::Reset,
+                face_right: Color::DarkGray,
+                nose: Color::Cyan,
+            },
+            SessionMode::Grok => ProngLogoPalette {
+                horn_top: Color::Yellow,
+                horn_mid: Color::LightRed,
+                horn_bot: Color::Red,
+                ear_left: Color::DarkGray,
+                ear_right: Color::DarkGray,
+                face_left: Color::Reset,
+                face_right: Color::DarkGray,
+                nose: Color::Yellow,
+            },
+            SessionMode::Freehand => ProngLogoPalette {
+                horn_top: Color::LightMagenta,
+                horn_mid: Color::Magenta,
+                horn_bot: Color::LightBlue,
+                ear_left: Color::DarkGray,
+                ear_right: Color::DarkGray,
+                face_left: Color::Reset,
+                face_right: Color::DarkGray,
+                nose: Color::LightMagenta,
+            },
         },
         ColorLevel::Ansi256 | ColorLevel::TrueColor => {
-            if kind == ThemeKind::GrokDay {
-                ProngLogoPalette {
-                    horn_top: Color::Rgb(2, 132, 199),   // #0284C7 rich sky
-                    horn_mid: Color::Rgb(13, 148, 136),  // #0D9488 deep teal
-                    horn_bot: Color::Rgb(5, 150, 105),   // #059669 emerald
-                    ear_left: Color::Rgb(100, 116, 139), // #64748B slate
-                    ear_right: Color::Rgb(71, 85, 105),  // #475569 deep slate
-                    face_left: Color::Rgb(30, 41, 59),   // #1E293B charcoal
-                    face_right: Color::Rgb(71, 85, 105), // #475569 slate
-                    nose: Color::Rgb(13, 148, 136),      // #0D9488 deep teal
-                }
+            let (ear_left, ear_right, face_left, face_right) = if kind == ThemeKind::GrokDay {
+                (
+                    Color::Rgb(100, 116, 139), // #64748B slate
+                    Color::Rgb(71, 85, 105),   // #475569 deep slate
+                    Color::Rgb(30, 41, 59),    // #1E293B charcoal
+                    Color::Rgb(71, 85, 105),   // #475569 slate
+                )
             } else if terminal_native {
-                // Polarity-balanced mid-vivid tones readable on both dark and light terminal backgrounds
-                ProngLogoPalette {
-                    horn_top: Color::Rgb(14, 165, 233),  // #0EA5E9 vivid sky
-                    horn_mid: Color::Rgb(20, 184, 166),  // #14B8A6 vibrant teal
-                    horn_bot: Color::Rgb(16, 185, 129),  // #10B981 emerald
-                    ear_left: Color::Rgb(100, 116, 139), // #64748B slate
-                    ear_right: Color::Rgb(71, 85, 105),  // #475569 deep slate
-                    face_left: Color::Reset,             // native terminal fg (white on dark, black on light)
-                    face_right: Color::Rgb(148, 163, 184), // #94A3B8 cool silver
-                    nose: Color::Rgb(20, 184, 166),      // #14B8A6 vibrant teal
-                }
+                (
+                    Color::Rgb(100, 116, 139), // #64748B slate
+                    Color::Rgb(71, 85, 105),   // #475569 deep slate
+                    Color::Reset,              // native terminal fg
+                    Color::Rgb(148, 163, 184), // #94A3B8 cool silver
+                )
             } else {
-                ProngLogoPalette {
-                    horn_top: Color::Rgb(56, 189, 248),    // #38BDF8 sky blue
-                    horn_mid: Color::Rgb(45, 212, 191),    // #2DD4BF teal
-                    horn_bot: Color::Rgb(52, 211, 153),    // #34D399 emerald
-                    ear_left: Color::Rgb(100, 116, 139),   // #64748B slate
-                    ear_right: Color::Rgb(71, 85, 105),    // #475569 deep slate
-                    face_left: Color::Rgb(241, 245, 249),  // #F1F5F9 ivory white
-                    face_right: Color::Rgb(148, 163, 184), // #94A3B8 cool silver
-                    nose: Color::Rgb(45, 212, 191),        // #2DD4BF teal
+                (
+                    Color::Rgb(100, 116, 139), // #64748B slate
+                    Color::Rgb(71, 85, 105),   // #475569 deep slate
+                    Color::Rgb(241, 245, 249), // #F1F5F9 ivory white
+                    Color::Rgb(148, 163, 184), // #94A3B8 cool silver
+                )
+            };
+
+            let (horn_top, horn_mid, horn_bot, nose) = match mode {
+                // Default `prong`: Sky → Teal → Emerald (matches assets/icon.svg)
+                SessionMode::Prong => {
+                    if kind == ThemeKind::GrokDay {
+                        (
+                            Color::Rgb(2, 132, 199),  // #0284C7 rich sky
+                            Color::Rgb(13, 148, 136), // #0D9488 deep teal
+                            Color::Rgb(5, 150, 105),  // #059669 emerald
+                            Color::Rgb(13, 148, 136), // #0D9488 deep teal
+                        )
+                    } else if terminal_native {
+                        (
+                            Color::Rgb(14, 165, 233), // #0EA5E9 vivid sky
+                            Color::Rgb(20, 184, 166), // #14B8A6 vibrant teal
+                            Color::Rgb(16, 185, 129), // #10B981 emerald
+                            Color::Rgb(20, 184, 166), // #14B8A6 vibrant teal
+                        )
+                    } else {
+                        (
+                            Color::Rgb(56, 189, 248), // #38BDF8 sky blue
+                            Color::Rgb(45, 212, 191), // #2DD4BF teal
+                            Color::Rgb(52, 211, 153), // #34D399 emerald
+                            Color::Rgb(45, 212, 191), // #2DD4BF teal
+                        )
+                    }
                 }
+                // `--grok`: Amber → Orange → Coral
+                SessionMode::Grok => {
+                    if kind == ThemeKind::GrokDay {
+                        (
+                            Color::Rgb(217, 119, 6),  // #D97706 deep amber
+                            Color::Rgb(234, 88, 12),  // #EA580C rich orange
+                            Color::Rgb(225, 29, 72),  // #E11D48 deep coral
+                            Color::Rgb(234, 88, 12),  // #EA580C rich orange
+                        )
+                    } else if terminal_native {
+                        (
+                            Color::Rgb(245, 158, 11), // #F59E0B vivid amber
+                            Color::Rgb(249, 115, 22), // #F97316 vibrant orange
+                            Color::Rgb(244, 63, 94),  // #F43F5E rose-coral
+                            Color::Rgb(249, 115, 22), // #F97316 vibrant orange
+                        )
+                    } else {
+                        (
+                            Color::Rgb(251, 191, 36),  // #FBBF24 warm amber
+                            Color::Rgb(251, 146, 60),  // #FB923C bright orange
+                            Color::Rgb(251, 113, 133), // #FB7185 coral
+                            Color::Rgb(251, 146, 60),  // #FB923C bright orange
+                        )
+                    }
+                }
+                // `--freehand`: Violet → Indigo → Orchid
+                SessionMode::Freehand => {
+                    if kind == ThemeKind::GrokDay {
+                        (
+                            Color::Rgb(147, 51, 234), // #9333EA deep purple
+                            Color::Rgb(79, 70, 229),  // #4F46E5 deep indigo
+                            Color::Rgb(192, 38, 211), // #C026D3 rich fuchsia
+                            Color::Rgb(147, 51, 234), // #9333EA deep purple
+                        )
+                    } else if terminal_native {
+                        (
+                            Color::Rgb(168, 85, 247), // #A855F7 vivid violet
+                            Color::Rgb(99, 102, 241), // #6366F1 vibrant indigo
+                            Color::Rgb(217, 70, 239), // #D946EF bright orchid
+                            Color::Rgb(168, 85, 247), // #A855F7 vivid violet
+                        )
+                    } else {
+                        (
+                            Color::Rgb(192, 132, 252), // #C084FC soft violet
+                            Color::Rgb(129, 140, 248), // #818CF8 soft indigo
+                            Color::Rgb(232, 121, 249), // #E879F9 luminous orchid
+                            Color::Rgb(192, 132, 252), // #C084FC soft violet
+                        )
+                    }
+                }
+            };
+
+            ProngLogoPalette {
+                horn_top,
+                horn_mid,
+                horn_bot,
+                ear_left,
+                ear_right,
+                face_left,
+                face_right,
+                nose,
             }
         }
     }
 }
 
-/// Primary brand accent color for the `Prong` title in the welcome card.
+/// Primary brand accent color for the `Prong` title in the welcome card (tracks active session mode).
 pub fn brand_accent_color() -> Color {
+    let mode = xai_grok_shell::freehand::effective_session_mode_fast(None);
     let level = detect_terminal_level();
     let terminal_native = crate::theme::cache::terminal_native_locked();
     quantize_color(
-        prong_palette(Theme::current_kind(), level, terminal_native).nose,
+        prong_palette(mode, Theme::current_kind(), level, terminal_native).nose,
         level,
     )
 }
@@ -306,9 +412,10 @@ fn render_into(area: Rect, buf: &mut Buffer, theme: &Theme, logo: &str, animated
     let rows = row_count as f32;
     let cols = col_count as f32;
     let secs = if animated { anim_phase_secs() } else { 0.0 };
+    let mode = xai_grok_shell::freehand::effective_session_mode_fast(None);
     let level = detect_terminal_level();
     let terminal_native = crate::theme::cache::terminal_native_locked();
-    let palette = prong_palette(Theme::current_kind(), level, terminal_native);
+    let palette = prong_palette(mode, Theme::current_kind(), level, terminal_native);
     let hilite = theme.text_primary;
 
     let logo_lines: Vec<Line> = lines

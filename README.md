@@ -13,7 +13,7 @@
 - **Single display mode**: Scrollback-native Minimal terminal UI (inline startup, never clears prior terminal output) + headless mode (`-p` with `plain` / `json` / `streaming-json`)
 - **Default Prong mode + two upstream-compatible modes**: Plain `prong` (`~/.prong/sessions/`) combines FreeHand's transparent Bitter-Lesson runtime with Grok's 17 pure-local tools and full security review (`--allow`/`--deny` + Auto-review); `--grok` (`~/.grok/sessions/`) and `--freehand` (`~/.freehand/sessions/`) remain upstream-compatible — all sharing one binary, one Minimal TUI, one `~/.prong/config.toml`, and one native compaction engine (`xai-grok-compaction`)
 - **Single inference protocol**: OpenAI Responses API (`/v1/responses`), supporting `env_key`, dynamic `[auth_provider.<name>]` command credentials, and keyless custom `base_url` endpoints with SSE streaming and automatic non-streaming fallback
-- **Zero external service lock-in**: No telemetry/OTEL/Sentry, no OAuth/cloud sync, no SQLite/MCP/LSP/Worktree/GUI or compile-time Git library (`git2`/`gix`) dependencies, and no `protoc` required to build *(only `--freehand` optionally shells out to system `git` for `/rewind` snapshots)*
+- **Zero external service lock-in**: No telemetry/OTEL/Sentry, no OAuth/cloud sync, no SQLite/MCP/LSP/Worktree/GUI or compile-time Git library (`git2`/`gix`) dependencies, and no `protoc` required to build *(default `prong` and `--freehand` optionally shell out to system `git` for `/rewind` snapshots)*
 
 ## Quick install (Linux x86_64)
 
@@ -95,6 +95,7 @@ Plain `prong` launches the default **Prong mode** (`~/.prong/sessions/`). Pass `
 | **Tools** | 17 pure-local Grok tools (`read_file`, `search_replace`, `write`, `list_dir`, `grep`, `run_terminal_cmd`, background tasks, `monitor`, `task`/Subagents, `todo_write`, `update_goal`, `ask_user_question`) + concise ~300-word Bitter-Lesson prompt | Same 17 pure-local tools + full Grok prompt, Hooks, and Skills | Single `bash` tool + ~200-word minimal Bitter-Lesson prompt |
 | **Context management** | Model-editable `transcript.json` with SHA-256 detection, `.state/transcript.last_good.json` rollback, per-turn meter, manual `/compact` only (`xai-grok-compaction`) | Harness-managed JSONL (`chat_history.jsonl`) + automatic compaction (`xai-grok-compaction`) | Model-editable `transcript.json` with SHA-256 detection, `.state/transcript.last_good.json` rollback, per-turn meter, manual `/compact` only (`xai-grok-compaction`) |
 | **File `/rewind`** | External `git` CLI private snapshots (`$PRONG_HOME/snapshots/`) supporting `All`, `ConversationOnly`, `FilesOnly` | Built-in `rewind_points.jsonl` (zero Git) | External `git` CLI private snapshots (`$FREEHAND_HOME/snapshots/`) supporting `All`, `ConversationOnly`, `FilesOnly` |
+| **Logo & title accent** | Sky → Teal → Emerald (`#0EA5E9 → #14B8A6 → #10B981`) | Amber → Orange → Coral (`#F59E0B → #F97316 → #F43F5E`) | Violet → Indigo → Orchid (`#A855F7 → #6366F1 → #D946EF`) |
 | **Permissions & safety** | Full Grok security review (Auto-review LLM classifier + `GatePreflight` + `--allow`/`--deny` + interactive TUI approval) + `.state/session.lock` | Full Grok security review + local Hooks, Skills, Subagents | Direct `bash` execution + `.state/session.lock` |
 
 ## Usage
