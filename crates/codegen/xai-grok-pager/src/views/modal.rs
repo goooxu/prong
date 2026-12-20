@@ -391,11 +391,6 @@ pub(crate) fn default_palette_entries(
             command: PaletteCommand::NewSession,
         },
         PaletteEntry {
-            label: "Resume Session".into(),
-            shortcut: "/resume".into(),
-            command: PaletteCommand::SlashCommand("/resume".into()),
-        },
-        PaletteEntry {
             label: "Fork Session".into(),
             shortcut: "/fork".into(),
             command: PaletteCommand::SlashCommand("/fork".into()),

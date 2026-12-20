@@ -584,7 +584,7 @@ pub(super) fn default_actions(
             hint_key_display: None,
             requires_confirmation: false,
             long_help: Some(
-                "Opens the session browser to resume or switch between past conversations.\nSelect one to reattach to its full history. `/resume` does the same.\nSeparate from the Agent Dashboard (Ctrl+\\), which manages many live agents at once.",
+                "Opens the session browser to resume or switch between past conversations.\nSelect one to reattach to its full history (same picker as `prong -r`).",
             ),
         },
         ActionDef {

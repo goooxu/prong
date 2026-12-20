@@ -222,7 +222,7 @@ pub(super) fn dispatch_execute_plan(
 }
 
 pub(in crate::app::dispatch) const LOAD_FAILED_NOTICE: &str =
-    "This session didn't open. Open it again with /resume, or start a new one with /new.";
+    "This session didn't open. Restart with `prong -r`, or start a new one with /new.";
 
 /// A tab whose session never opened has nothing to send to, so its prompt or command would queue forever.
 fn refuse_if_load_failed(app: &mut AppView, id: AgentId) -> bool {

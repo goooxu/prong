@@ -164,7 +164,7 @@ pub struct PagerArgs {
         value_name = "PROMPT"
     )]
     pub system_prompt_override: Option<String>,
-    /// Resume a session by ID or title, or open the interactive `/resume` picker if omitted (use `-c`/`--continue` to resume the most recent session directly).
+    /// Resume a session by ID or title, or open the interactive session picker if omitted (use `-c`/`--continue` to resume the most recent session directly).
     /// Non-ID values match session titles for the current directory, ignoring letter case; UUID-shaped values always mean IDs.
     /// Among duplicate titles a sole renamed match wins; otherwise the resume fails as ambiguous.
     #[arg(

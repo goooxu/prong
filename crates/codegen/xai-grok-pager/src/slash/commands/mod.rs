@@ -25,7 +25,6 @@ pub mod plugin;
 pub mod queue;
 pub mod recap;
 pub mod rename;
-pub mod resume;
 pub mod rewind;
 pub mod session_info;
 pub mod settings_cmd;
@@ -51,7 +50,6 @@ pub fn builtin_commands() -> Vec<Arc<dyn SlashCommand>> {
         Arc::new(context::ContextCommand),
         Arc::new(compact::CompactCommand),
         Arc::new(fork::ForkCommand),
-        Arc::new(resume::ResumeCommand),
         // Steering the work in front of you.
         Arc::new(recap::RecapCommand),
         Arc::new(rewind::RewindCommand),
