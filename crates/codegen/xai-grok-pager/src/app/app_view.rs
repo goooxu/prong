@@ -2883,12 +2883,6 @@ impl AppView {
                 git_ref: None,
             },
             ActionId::OpenDashboard => Action::OpenDashboard,
-            ActionId::VoiceToggle => {
-                if !self.current_ui.voice_keybind_enabled.unwrap_or(true) {
-                    return InputOutcome::Unchanged;
-                }
-                Action::VoiceToggle
-            }
             _ => return InputOutcome::Unchanged,
         };
         if def.requires_confirmation

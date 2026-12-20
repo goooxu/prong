@@ -452,9 +452,6 @@ pub enum Action {
     SetMultilineMode(bool),
     /// Open the prompt-history search panel on the active agent (composer as filter query). Dispatched by `/history`.
     OpenHistorySearch,
-    /// Set how ` ```mermaid ` code blocks are rendered (auto/on/off).
-    /// SHELL-owned: updates the process-wide cache mirror and persists to `[ui].render_mermaid` in config.toml via `Effect::PersistSetting`.
-    SetRenderMermaid(crate::appearance::RenderMermaid),
     /// Toggle vim-style scrollback keybindings (j/k, h/l, g/G, y/Y, etc.).
     /// Delegates to `set_vim_mode` so the new value is persisted to `[ui].vim_mode` in config.toml, the same path as the settings modal.
     ToggleVimMode,
@@ -503,23 +500,12 @@ pub enum Action {
     /// Set the hunk-tracker mode. Payload is the registry canonical string.
     /// Set default screen mode (`fullscreen` | `minimal`); restart-required.
     SetScreenMode(String),
-    /// Enable/disable the Ctrl+Space / F8 voice-dictation shortcut. SHELL-owned; persisted to `[ui].voice_keybind_enabled`.
-    /// Takes effect on the next keypress; `/voice` is unaffected.
-    SetVoiceKeybindEnabled(bool),
-    /// Set the voice capture mode (`toggle` | `hold`). SHELL-owned; persisted to `[ui].voice_capture_mode`.
-    /// Takes effect for the next Ctrl+Space press.
-    SetVoiceCaptureMode(String),
-    /// Set the voice STT language (catalog code or `auto`). SHELL-owned; persisted to `[ui].voice_stt_language`.
-    /// Takes effect for the next voice capture.
-    SetVoiceSttLanguage(String),
     /// Toggle timestamp display on messages.
     ToggleTimestamps,
     /// Set timestamp display on messages.
     SetTimestamps(bool),
     /// Set timeline sidebar visibility (per-turn tick rail).
     SetTimeline(bool),
-    /// This action saves `[ui].dashboard_preview`.
-    SetDashboardPreview(bool),
     /// Set `[ui].page_flip_on_send` (default ON). Persists via `Effect::PersistSetting`.
     SetPageFlipOnSend(bool),
     /// Set `[ui].confirm_before_rewind` (default ON). Persists via `Effect::PersistSetting`.

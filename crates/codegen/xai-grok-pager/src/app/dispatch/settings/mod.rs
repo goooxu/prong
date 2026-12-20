@@ -1,29 +1,17 @@
-pub(in crate::app::dispatch) mod dashboard;
 pub(in crate::app::dispatch) mod setters;
 pub(in crate::app::dispatch) mod ui;
 
 use super::status::toast_persist_failure;
 use crate::app::actions::Effect;
 use crate::app::app_view::AppView;
-use crate::app::dispatch::settings::ui::save_success_toast;
 use crate::settings::SettingValue;
 use xai_grok_shell::agent::config::Feature;
 
 pub(in crate::app::dispatch) fn handle_setting_persisted(
-    app: &mut AppView,
-    key: &str,
-    value: SettingValue,
+    _app: &mut AppView,
+    _key: &str,
+    _value: SettingValue,
 ) {
-    if let ("dashboard_preview", SettingValue::Bool(enabled)) = (key, value) {
-        // An older save must not close a preview the user has re-enabled.
-        if app.current_ui.dashboard_preview_enabled() != enabled {
-            return;
-        }
-        if let Some(dashboard) = app.dashboard.as_mut() {
-            dashboard.set_preview_enabled(enabled, &mut app.agents);
-        }
-        app.show_toast(&save_success_toast("Dashboard preview", enabled));
-    }
 }
 
 /// One `[features]` write finished. The row that issued it settles and may issue the intent queued behind it;

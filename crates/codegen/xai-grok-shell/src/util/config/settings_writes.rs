@@ -393,40 +393,11 @@ pub async fn set_collapsed_edit_blocks(value: bool) -> Result<()> {
 }
 
 /// Persist `[ui].keep_text_selection` (`flash` | `hold` | `word_select`).
-/// Clears the legacy `selection_highlight_duration_ms` and the retired `double_click_action` keys it supersedes so the two can never drift.
-/// This makes any Settings write a one-shot disk migration away from the legacy keys.
 pub async fn set_keep_text_selection(value: String) -> Result<()> {
     update_config(|cfg| {
         cfg.ui.keep_text_selection = Some(value);
-        cfg.ui.selection_highlight_duration_ms = None;
-        cfg.ui.double_click_action = None;
     })
     .await
-}
-
-/// Persist `[ui].render_mermaid` via `update_config`.
-/// Value is one of the canonical strings `auto` | `on` | `off`.
-pub async fn set_render_mermaid(value: String) -> Result<()> {
-    update_config(|cfg| cfg.ui.render_mermaid = Some(value)).await
-}
-
-
-/// Persist `[ui].voice_capture_mode` via `update_config`.
-/// Value is one of the canonical strings `toggle` | `hold`.
-pub async fn set_voice_capture_mode(value: String) -> Result<()> {
-    update_config(|cfg| cfg.ui.voice_capture_mode = Some(value)).await
-}
-
-/// Persist `[ui].voice_stt_language` via `update_config`.
-/// Value is a canonical language code from the settings catalog (`en`, `es`, …) or `auto` (system locale, falling back to English).
-pub async fn set_voice_stt_language(value: String) -> Result<()> {
-    update_config(|cfg| cfg.ui.voice_stt_language = Some(value)).await
-}
-
-/// Persist `[ui].voice_keybind_enabled` via `update_config`.
-/// When `false` the Ctrl+Space / F8 voice chord is ignored (`/voice` still works).
-pub async fn set_voice_keybind_enabled(value: bool) -> Result<()> {
-    update_config(|cfg| cfg.ui.voice_keybind_enabled = Some(value)).await
 }
 
 /// Persist `[ui].default_selected_permission` via `update_config`.

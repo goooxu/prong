@@ -9,12 +9,11 @@ use super::setters::{
     set_follow_up_behavior_inner, set_group_tool_verbs_inner,
     set_invert_scroll_inner, set_keep_text_selection_inner,
     set_multiline_mode, set_page_flip_on_send_inner,
-    set_prompt_suggestions_inner, set_remember_tool_approvals_inner, set_render_mermaid_inner,
+    set_prompt_suggestions_inner, set_remember_tool_approvals_inner,
     set_respect_manual_folds_inner, set_screen_mode_inner, set_scroll_lines_inner,
     set_scroll_mode_inner, set_scroll_speed_inner, set_show_thinking_blocks_inner,
     set_simple_mode_inner, set_theme_inner, set_timeline_inner,
-    set_timestamps, set_timestamps_inner, set_vim_mode_inner, set_voice_capture_mode_inner,
-    set_voice_keybind_enabled_inner, set_voice_stt_language_inner,
+    set_timestamps, set_timestamps_inner, set_vim_mode_inner,
 };
 use crate::app::actions::{Action, Effect, ModelChoice};
 use crate::app::app_view::{ActiveView, AppView};
@@ -640,9 +639,6 @@ pub(in crate::app::dispatch) fn action_for_reset(
         ("show_timestamps", SettingValue::Bool(b)) => Some(Action::SetTimestamps(*b)),
         ("show_timeline", SettingValue::Bool(b)) => Some(Action::SetTimeline(*b)),
         ("page_flip_on_send", SettingValue::Bool(b)) => Some(Action::SetPageFlipOnSend(*b)),
-        ("dashboard_preview", SettingValue::Bool(enabled)) => {
-            Some(Action::SetDashboardPreview(*enabled))
-        }
         ("confirm_before_rewind", SettingValue::Bool(b)) => {
             Some(Action::SetConfirmBeforeRewind(*b))
         }
@@ -676,9 +672,6 @@ pub(in crate::app::dispatch) fn action_for_reset(
             Some(Action::SetContextualHintSshWrap(*b))
         }
         ("multiline_mode", SettingValue::Bool(b)) => Some(Action::SetMultilineMode(*b)),
-        ("render_mermaid", SettingValue::Enum(s)) => {
-            crate::appearance::RenderMermaid::from_canonical(s).map(Action::SetRenderMermaid)
-        }
         ("vim_mode", SettingValue::Bool(b)) => Some(Action::SetVimMode(*b)),
         ("remember_tool_approvals", SettingValue::Bool(b)) => {
             Some(Action::SetRememberToolApprovals(*b))
@@ -764,15 +757,6 @@ pub(in crate::app::dispatch) fn action_for_reset(
             Some(Action::SetDisplayRefreshAutoCadence(*b))
         }
         ("screen_mode", SettingValue::Enum(s)) => Some(Action::SetScreenMode((*s).to_string())),
-        ("voice_keybind_enabled", SettingValue::Bool(b)) => {
-            Some(Action::SetVoiceKeybindEnabled(*b))
-        }
-        ("voice_capture_mode", SettingValue::Enum(s)) => {
-            Some(Action::SetVoiceCaptureMode((*s).to_string()))
-        }
-        ("voice_stt_language", SettingValue::Enum(s)) => {
-            Some(Action::SetVoiceSttLanguage((*s).to_string()))
-        }
 
         _ => None,
     }
@@ -797,9 +781,6 @@ pub(in crate::app::dispatch) fn apply_setting_rollback(
         ("show_timestamps", SettingValue::Bool(b)) => set_timestamps_inner(app, *b),
         ("show_timeline", SettingValue::Bool(b)) => set_timeline_inner(app, *b),
         ("page_flip_on_send", SettingValue::Bool(b)) => set_page_flip_on_send_inner(app, *b),
-        ("dashboard_preview", SettingValue::Bool(enabled)) => {
-            app.current_ui.dashboard_preview = Some(*enabled);
-        }
         ("confirm_before_rewind", SettingValue::Bool(b)) => {
             set_confirm_before_rewind_inner(app, *b)
         }
@@ -1011,29 +992,8 @@ pub(in crate::app::dispatch) fn apply_setting_rollback(
                 set_keep_text_selection_inner(kind);
             }
         }
-        // render_mermaid: restore the cache mirror to the canonical value.
-        ("render_mermaid", SettingValue::Enum(s)) => {
-            if let Some(kind) = crate::appearance::RenderMermaid::from_canonical(s) {
-                set_render_mermaid_inner(kind);
-            }
-        }
         ("screen_mode", SettingValue::Enum(s)) => {
             set_screen_mode_inner(app, crate::settings::canonical_screen_mode(Some(s)));
-        }
-        ("voice_keybind_enabled", SettingValue::Bool(b)) => {
-            set_voice_keybind_enabled_inner(app, *b)
-        }
-        ("voice_capture_mode", SettingValue::Enum(s)) => {
-            set_voice_capture_mode_inner(
-                app,
-                crate::settings::canonical_voice_capture_mode(Some(s)),
-            );
-        }
-        ("voice_stt_language", SettingValue::Enum(s)) => {
-            set_voice_stt_language_inner(
-                app,
-                crate::settings::canonical_voice_stt_language(Some(s)),
-            );
         }
         ("auto_update", SettingValue::Bool(b)) => {
             if Some(*b) == pr13_effective_default("auto_update") {
