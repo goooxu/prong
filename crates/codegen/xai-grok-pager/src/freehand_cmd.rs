@@ -20,11 +20,11 @@ pub fn run_export(args: ExportArgs) -> Result<()> {
         }
         std::fs::write(&expanded, &md)
             .with_context(|| format!("Failed to write {}", expanded.display()))?;
-        eprintln!("FreeHand conversation exported to {}", expanded.display());
+        eprintln!("Conversation exported to {}", expanded.display());
     } else if args.clipboard {
         let _ = crate::clipboard::copy_text(&md);
         eprintln!(
-            "FreeHand conversation copied to clipboard ({} chars)",
+            "Conversation copied to clipboard ({} chars)",
             md.len()
         );
     } else {

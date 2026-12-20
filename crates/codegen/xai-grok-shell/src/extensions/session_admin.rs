@@ -115,10 +115,28 @@ async fn handle_session_rename(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtR
 
     let session_id = acp::SessionId::new(Arc::from(req.session_id.as_str()));
 
-    // Find the session info, scoping to cwd if provided
-    let summaries = list_summaries(req.cwd.as_deref())
+    // Find the session info, scoping to cwd if provided.
+    // If a newly created deferred Grok session is still only in memory, trigger materialization
+    // via its resident persistence actor before persisting the manual rename.
+    let mut summaries = list_summaries(req.cwd.as_deref())
         .await
         .map_err(|e| acp::Error::internal_error().data(format!("failed to list sessions: {e}")))?;
+
+    if !summaries.iter().any(|s| s.info.id == session_id)
+        && let Some(handle) = agent.resident_handle(&session_id)
+    {
+        let _ = handle
+            .persistence_tx
+            .send(PersistenceMsg::ManualTitleRenamed(title.clone()));
+        let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+        let _ = handle
+            .persistence_tx
+            .send(PersistenceMsg::FlushAndAck { respond_to: ack_tx });
+        let _ = ack_rx.await;
+        summaries = list_summaries(req.cwd.as_deref()).await.map_err(|e| {
+            acp::Error::internal_error().data(format!("failed to list sessions: {e}"))
+        })?;
+    }
 
     let summary = summaries
         .iter()

@@ -218,6 +218,11 @@ impl FreehandAgent {
         self.toolkit = Some(toolkit);
     }
 
+    /// Disable per-turn git workspace snapshots (used by child subagents).
+    pub(crate) fn disable_snapshots(&mut self, reason: impl Into<String>) {
+        self.snapshots = WorkspaceSnapshots::disabled(&self.session_dir, &self.cwd, reason);
+    }
+
     /// Sync updated model / effort config to the attached [`ProngToolkit`] (Auto-review classifier & subagents).
     pub(crate) async fn sync_toolkit_endpoint(&self) {
         if let Some(ref tk) = self.toolkit {

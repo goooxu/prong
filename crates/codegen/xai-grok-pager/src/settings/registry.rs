@@ -651,17 +651,8 @@ pub fn current_value_for(
                 .filter(|s| *s != "auto")
                 .unwrap_or("grokday"),
         )),
-        // permission_mode: the live snapshot wins over the on-disk value
-        // When yolo is on the value is "always-approve"; otherwise honor ui ("auto", "default", or "ask")
-        "permission_mode" => Some(SettingValue::Enum(if pager.yolo_mode {
-            "always-approve"
-        } else if matches!(ui.permission_mode.as_deref(), Some("auto")) {
-            "auto"
-        } else if matches!(ui.permission_mode.as_deref(), Some("default")) {
-            "default"
-        } else {
-            "ask"
-        })),
+        // permission_mode: Prong runs in Auto-review mode.
+        "permission_mode" => Some(SettingValue::Enum("auto")),
         // remember_tool_approvals: reflects the user-config layer the modal toggles
         // None falls back to the resolver-shared default
         "remember_tool_approvals" => Some(SettingValue::Bool(
@@ -680,9 +671,8 @@ pub fn current_value_for(
         "subagent_model_inheritance" => Some(SettingValue::Bool(
             pager.subagent_model_inheritance.resolve().value,
         )),
-        // default_selected_permission: maps `[ui].default_selected_permission` onto one of the four registry canonicals
-        // `None` or an unrecognised value on disk falls back to `always_allow_all_sessions`, the effective default
-        // The cursor lands on the "Always allow on all sessions" row, picked explicitly in `enqueue_permission`
+        // default_selected_permission: maps `[ui].default_selected_permission` onto one of the three registry canonicals
+        // `None` or an unrecognised value on disk falls back to `allow_once`, the effective default.
         "default_selected_permission" => Some(SettingValue::Enum(
             crate::appearance::permission_cursor::DefaultSelectedPermission::from_config_value(
                 ui.default_selected_permission
