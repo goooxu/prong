@@ -36,10 +36,12 @@ use std::sync::Arc;
 ///
 /// This is the single source of truth for the builtin command set. The registry is constructed from this list.
 pub fn builtin_commands() -> Vec<Arc<dyn SlashCommand>> {
-    vec![
+    use xai_grok_shell::freehand::SessionMode;
+    let mode = xai_grok_shell::freehand::effective_session_mode_fast(None);
+    let mut cmds: Vec<Arc<dyn SlashCommand>> = vec![
         // Core session & workspace commands.
         Arc::new(settings_cmd::SettingsCommand),
-        Arc::new(btw::BtwCommand),
+
         // Per turn.
         Arc::new(effort::EffortCommand),
         Arc::new(context_window::ContextWindowCommand),
@@ -48,7 +50,6 @@ pub fn builtin_commands() -> Vec<Arc<dyn SlashCommand>> {
         Arc::new(compact::CompactCommand),
         Arc::new(fork::ForkCommand),
         // Steering the work in front of you.
-        Arc::new(recap::RecapCommand),
         Arc::new(rewind::RewindCommand),
         Arc::new(expand::ExpandCommand),
         Arc::new(edit_prompt::EditPromptCommand),
@@ -61,10 +62,6 @@ pub fn builtin_commands() -> Vec<Arc<dyn SlashCommand>> {
         Arc::new(export::ExportCommand),
         Arc::new(copy::CopyCommand),
         Arc::new(tasks::TasksCommand),
-        // Extending the agent (Subagents, Skills, Hooks).
-        Arc::new(plugin::SkillsCommand),
-        Arc::new(plugin::HooksCommand),
-        Arc::new(config_agents::ConfigAgentsCommand),
         // Settings and display.
         Arc::new(multiline::MultilineCommand),
         // Navigation & maintenance.
@@ -74,5 +71,15 @@ pub fn builtin_commands() -> Vec<Arc<dyn SlashCommand>> {
         Arc::new(exit::ExitCommand),
         // Debug toggles: always registered, listed only on debug binaries.
         Arc::new(debug::DebugCommand),
-    ]
+    ];
+    if mode != SessionMode::Freehand {
+        cmds.push(Arc::new(recap::RecapCommand));
+    }
+    if mode == SessionMode::Grok {
+        cmds.push(Arc::new(btw::BtwCommand));
+        cmds.push(Arc::new(plugin::SkillsCommand));
+        cmds.push(Arc::new(plugin::HooksCommand));
+        cmds.push(Arc::new(config_agents::ConfigAgentsCommand));
+    }
+    cmds
 }

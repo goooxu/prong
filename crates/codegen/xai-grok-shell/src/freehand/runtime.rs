@@ -1451,6 +1451,49 @@ pub(crate) async fn call_responses_classifier_query(
     Ok(parse_responses_object(&val).assistant_text)
 }
 
+/// Non-streaming, tool-free OpenAI Responses API side-query (used by `/recap` in default Prong mode).
+pub(crate) async fn call_responses_text_side_query(
+    http: &reqwest::Client,
+    endpoint: &FreehandEndpointConfig,
+    instructions: &str,
+    user_text: &str,
+) -> Result<String> {
+    let url = format!("{}/responses", endpoint.base_url.trim_end_matches('/'));
+    let bearer = endpoint.resolve_bearer_async().await?;
+    let body = json!({
+        "model": endpoint.model,
+        "instructions": instructions,
+        "input": [user_text_item(user_text)],
+        "stream": false,
+        "store": false,
+    });
+    let build_req = |token: Option<&str>| {
+        let mut req = http.post(&url).json(&body);
+        if let Some(tok) = token {
+            req = req.bearer_auth(tok);
+        }
+        for (k, v) in &endpoint.extra_headers {
+            req = req.header(k.as_str(), v.as_str());
+        }
+        req
+    };
+    let mut resp = build_req(bearer.as_deref()).send().await?;
+    if resp.status().as_u16() == 401 && endpoint.auth_provider.is_some() {
+        let rejected = bearer.as_deref().unwrap_or("");
+        if let Some(fresh) = endpoint.recover_rejected_bearer(rejected).await {
+            resp = build_req(Some(fresh.as_str())).send().await?;
+        }
+    }
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        bail!("side-query Responses API HTTP {}: {}", status.as_u16(), text);
+    }
+    let val: Value = serde_json::from_str(&text)
+        .with_context(|| "side-query returned invalid JSON from Responses API")?;
+    Ok(parse_responses_object(&val).assistant_text)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

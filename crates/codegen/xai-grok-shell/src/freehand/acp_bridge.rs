@@ -807,19 +807,45 @@ pub(crate) async fn handle_prompt(
 ) -> Result<acp::PromptResponse, acp::Error> {
     let sid = arguments.session_id.clone();
     let mode = agent.active_session_mode();
-    let handle = agent
-        .freehand_host
-        .ensure_materialized(agent, &sid)
-        .await?
-        .ok_or_else(|| acp::Error::invalid_params().data("unknown session id"))?;
-
     let mut prompt_parts = Vec::new();
     for block in &arguments.prompt {
         if let acp::ContentBlock::Text(t) = block {
             prompt_parts.push(t.text.clone());
         }
     }
-    let user_text = prompt_parts.join("\n");
+    let mut user_text = prompt_parts.join("\n");
+
+    // Handle `/goal` command natively in default `prong` mode (backed by the `update_goal` tool
+    // and `.state/goal.json`). Status/pause/resume/clear never materialize an empty session.
+    if mode == SessionMode::Prong
+        && let Some(goal_arg) = parse_goal_slash_command(&user_text)
+    {
+        match handle_prong_goal_command(agent, &sid, goal_arg).await? {
+            GoalCommandOutcome::Replied(reply) => {
+                let notif = acp::SessionNotification::new(
+                    sid.clone(),
+                    acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new(
+                        acp::ContentBlock::Text(acp::TextContent::new(reply)),
+                    )),
+                );
+                let _ = agent.gateway.session_notification(notif).await;
+                let meta = json!({ "sessionMode": mode.as_str() });
+                return Ok(
+                    acp::PromptResponse::new(acp::StopReason::EndTurn)
+                        .meta(meta.as_object().cloned()),
+                );
+            }
+            GoalCommandOutcome::LaunchTurn(prompt_for_model) => {
+                user_text = prompt_for_model;
+            }
+        }
+    }
+
+    let handle = agent
+        .freehand_host
+        .ensure_materialized(agent, &sid)
+        .await?
+        .ok_or_else(|| acp::Error::invalid_params().data("unknown session id"))?;
 
     let cancel = CancellationToken::new();
     agent
@@ -1058,38 +1084,51 @@ pub(crate) async fn try_handle_ext_method(
         "x.ai/session/fork" => Some(handle_ext_session_fork(agent, args).await),
         "x.ai/commands/list" => {
             let mode = agent.active_session_mode();
-            let tools: Value = if mode == SessionMode::Prong {
-                json!([
-                    "run_terminal_cmd",
-                    "read_file",
-                    "search_replace",
-                    "write",
-                    "list_dir",
-                    "grep",
-                    "kill_task",
-                    "kill_terminal_command",
-                    "todo_write",
-                    "update_goal",
-                    "get_task_output",
-                    "get_terminal_command_output",
-                    "wait_tasks",
-                    "task",
-                    "send_subagent_message",
-                    "ask_user_question",
-                    "monitor"
-                ])
+            let (commands, tools): (Value, Value) = if mode == SessionMode::Prong {
+                (
+                    json!([
+                        {"name": "goal", "description": "Set, manage, or check an autonomous goal"},
+                        {"name": "recap", "description": "Summarize where this session currently stands"},
+                        {"name": "compact", "description": "Manually summarize older context (opt-in)"},
+                        {"name": "context", "description": "Show context window usage and session stats"},
+                        {"name": "session-info", "description": "Show session details"},
+                    ]),
+                    json!([
+                        "run_terminal_cmd",
+                        "read_file",
+                        "search_replace",
+                        "write",
+                        "list_dir",
+                        "grep",
+                        "kill_task",
+                        "kill_terminal_command",
+                        "todo_write",
+                        "update_goal",
+                        "get_task_output",
+                        "get_terminal_command_output",
+                        "wait_tasks",
+                        "task",
+                        "send_subagent_message",
+                        "ask_user_question",
+                        "monitor"
+                    ]),
+                )
             } else {
-                json!(["bash"])
+                (
+                    json!([
+                        {"name": "compact", "description": "Manually summarize older context (opt-in)"},
+                        {"name": "context", "description": "Show context window usage and session stats"},
+                        {"name": "session-info", "description": "Show session details"},
+                    ]),
+                    json!(["bash"]),
+                )
             };
             Some(crate::extensions::to_raw_response(&json!({
-                "commands": [
-                    {"name": "compact", "description": "Manually summarize older context (opt-in)"},
-                    {"name": "context", "description": "Show context window usage and session stats"},
-                    {"name": "session-info", "description": "Show session details"},
-                ],
+                "commands": commands,
                 "tools": tools,
             })))
         }
+        "x.ai/recap" => Some(handle_ext_recap(agent, args).await),
         m if m.starts_with("x.ai/compact_conversation") => {
             Some(handle_ext_compact(agent, args).await)
         }
@@ -1589,4 +1628,262 @@ async fn handle_ext_rewind_execute(
         error: None,
     };
     crate::extensions::to_raw_response(&resp)
+}
+
+// ---------------------------------------------------------------------------
+// `/recap` (`x.ai/recap`) & `/goal` support for default `prong` mode
+// ---------------------------------------------------------------------------
+
+async fn handle_ext_recap(
+    agent: &MvpAgent,
+    args: &acp::ExtRequest,
+) -> Result<acp::ExtResponse, acp::Error> {
+    if agent.active_session_mode() != SessionMode::Prong
+        || !agent.cfg.borrow().is_session_recap_enabled()
+    {
+        return crate::extensions::to_raw_response(&json!({ "ok": true, "disabled": true }));
+    }
+
+    let params: Value = serde_json::from_str(args.params.get()).unwrap_or_else(|_| json!({}));
+    let sid_str = params
+        .get("sessionId")
+        .or_else(|| params.get("session_id"))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| agent.freehand_host.first_session_id())
+        .ok_or_else(|| acp::Error::invalid_params().data("sessionId required"))?;
+    let auto = params
+        .get("auto")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let sid = acp::SessionId::new(sid_str);
+
+    let gw = agent.gateway.clone();
+    let emit_xai = |gw: xai_acp_lib::AcpAgentGatewaySender,
+                    sid: acp::SessionId,
+                    update: crate::extensions::notification::SessionUpdate| async move {
+        let notif = crate::extensions::notification::SessionNotification {
+            session_id: sid,
+            update,
+            meta: None,
+        };
+        if let Ok(raw) = serde_json::value::to_raw_value(&notif) {
+            let ext = acp::ExtNotification::new("x.ai/session_notification", raw.into());
+            let _ = gw.ext_notification(ext).await;
+        }
+    };
+
+    let Some(handle) = agent.freehand_host.get_session(&sid) else {
+        if !auto {
+            emit_xai(
+                gw,
+                sid,
+                crate::extensions::notification::SessionUpdate::SessionRecapUnavailable,
+            )
+            .await;
+        }
+        return crate::extensions::to_raw_response(&json!({ "ok": true }));
+    };
+
+    let (endpoint, transcript_excerpt) = {
+        let fh = handle.lock().await;
+        let mut lines = Vec::new();
+        let mut assistant_turns = 0usize;
+        for item in fh.items.iter().rev().take(24).rev() {
+            let role = item.get("role").and_then(Value::as_str).unwrap_or("");
+            if role == "user" && crate::freehand::store::is_real_user_message(item) {
+                let txt = extract_item_text(item);
+                let short: String = txt.trim().chars().take(300).collect();
+                if !short.is_empty() {
+                    lines.push(format!("User: {short}"));
+                }
+            } else if role == "assistant" {
+                let txt = extract_item_text(item);
+                let short: String = txt.trim().chars().take(300).collect();
+                if !short.is_empty() {
+                    assistant_turns += 1;
+                    lines.push(format!("Assistant: {short}"));
+                }
+            }
+        }
+        if assistant_turns == 0 {
+            if !auto {
+                emit_xai(
+                    gw,
+                    sid,
+                    crate::extensions::notification::SessionUpdate::SessionRecapUnavailable,
+                )
+                .await;
+            }
+            return crate::extensions::to_raw_response(&json!({ "ok": true }));
+        }
+        (fh.endpoint.clone(), lines.join("\n"))
+    };
+
+    // Fire-and-forget read-only side-query; never mutates `transcript.json`.
+    tokio::task::spawn_local(async move {
+        let http = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(15))
+            .timeout(std::time::Duration::from_secs(45))
+            .build()
+            .unwrap_or_default();
+        let instructions = "You are summarizing a coding agent session for a quick 'where was I' recap. \
+            Respond with one crisp plain-text summary (1-2 sentences, <= 45 words) covering what was done and the current state. No markdown headings or bullets.";
+        let res = crate::freehand::runtime::call_responses_text_side_query(
+            &http,
+            &endpoint,
+            instructions,
+            &transcript_excerpt,
+        )
+        .await;
+        match res {
+            Ok(raw) if !raw.trim().is_empty() => {
+                let summary = raw.trim().replace('\n', " ");
+                emit_xai(
+                    gw,
+                    sid,
+                    crate::extensions::notification::SessionUpdate::SessionRecap { summary, auto },
+                )
+                .await;
+            }
+            _ => {
+                if !auto {
+                    emit_xai(
+                        gw,
+                        sid,
+                        crate::extensions::notification::SessionUpdate::SessionRecapUnavailable,
+                    )
+                    .await;
+                }
+            }
+        }
+    });
+
+    crate::extensions::to_raw_response(&json!({ "ok": true }))
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct ProngGoalState {
+    objective: String,
+    status: String,
+}
+
+enum GoalCommandOutcome {
+    Replied(String),
+    LaunchTurn(String),
+}
+
+fn parse_goal_slash_command(input: &str) -> Option<&str> {
+    let trimmed = input.trim();
+    if trimmed.eq_ignore_ascii_case("/goal") {
+        Some("")
+    } else if let Some(rest) = trimmed.strip_prefix("/goal")
+        && rest.chars().next().is_some_and(char::is_whitespace)
+    {
+        Some(rest.trim())
+    } else {
+        None
+    }
+}
+
+fn load_prong_goal(session_dir: &std::path::Path) -> Option<ProngGoalState> {
+    let path = session_dir.join(".state").join("goal.json");
+    let raw = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+fn save_prong_goal(session_dir: &std::path::Path, state: Option<&ProngGoalState>) {
+    let path = session_dir.join(".state").join("goal.json");
+    match state {
+        Some(s) => {
+            let _ = atomic_write_json(&path, s);
+        }
+        None => {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
+async fn handle_prong_goal_command(
+    agent: &MvpAgent,
+    sid: &acp::SessionId,
+    arg: &str,
+) -> Result<GoalCommandOutcome, acp::Error> {
+    let lower = arg.to_ascii_lowercase();
+    match lower.as_str() {
+        "" | "status" => {
+            let msg = match agent.freehand_host.get_session(sid) {
+                Some(h) => {
+                    let fh = h.lock().await;
+                    match load_prong_goal(&fh.session_dir) {
+                        Some(g) => format!("Goal ({}): {}", g.status, g.objective),
+                        None => "No active goal. Use `/goal <objective>` to set one.".to_string(),
+                    }
+                }
+                None => "No active goal. Use `/goal <objective>` to set one.".to_string(),
+            };
+            Ok(GoalCommandOutcome::Replied(msg))
+        }
+        "pause" => {
+            let msg = match agent.freehand_host.get_session(sid) {
+                Some(h) => {
+                    let fh = h.lock().await;
+                    if let Some(mut g) = load_prong_goal(&fh.session_dir) {
+                        g.status = "paused".to_string();
+                        save_prong_goal(&fh.session_dir, Some(&g));
+                        format!("Goal paused: {}", g.objective)
+                    } else {
+                        "No active goal to pause.".to_string()
+                    }
+                }
+                None => "No active goal to pause.".to_string(),
+            };
+            Ok(GoalCommandOutcome::Replied(msg))
+        }
+        "resume" => {
+            let msg = match agent.freehand_host.get_session(sid) {
+                Some(h) => {
+                    let fh = h.lock().await;
+                    if let Some(mut g) = load_prong_goal(&fh.session_dir) {
+                        g.status = "active".to_string();
+                        save_prong_goal(&fh.session_dir, Some(&g));
+                        return Ok(GoalCommandOutcome::LaunchTurn(format!(
+                            "Resume working on the active goal: {}\n\nUse the `update_goal` tool to report progress and mark completion when done.",
+                            g.objective
+                        )));
+                    } else {
+                        "No paused goal to resume.".to_string()
+                    }
+                }
+                None => "No paused goal to resume.".to_string(),
+            };
+            Ok(GoalCommandOutcome::Replied(msg))
+        }
+        "clear" => {
+            if let Some(h) = agent.freehand_host.get_session(sid) {
+                let fh = h.lock().await;
+                save_prong_goal(&fh.session_dir, None);
+            }
+            Ok(GoalCommandOutcome::Replied("Goal cleared.".to_string()))
+        }
+        _ => {
+            let objective = arg.trim().to_string();
+            let handle = agent
+                .freehand_host
+                .ensure_materialized(agent, sid)
+                .await?
+                .ok_or_else(|| acp::Error::invalid_params().data("unknown session id"))?;
+            {
+                let fh = handle.lock().await;
+                let state = ProngGoalState {
+                    objective: objective.clone(),
+                    status: "active".to_string(),
+                };
+                save_prong_goal(&fh.session_dir, Some(&state));
+            }
+            Ok(GoalCommandOutcome::LaunchTurn(format!(
+                "Goal: {objective}\n\nWork autonomously toward this goal using the available tools, and call `update_goal` to log milestones and mark the goal completed when finished."
+            )))
+        }
+    }
 }

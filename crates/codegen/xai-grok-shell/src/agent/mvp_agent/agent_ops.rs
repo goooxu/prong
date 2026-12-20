@@ -712,10 +712,23 @@ impl MvpAgent {
     pub(crate) fn command_availability(
         &self,
     ) -> crate::session::slash_commands::CommandAvailability {
-        crate::session::slash_commands::CommandAvailability {
-            goal: self.cfg.borrow().resolve_goal().value,
-            workflows: self.cfg.borrow().resolve_workflows().value,
-            ..crate::session::slash_commands::CommandAvailability::default()
+        match self.active_session_mode() {
+            crate::freehand::SessionMode::Prong => {
+                crate::session::slash_commands::CommandAvailability {
+                    goal: true,
+                    ..crate::session::slash_commands::CommandAvailability::default()
+                }
+            }
+            crate::freehand::SessionMode::Freehand => {
+                crate::session::slash_commands::CommandAvailability::default()
+            }
+            crate::freehand::SessionMode::Grok => {
+                crate::session::slash_commands::CommandAvailability {
+                    goal: self.cfg.borrow().resolve_goal().value,
+                    workflows: false,
+                    ..crate::session::slash_commands::CommandAvailability::default()
+                }
+            }
         }
     }
     /// `true` when data collection should be suppressed (team ZDR or coding-data-retention opt-out).
