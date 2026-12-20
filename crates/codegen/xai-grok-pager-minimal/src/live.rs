@@ -654,6 +654,9 @@ fn render_prompt_info(
         if let Some(model) = agent.session.models.current_model_name() {
             let label = match agent.session.models.reasoning_effort {
                 Some(eff) => format!("{model} ({eff})"),
+                None if !agent.session.models.reasoning_effort_options().is_empty() => {
+                    format!("{model} (default)")
+                }
                 None => model,
             };
             segs.push((label, base));

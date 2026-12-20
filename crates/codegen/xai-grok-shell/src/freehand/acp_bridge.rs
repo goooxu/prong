@@ -158,15 +158,118 @@ fn resolve_agent_endpoint(
     resolve_endpoint_config(&cfg, model_override, eff_str.as_deref())
 }
 
+fn default_freehand_effort_options() -> Vec<xai_grok_sampling_types::ReasoningEffortOption> {
+    use xai_grok_sampling_types::{ReasoningEffort, ReasoningEffortOption};
+    [
+        (ReasoningEffort::Low, "Low"),
+        (ReasoningEffort::Medium, "Medium"),
+        (ReasoningEffort::High, "High"),
+        (ReasoningEffort::Xhigh, "Extra High"),
+    ]
+    .into_iter()
+    .map(|(value, label)| ReasoningEffortOption {
+        id: value.as_ref().to_string(),
+        value,
+        label: label.to_string(),
+        description: None,
+        default: false,
+    })
+    .collect()
+}
+
 fn build_session_model_state(
     agent: &MvpAgent,
     active_model: &str,
+    active_effort: Option<&str>,
 ) -> (acp::SessionModelState, Vec<acp::SessionConfigOption>) {
     let mut models = agent.model_state(None);
+    let catalog = agent.models_manager.models();
+
+    // Map `active_model` (which may be a wire slug like `deepseek-ai/...` rather than the
+    // `[model.<key>]` catalog alias) back to the matching `available_models` key so the
+    // pager's `ModelState` always finds the active model instead of returning `NoActiveModel`.
     if !active_model.is_empty() {
-        models.current_model_id = acp::ModelId::new(active_model.to_string());
+        let matched_catalog_id = models
+            .available_models
+            .iter()
+            .find(|m| m.model_id.0.as_ref() == active_model)
+            .map(|m| m.model_id.clone())
+            .or_else(|| {
+                catalog
+                    .iter()
+                    .find(|(_, entry)| entry.info.model == active_model)
+                    .and_then(|(k, _)| {
+                        models
+                            .available_models
+                            .iter()
+                            .find(|m| m.model_id.0.as_ref() == k.as_str())
+                            .map(|m| m.model_id.clone())
+                    })
+            });
+
+        if let Some(id) = matched_catalog_id {
+            models.current_model_id = id;
+        } else {
+            // Ad-hoc model (e.g. from an imported upstream ~/.freehand/ session) not in config.toml:
+            // add a synthetic entry so the pager still sees an active model with effort support.
+            let id = acp::ModelId::new(active_model.to_string());
+            let meta = json!({
+                "supportsReasoningEffort": true,
+            });
+            models.available_models.push(
+                acp::ModelInfo::new(id.clone(), active_model.to_string())
+                    .meta(meta.as_object().cloned()),
+            );
+            models.current_model_id = id;
+        }
     }
-    let config_options = agent.acp_config_options(None, &models);
+
+    let parsed_effort = active_effort
+        .and_then(xai_grok_sampling_types::parse_canonical_effort_token)
+        .or_else(|| {
+            catalog
+                .get(models.current_model_id.0.as_ref())
+                .and_then(|e| e.info.reasoning_effort)
+        });
+
+    let catalog_entry = catalog.get(models.current_model_id.0.as_ref());
+    let supports_effort = catalog_entry
+        .map(|e| e.info.supports_reasoning_effort || !e.info.reasoning_efforts.is_empty())
+        .unwrap_or(true);
+    let effort_options = catalog_entry
+        .filter(|e| !e.info.reasoning_efforts.is_empty())
+        .map(|e| e.info.reasoning_efforts.clone())
+        .unwrap_or_else(|| {
+            if supports_effort {
+                default_freehand_effort_options()
+            } else {
+                Vec::new()
+            }
+        });
+
+    // Stamp active reasoning effort & capability onto the active model's ACP meta so
+    // Minimal TUI's status bar and `/effort` immediately reflect the session's current effort.
+    if let Some(active_info) = models
+        .available_models
+        .iter_mut()
+        .find(|m| m.model_id == models.current_model_id)
+    {
+        let mut meta = active_info.meta.clone().unwrap_or_default();
+        meta.insert("supportsReasoningEffort".into(), json!(supports_effort));
+        if let Some(eff) = parsed_effort {
+            meta.insert("reasoningEffort".into(), json!(eff.as_ref()));
+        } else {
+            meta.remove("reasoningEffort");
+        }
+        active_info.meta = Some(meta);
+    }
+
+    let config_options = crate::agent::session_config::build_acp_config_options(
+        &models.available_models,
+        &models.current_model_id,
+        &effort_options,
+        parsed_effort,
+    );
     (models, config_options)
 }
 
@@ -224,7 +327,11 @@ pub(crate) async fn handle_new_session(
         interactive: !non_interactive,
     });
 
-    let (models, config_options) = build_session_model_state(agent, &endpoint.model);
+    let (models, config_options) = build_session_model_state(
+        agent,
+        &endpoint.model,
+        endpoint.reasoning_effort.as_deref(),
+    );
     let meta = json!({
         "sessionMode": "freehand",
         "transcriptPath": transcript_path,
@@ -343,22 +450,28 @@ async fn attach_freehand_session(
     let effort_override = extract_meta_str(meta, "reasoningEffort");
 
     let existing = agent.freehand_host.get_session(session_id);
-    let (model_name, replay_items) = if let Some(handle) = existing {
+    let (model_name, effort_opt, replay_items) = if let Some(handle) = existing {
         let guard = handle.lock().await;
-        (guard.endpoint.model.clone(), guard.items.clone())
+        (
+            guard.endpoint.model.clone(),
+            guard.endpoint.reasoning_effort.clone(),
+            guard.items.clone(),
+        )
     } else {
         let dir = find_session(session_id.0.as_ref(), cwd_opt).map_err(|e| {
             acp::Error::resource_not_found(Some(format!("FreeHand session not found: {e}")))
         })?;
         let mut endpoint = resolve_agent_endpoint(agent, model_override, effort_override);
-        // Honor the session's persisted model if caller did not explicitly override
-        if model_override.is_none()
-            && let Ok(raw_cfg) = std::fs::read_to_string(dir.join("config.json"))
+        // Honor the session's persisted model & effort if caller did not explicitly override
+        if let Ok(raw_cfg) = std::fs::read_to_string(dir.join("config.json"))
             && let Ok(saved_cfg) =
                 serde_json::from_str::<crate::freehand::FreehandEndpointConfig>(&raw_cfg)
         {
-            if !saved_cfg.model.is_empty() {
-                endpoint = resolve_agent_endpoint(agent, Some(&saved_cfg.model), effort_override);
+            let eff = effort_override.or(saved_cfg.reasoning_effort.as_deref());
+            if model_override.is_none() && !saved_cfg.model.is_empty() {
+                endpoint = resolve_agent_endpoint(agent, Some(&saved_cfg.model), eff);
+            } else if effort_override.is_none() && saved_cfg.reasoning_effort.is_some() {
+                endpoint.reasoning_effort = saved_cfg.reasoning_effort;
             }
         }
         let fh_agent = FreehandAgent::open(dir, endpoint.clone())
@@ -374,14 +487,18 @@ async fn attach_freehand_session(
                 .freehand_host
                 .insert_alias(session_id.0.to_string(), handle);
         }
-        (endpoint.model, items)
+        (endpoint.model, endpoint.reasoning_effort, items)
     };
 
     if replay && !replay_items.is_empty() {
         replay_transcript_to_client(agent, session_id, &replay_items).await;
     }
 
-    Ok(build_session_model_state(agent, &model_name))
+    Ok(build_session_model_state(
+        agent,
+        &model_name,
+        effort_opt.as_deref(),
+    ))
 }
 
 /// Handle `acp::Agent::load_session` in FreeHand mode.
@@ -637,7 +754,18 @@ pub(crate) async fn handle_set_config_option(
             &fh.session_dir.join("config.json"),
             &fh.endpoint.sanitized_for_disk(&fh.cwd),
         );
-        let (_models, config_options) = build_session_model_state(agent, &fh.endpoint.model);
+        let (_models, config_options) = build_session_model_state(
+            agent,
+            &fh.endpoint.model,
+            fh.endpoint.reasoning_effort.as_deref(),
+        );
+        let notif = acp::SessionNotification::new(
+            args.session_id.clone(),
+            acp::SessionUpdate::ConfigOptionUpdate(acp::ConfigOptionUpdate::new(
+                config_options.clone(),
+            )),
+        );
+        let _ = agent.gateway.session_notification(notif).await;
         return Ok(acp::SetSessionConfigOptionResponse::new(config_options));
     }
     if let Some(updated) = agent.freehand_host.update_pending(&args.session_id, |p| {
@@ -652,7 +780,18 @@ pub(crate) async fn handle_set_config_option(
             p.endpoint = resolve_agent_endpoint(agent, Some(val), effort.as_deref());
         }
     }) {
-        let (_models, config_options) = build_session_model_state(agent, &updated.endpoint.model);
+        let (_models, config_options) = build_session_model_state(
+            agent,
+            &updated.endpoint.model,
+            updated.endpoint.reasoning_effort.as_deref(),
+        );
+        let notif = acp::SessionNotification::new(
+            args.session_id.clone(),
+            acp::SessionUpdate::ConfigOptionUpdate(acp::ConfigOptionUpdate::new(
+                config_options.clone(),
+            )),
+        );
+        let _ = agent.gateway.session_notification(notif).await;
         return Ok(acp::SetSessionConfigOptionResponse::new(config_options));
     }
     Err(acp::Error::invalid_params().data("unknown FreeHand session id"))

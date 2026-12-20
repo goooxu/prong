@@ -3529,6 +3529,7 @@ impl ConfigModelOverride {
         base: Option<ModelEntry>,
         endpoints: &EndpointsConfig,
     ) -> ModelEntry {
+        let had_base = base.is_some();
         let mut entry = base.unwrap_or_else(|| ModelEntry::fallback(key, endpoints));
         if let Some(ref v) = self.model {
             entry.info.model = v.clone();
@@ -3623,7 +3624,11 @@ impl ConfigModelOverride {
         if let Some(v) = self.supports_reasoning_effort {
             entry.info.supports_reasoning_effort = v;
         } else if !entry.info.supports_reasoning_effort
-            && matches!(entry.info.api_backend, ApiBackend::Messages)
+            && matches!(
+                entry.info.api_backend,
+                ApiBackend::Messages | ApiBackend::Responses
+            )
+            && !had_base
         {
             entry.info.supports_reasoning_effort = true;
         }
