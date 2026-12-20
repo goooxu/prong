@@ -652,14 +652,13 @@ pub(in crate::app::dispatch) fn set_respect_manual_folds(
 
 /// Set the cursor preselection canonical (registry-driven path).
 /// SHELL-OWNED: persisted to `[ui].default_selected_permission` via `Effect::PersistSetting`.
-/// The `always_allow_all_sessions` canonical is the effective default (the cursor falls to the enable-always-approve row).
+/// The `allow_once` canonical is the effective default (the cursor lands on "Yes, proceed").
 pub(in crate::app::dispatch) fn set_default_selected_permission(
     app: &mut AppView,
     new: String,
 ) -> Vec<Effect> {
     use crate::appearance::permission_cursor::DefaultSelectedPermission;
-    // All callers pass a registry canonical; parsing is total (unknown becomes `Default`), so a garbage input degrades to the safe "no preselection" value
-    // `debug_assert` catches a dispatch bug in tests without a parallel validator on the hot path
+    // All callers pass a registry canonical; parsing is total, so a garbage input degrades to `AllowOnce`.
     let parsed = DefaultSelectedPermission::from_config_value(&new);
     debug_assert_eq!(
         parsed.as_canonical(),
@@ -671,7 +670,7 @@ pub(in crate::app::dispatch) fn set_default_selected_permission(
         .current_ui
         .default_selected_permission
         .as_deref()
-        .map_or(DefaultSelectedPermission::AlwaysAllowAllSessions, |s| {
+        .map_or(DefaultSelectedPermission::AllowOnce, |s| {
             DefaultSelectedPermission::from_config_value(s)
         })
         .as_canonical();

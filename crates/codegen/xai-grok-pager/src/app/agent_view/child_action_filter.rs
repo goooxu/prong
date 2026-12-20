@@ -100,7 +100,6 @@ impl ViewSurface {
                     | ActionId::OpenSessions
                     | ActionId::OpenSettings
                     | ActionId::OpenExtensions
-                    | ActionId::ToggleYolo
                     | ActionId::SendToBackground
                     | ActionId::EditPromptExternal
                     | ActionId::CycleMode

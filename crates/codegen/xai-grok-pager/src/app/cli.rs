@@ -86,8 +86,6 @@ pub struct PagerArgs {
     )]
     pub debug_file: Option<PathBuf>,
     #[arg(skip)]
-    pub yolo: bool,
-    #[arg(skip)]
     pub trust: bool,
     /// Permission allow rule (compat alias: --allowedTools).
     #[arg(

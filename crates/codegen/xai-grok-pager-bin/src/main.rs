@@ -748,7 +748,7 @@ async fn async_main(mut args: PagerArgs) -> Result<()> {
         let _otel_guard = xai_grok_telemetry::otel_layer::otel_guard();
         enforce_version_policy_or_exit();
         let launch_yolo = xai_grok_shell::util::config::effective_yolo_for_launch(
-            args.yolo,
+            false,
             args.permission_mode_flag.as_deref(),
             None,
         );

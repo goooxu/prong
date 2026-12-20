@@ -307,13 +307,6 @@ fn capture_prev_permission_canonical(app: &AppView, prev_yolo: bool) -> &'static
     }
 }
 
-/// Set YOLO (`permission_mode`).
-/// SHELL-owned, emits `Effect::PersistPermissionMode` with rollback.
-/// Auto-mode-only build: YOLO/always-approve is disabled; enforce Auto-review.
-pub(super) fn set_yolo_mode(app: &mut AppView, _new: bool) -> Vec<Effect> {
-    set_permission_mode(app, crate::app::actions::PermissionModeKind::Auto)
-}
-
 /// Set permission mode by typed kind.
 /// Auto-mode-only build: all permission mode selections resolve to Auto-review.
 pub(super) fn set_permission_mode(
@@ -382,11 +375,6 @@ fn yolo_toast(new: bool) -> String {
 }
 
 /// Toggle YOLO mode (Ctrl+O keybinding path) — disabled in Auto-mode-only build.
-pub(super) fn dispatch_toggle_yolo(app: &mut AppView) -> Vec<Effect> {
-    app.show_toast("\u{2713} Permission mode is locked to Auto-review");
-    vec![]
-}
-
 /// Shift+Tab mode cycle from the agent chat view: the shared cycle body plus plan-nudge acceptance telemetry (the nudge advertises this chord).
 /// The dashboard peek calls [`dispatch_cycle_mode_and_sync`] instead.
 /// A peeked agent (whose prompt the user is not looking at) never attributes an accept and never collapses Auto/Always-Approve for the nudge jump.

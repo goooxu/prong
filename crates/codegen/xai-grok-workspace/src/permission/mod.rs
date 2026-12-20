@@ -98,10 +98,9 @@ pub use policy::{
 };
 pub use prompter::{
     ALLOW_EDITS_SESSION_OPTION_ID, AcpPrompter, BashCommandPermission, BashCommandSelectedTerms,
-    ENABLE_ALWAYS_APPROVE_OPTION_ID, MCP_TOOL_NAME_DELIMITER, McpScopeSelection, McpToolPermission,
-    PromptOutcome, PromptOutcomeKind, is_enable_always_approve_option,
-    mcp_pretty_name_if_qualified, mcp_titleize_segment, mcp_tool_action, mcp_tool_display_name,
-    tool_name_for_access as prompter_tool_name_for_access,
+    MCP_TOOL_NAME_DELIMITER, McpScopeSelection, McpToolPermission, PromptOutcome,
+    PromptOutcomeKind, mcp_pretty_name_if_qualified, mcp_titleize_segment, mcp_tool_action,
+    mcp_tool_display_name, tool_name_for_access as prompter_tool_name_for_access,
 };
 pub use sandbox_network::{
     GrantView, HoldAnswer, SandboxNetworkDecider, SandboxNetworkDeciderConfig, ViolationSink,

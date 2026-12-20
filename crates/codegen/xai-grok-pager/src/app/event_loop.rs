@@ -1079,13 +1079,13 @@ pub(crate) async fn run(
         .as_ref()
         .and_then(|s| s.permission_mode.as_deref());
     let launch_yolo = xai_grok_shell::util::config::effective_yolo_for_launch(
-        args.yolo,
+        false,
         args.permission_mode_flag.as_deref(),
         remote_permission_mode,
     );
     app.default_yolo = launch_yolo.yolo;
     let launch_auto = xai_grok_shell::util::config::effective_auto_for_launch(
-        args.yolo,
+        false,
         args.permission_mode_flag.as_deref(),
         remote_permission_mode,
         xai_grok_shell::util::config::default_interactive_permission_mode(),
@@ -1100,7 +1100,7 @@ pub(crate) async fn run(
     let launch_effective_ui = launch_effective_config
         .as_ref()
         .and_then(|root| root.get("ui").cloned());
-    let cli_owns_mode = args.yolo || args.permission_mode_flag.is_some();
+    let cli_owns_mode = args.permission_mode_flag.is_some();
     let toml_owns_mode = launch_effective_ui
         .as_ref()
         .and_then(xai_grok_shell::util::config::permission_mode_from_ui_if_set)
@@ -1545,8 +1545,6 @@ pub(crate) async fn run(
     app.current_ui.page_flip_on_send = Some(page_flip_on_send);
     let display_mode: &'static str = if launch_auto {
         "auto"
-    } else if launch_yolo.yolo {
-        "always-approve"
     } else if let Some(cli) = args.permission_mode_flag.as_deref() {
         xai_grok_shell::util::config::clamped_display_permission_mode(
             xai_grok_shell::util::config::parse_permission_mode_canonical(cli),

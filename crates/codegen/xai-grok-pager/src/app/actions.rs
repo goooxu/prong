@@ -434,16 +434,9 @@ pub enum Action {
     /// Open the promo CTA link (url resolved from current state at dispatch time, mirroring how `AnnouncementsHide` resolves its target).
     /// The payload records which UI element activated it, for telemetry.
     AnnouncementsOpenCta(xai_grok_telemetry::events::AnnouncementCtaSurface),
-    /// Cycle session mode (Shift+Tab): Normal, Plan, Auto, Always-Approve, then back to Normal (Auto skipped when the feature gate is off).
-    /// Plan entered on top of a permission (Plan + Auto, Plan + Always-Approve) exits plan and keeps that permission.
-    /// Plan mode sends a signal to the shell; always-approve is local.
+    /// Cycle session mode (Shift+Tab).
     CycleMode,
-    /// Toggle YOLO mode (auto-approve all permissions). Ctrl+O.
-    ToggleYolo,
-    /// Set YOLO (auto-approve / `always-approve`) mode.
-    SetYoloMode(bool),
-    /// Set the permission mode by canonical kind (`always-approve` / `ask` / `default`).
-    /// Typed wrapper over [`Action::SetYoloMode`] that preserves the `default` canonical (the `bool` variant collapses `default` to `ask`).
+    /// Set the permission mode by canonical kind.
     SetPermissionMode(PermissionModeKind),
     /// Toggle multiline input mode (swap Enter and Shift+Enter behavior).
     ToggleMultiline,

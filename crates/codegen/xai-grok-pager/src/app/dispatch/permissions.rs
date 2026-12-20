@@ -1,6 +1,5 @@
 //! Permission request selection, follow-up, cancellation, and queue draining.
 
-use super::modes::set_yolo_mode;
 use crate::app::actions::Effect;
 use crate::app::agent_view::AgentView;
 use crate::app::app_view::{ActiveView, AppView};
@@ -105,9 +104,7 @@ pub(super) fn build_selection_meta(
     None
 }
 
-/// Handle permission option selection (AllowOnce, AllowAlways, RejectAlways).
-/// when the user picks the prepended "Yes, and don't ask again for anything" option, this dispatcher (a) sends the standard `Selected` response so the in-flight request is allowed once (the shell's `map_selected_outcome`
-/// resolves the id to `PromptOutcome::AllowOnce`), then (b) reuses the existing `set_yolo_mode(true)` flow to flip the local YOLO state, drain any remaining queued permissions, persist `[ui] permission_mode = "always-approve"` to `~/.grok/config.toml`, and fire the `x.ai/yolo_mode_changed` ACP notification.
+/// Handle permission option selection (AllowOnce, AllowAlways, RejectOnce, RejectAlways).
 pub(super) fn dispatch_permission_select(
     app: &mut AppView,
     option_id: acp::PermissionOptionId,
@@ -124,16 +121,9 @@ pub(super) fn dispatch_permission_select(
 
     let edited_pattern = take_edited_pattern(agent, &perm);
 
-    // Detect the "enable always-approve mode" id BEFORE moving option_id into the response
-    // Cheap str compare on the `Arc<str>` interior
-    let enable_always_approve =
-        option_id.0.as_ref() == xai_grok_workspace::permission::ENABLE_ALWAYS_APPROVE_OPTION_ID;
-
-    // Remember the user's choice (by option kind) so the next prompt's cursor sticks to it
-    // Allow-flavored choices only: a rejection must not steer a later prompt's cursor onto a reject row
-    // Letting it stick would steer an unrelated later prompt onto its "always allow this command" row, escalating scope
-    let steers_next_cursor = !enable_always_approve
-        && option_id.0.as_ref() != xai_grok_workspace::permission::ALLOW_EDITS_SESSION_OPTION_ID;
+    // Remember the user's choice (by option kind) so the next prompt's cursor sticks to it.
+    let steers_next_cursor =
+        option_id.0.as_ref() != xai_grok_workspace::permission::ALLOW_EDITS_SESSION_OPTION_ID;
     if steers_next_cursor
         && let Some(kind) = perm
             .options
@@ -162,20 +152,6 @@ pub(super) fn dispatch_permission_select(
 
     // Queue transition: restore prompt if queue is now empty, clear if next-front.
     resolve_permission_queue_transition(agent);
-
-    // "Enable always-approve" side effect: flip YOLO, persist, and notify
-    // So the user couldn't have selected this option
-    // The `is_yolo()` guard is defensive; a redundant call would re-emit the toast and a duplicate `PersistPermissionMode` effect, but is safe
-    if enable_always_approve {
-        let already_on = app
-            .agents
-            .get(&id)
-            .map(|a| a.session.is_yolo())
-            .unwrap_or(false);
-        if !already_on {
-            return set_yolo_mode(app, true);
-        }
-    }
 
     vec![]
 }

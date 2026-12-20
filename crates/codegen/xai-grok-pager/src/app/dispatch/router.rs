@@ -31,8 +31,8 @@ use super::import_claude::{
 use super::interject::dispatch_interject;
 use super::jump::{dispatch_jump_dismiss, dispatch_jump_picker_select, dispatch_jump_show_picker};
 use super::modes::{
-    dispatch_cycle_mode, dispatch_enter_plan_mode, dispatch_show_plan, dispatch_toggle_yolo,
-    set_permission_mode, set_plan_mode, set_yolo_mode,
+    dispatch_cycle_mode, dispatch_enter_plan_mode, dispatch_show_plan, set_permission_mode,
+    set_plan_mode,
 };
 use super::notes::{
     dispatch_enter_remember_mode, dispatch_open_feedback_modal,
@@ -1128,7 +1128,6 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
             opted_in,
             xai_grok_telemetry::events::CodingDataConsentSource::Settings,
         ),
-        Action::ToggleYolo => dispatch_toggle_yolo(app),
         Action::ToggleMultiline => dispatch_toggle_multiline(app),
         Action::ToggleVimMode => dispatch_toggle_vim_mode(app),
         Action::SetVimMode(v) => set_vim_mode(app, v),
@@ -1151,7 +1150,6 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
         Action::SetDefaultSelectedPermission(s) => set_default_selected_permission(app, s),
         Action::SetScreenMode(s) => set_screen_mode(app, s),
         Action::ToggleTimestamps => dispatch_toggle_timestamps(app),
-        Action::SetYoloMode(v) => set_yolo_mode(app, v),
         Action::SetPermissionMode(kind) => set_permission_mode(app, kind),
         Action::SetMultilineMode(v) => set_multiline_mode(app, v),
         Action::SetTimestamps(v) => set_timestamps(app, v),
