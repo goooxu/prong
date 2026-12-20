@@ -44,6 +44,9 @@ use xai_grok_tools::implementations::grok_build::task::types::{
     SessionIdResource, SubagentDepthCounter, SubagentDescribeOutcome, SubagentResult,
     SubagentValidateTypeOutcome,
 };
+use xai_grok_tools::implementations::grok_build::update_goal::{
+    GoalUpdateHandle, RejectReason, UpdateGoalAck, UpdateGoalEnvelope,
+};
 use xai_grok_tools::implementations::{grok_build, opencode};
 use xai_grok_tools::notification::types::{ToolNotification, ToolNotificationHandle};
 use xai_grok_tools::registry::types::{
@@ -416,6 +419,19 @@ impl ProngToolkit {
         )
         .await
         .map_err(|e| anyhow::anyhow!("failed initializing Prong 17-tool bridge: {e}"))?;
+
+        // 5b. Wire `update_goal` tool handler backed by `<session_dir>/.state/goal.json`
+        {
+            let (goal_tx, mut goal_rx) = mpsc::unbounded_channel::<UpdateGoalEnvelope>();
+            bridge.update_resource(GoalUpdateHandle(goal_tx)).await;
+            let goal_session_dir = opts.session_dir.clone();
+            tokio::task::spawn_local(async move {
+                while let Some((input, ack_tx)) = goal_rx.recv().await {
+                    let ack = handle_goal_tool_update(&goal_session_dir, input);
+                    let _ = ack_tx.send(ack);
+                }
+            });
+        }
 
         // 5. Wire interactive `ask_user_question` reverse-RPC over ACP when gateway is present
         if let Some(gw) = opts.gateway.clone() {
@@ -1331,6 +1347,58 @@ impl ChildRunner for ProngChildRunner {
 // ---------------------------------------------------------------------------
 // Small presentation & conversion helpers
 // ---------------------------------------------------------------------------
+
+fn handle_goal_tool_update(
+    session_dir: &std::path::Path,
+    input: xai_grok_tools::implementations::grok_build::update_goal::UpdateGoalInput,
+) -> UpdateGoalAck {
+    use crate::freehand::acp_bridge::{load_prong_goal, save_prong_goal};
+
+    let Some(mut goal) = load_prong_goal(session_dir) else {
+        return UpdateGoalAck::Rejected {
+            reason: RejectReason::HarnessDisabled,
+            detail: "No active goal. Start one with `/goal <objective>` first.".to_string(),
+        };
+    };
+
+    if input.completed == Some(true) {
+        if goal.status != "active" {
+            return UpdateGoalAck::Rejected {
+                reason: RejectReason::NonActive,
+                detail: format!("Cannot complete goal while status is '{}'.", goal.status),
+            };
+        }
+        goal.status = "completed".to_string();
+        if let Some(msg) = input.message.filter(|m| !m.trim().is_empty()) {
+            goal.last_note = Some(msg);
+        }
+        save_prong_goal(session_dir, Some(&goal));
+        return UpdateGoalAck::CompletedWithoutClassifier;
+    }
+
+    if let Some(reason) = input.blocked_reason.filter(|r| !r.trim().is_empty()) {
+        if goal.status != "active" {
+            return UpdateGoalAck::Rejected {
+                reason: RejectReason::BlockedAgainstNonActive,
+                detail: format!("Cannot mark goal blocked while status is '{}'.", goal.status),
+            };
+        }
+        goal.status = "blocked".to_string();
+        goal.last_note = Some(reason.clone());
+        save_prong_goal(session_dir, Some(&goal));
+        return UpdateGoalAck::Accepted {
+            summary: format!("Goal marked blocked: {reason}"),
+        };
+    }
+
+    let summary = input
+        .message
+        .filter(|m| !m.trim().is_empty())
+        .unwrap_or_else(|| "Goal progress logged.".to_string());
+    goal.last_note = Some(summary.clone());
+    save_prong_goal(session_dir, Some(&goal));
+    UpdateGoalAck::Accepted { summary }
+}
 
 fn format_tool_title(name: &str, args: &Value) -> String {
     match name {

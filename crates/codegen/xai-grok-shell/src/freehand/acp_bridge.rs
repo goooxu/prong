@@ -1763,9 +1763,11 @@ async fn handle_ext_recap(
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-struct ProngGoalState {
-    objective: String,
-    status: String,
+pub(crate) struct ProngGoalState {
+    pub objective: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_note: Option<String>,
 }
 
 enum GoalCommandOutcome {
@@ -1786,13 +1788,13 @@ fn parse_goal_slash_command(input: &str) -> Option<&str> {
     }
 }
 
-fn load_prong_goal(session_dir: &std::path::Path) -> Option<ProngGoalState> {
+pub(crate) fn load_prong_goal(session_dir: &std::path::Path) -> Option<ProngGoalState> {
     let path = session_dir.join(".state").join("goal.json");
     let raw = std::fs::read_to_string(path).ok()?;
     serde_json::from_str(&raw).ok()
 }
 
-fn save_prong_goal(session_dir: &std::path::Path, state: Option<&ProngGoalState>) {
+pub(crate) fn save_prong_goal(session_dir: &std::path::Path, state: Option<&ProngGoalState>) {
     let path = session_dir.join(".state").join("goal.json");
     match state {
         Some(s) => {
@@ -1816,7 +1818,10 @@ async fn handle_prong_goal_command(
                 Some(h) => {
                     let fh = h.lock().await;
                     match load_prong_goal(&fh.session_dir) {
-                        Some(g) => format!("Goal ({}): {}", g.status, g.objective),
+                        Some(g) => match g.last_note {
+                            Some(note) => format!("Goal ({}): {} — {}", g.status, g.objective, note),
+                            None => format!("Goal ({}): {}", g.status, g.objective),
+                        },
                         None => "No active goal. Use `/goal <objective>` to set one.".to_string(),
                     }
                 }
@@ -1878,6 +1883,7 @@ async fn handle_prong_goal_command(
                 let state = ProngGoalState {
                     objective: objective.clone(),
                     status: "active".to_string(),
+                    last_note: None,
                 };
                 save_prong_goal(&fh.session_dir, Some(&state));
             }
