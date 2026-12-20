@@ -1821,23 +1821,22 @@ pub(crate) async fn run(
             app.deferred_startup.open_dashboard = true;
         }
     }
-    if minimal_will_open_session(&term_state, &app) {
+    if matches!(materialized, MaterializedStartup::ShowPicker) {
+        let picker_effs = dispatch::open_startup_session_picker(&mut app);
+        if process_effects(picker_effs, &mut tasks, &mut app, &progress_tx) {
+            return Ok(finish_run(&mut app));
+        }
+        presenter.request_presentation(&mut app, terminal, false);
+    } else if minimal_will_open_session(&term_state, &app) {
         if app.session_startup_allowed() {
             let effs = dispatch::dispatch(Action::NewSession, &mut app);
             // Track Minimal's initial empty session as an unused husk so picking
-            // an existing session via `/resume` (or `-r`) cleans it up immediately.
+            // an existing session via `/resume` cleans it up immediately.
             if let ActiveView::Agent(id) = app.active_view {
                 app.optimistic_home_husk = Some(id);
             }
             if process_effects(effs, &mut tasks, &mut app, &progress_tx) {
                 return Ok(finish_run(&mut app));
-            }
-            if matches!(materialized, MaterializedStartup::ShowPicker) {
-                app.exit_on_startup_picker_cancel = true;
-                let picker_effs = dispatch::dispatch(Action::ShowSessionPicker, &mut app);
-                if process_effects(picker_effs, &mut tasks, &mut app, &progress_tx) {
-                    return Ok(finish_run(&mut app));
-                }
             }
             presenter.request_presentation(&mut app, terminal, false);
         } else {

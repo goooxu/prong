@@ -362,6 +362,64 @@ pub(in crate::app::dispatch) fn dispatch_new_session_from_tab(app: &mut AppView)
     let mut effects = dispatch_new_session_inner(app, None);
     effects
 }
+/// Open the interactive `/resume` picker directly on startup (bare `-r` / `--resume`)
+/// without creating any backend session, allocating a session ID, or touching disk.
+pub(crate) fn open_startup_session_picker(app: &mut AppView) -> Vec<Effect> {
+    let agent_id = AgentId(app.next_agent_id);
+    app.next_agent_id += 1;
+    let mut scrollback = ScrollbackState::new();
+    scrollback.set_appearance(app.appearance.clone());
+    let agent = AgentView::from_app(
+        app,
+        AgentSession {
+            id: agent_id,
+            acp_tx: app.acp_tx.clone(),
+            session_id: None,
+            models: app.models.clone(),
+            state: AgentState::Idle,
+            tracker: AcpUpdateTracker::new(),
+            cwd: app.cwd.clone(),
+            is_worktree: false,
+            forked_from: None,
+            pending_prompts: std::collections::VecDeque::new(),
+            next_queue_id: 0,
+            yolo_mode: app.default_yolo,
+            auto_mode: inherit_auto_mode(app),
+            prompt_history: Vec::new(),
+            prompt_history_loading: false,
+            loading_replay: false,
+            restore_degree: None,
+            rate_limited: false,
+            model_incompatible: false,
+            credit_limit_blocked: false,
+            free_usage_blocked: false,
+            available_commands: app.bootstrap_acp_commands.clone(),
+            available_commands_generation: 1,
+            available_tools: None,
+            model_switch_pending: false,
+            hook_block_hold: false,
+            blocked_prompt: None,
+            user_model_preference: None,
+            deferred_model_switch: app.deferred_model_switch_from_cli(),
+            bg_tasks: std::collections::BTreeMap::new(),
+            bg_tool_call_to_task: std::collections::HashMap::new(),
+            scheduled_tasks: std::collections::HashMap::new(),
+            in_flight_prompt: None,
+            compact_held_prompt: None,
+            current_prompt_id: None,
+            created_via_new: false,
+        },
+        scrollback,
+    );
+    app.agents.insert(agent_id, agent);
+    switch_to_agent(app, agent_id, SwitchCause::New);
+    app.optimistic_home_husk = Some(agent_id);
+    app.exit_on_startup_picker_cancel = true;
+    app.minimal_state.welcome_pending = false;
+    app.finish_startup(xai_grok_telemetry::startup::StartupOutcome::Ok);
+    super::load::dispatch_show_session_picker(app)
+}
+
 /// Sibling that returns the new `AgentId` alongside the effects.
 /// Used by `dispatch_dashboard_dispatch` so it doesn't rely on the (correct-but-brittle) `app.agents.last()` lookup.
 pub(in crate::app::dispatch) fn dispatch_new_session_inner_with_id(
