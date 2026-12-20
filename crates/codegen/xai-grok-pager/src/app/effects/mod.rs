@@ -709,11 +709,6 @@ pub(crate) fn execute(
                                 "query".into(),
                                 serde_json::Value::String(q.clone()),
                             );
-                        } else {
-                            obj.insert(
-                                "allowRelax".into(),
-                                serde_json::Value::Bool(true),
-                            );
                         }
                         if let Some(kinds) = &kind_filter {
                             obj.insert(

@@ -112,15 +112,17 @@ pub(crate) fn handle_pending_delete_key(
     let Event::Key(k) = ev else {
         return PendingDeleteKey::NotArmed;
     };
-    if k.kind != KeyEventKind::Press || !k.modifiers.is_empty() {
+    if k.kind != KeyEventKind::Press
+        || !(k.modifiers.is_empty() || k.modifiers == crossterm::event::KeyModifiers::SHIFT)
+    {
         return PendingDeleteKey::NotArmed;
     }
     match k.code {
-        KeyCode::Char('y') => pending
+        KeyCode::Char('y' | 'Y') => pending
             .take()
             .map(PendingDeleteKey::Confirm)
             .unwrap_or(PendingDeleteKey::Cancel),
-        KeyCode::Char('n') => {
+        KeyCode::Char('n' | 'N') => {
             *pending = None;
             PendingDeleteKey::Cancel
         }

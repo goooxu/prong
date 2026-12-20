@@ -676,6 +676,9 @@ pub struct AppView {
     /// Welcome husk. Survives reveal, which clears `home_session_agent`.
     /// Not set for `/new`.
     pub optimistic_home_husk: Option<AgentId>,
+    /// Set when launched directly into the `/resume` picker via bare `-r` / `--resume`:
+    /// pressing `Esc` exits Prong cleanly instead of dropping into a fresh empty session.
+    pub exit_on_startup_picker_cancel: bool,
     /// Sticky flag: set once the user types in the welcome prompt, hides the tip for the rest of the session (even if the input is cleared).
     pub welcome_tip_typing_dismissed: bool,
     /// Effects queued by notification handlers (drained by the event loop).
@@ -1395,6 +1398,7 @@ impl AppView {
             welcome_prompt_focused: true,
             home_session_agent: None,
             optimistic_home_husk: None,
+            exit_on_startup_picker_cancel: false,
             welcome_tip_typing_dismissed: false,
             pending_effects: Vec::new(),
             pending_editor: None,

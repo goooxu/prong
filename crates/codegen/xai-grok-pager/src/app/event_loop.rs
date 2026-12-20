@@ -1821,22 +1821,22 @@ pub(crate) async fn run(
             app.deferred_startup.open_dashboard = true;
         }
     }
-    if minimal_will_open_session(&term_state, &app) {
+    if matches!(materialized, MaterializedStartup::ShowPicker) {
+        let picker_effs = dispatch::open_startup_session_picker(&mut app);
+        if process_effects(picker_effs, &mut tasks, &mut app, &progress_tx) {
+            return Ok(finish_run(&mut app));
+        }
+        presenter.request_presentation(&mut app, terminal, false);
+    } else if minimal_will_open_session(&term_state, &app) {
         if app.session_startup_allowed() {
             let effs = dispatch::dispatch(Action::NewSession, &mut app);
             // Track Minimal's initial empty session as an unused husk so picking
-            // an existing session via `/resume` (or `-r`) cleans it up immediately.
+            // an existing session via `/resume` cleans it up immediately.
             if let ActiveView::Agent(id) = app.active_view {
                 app.optimistic_home_husk = Some(id);
             }
             if process_effects(effs, &mut tasks, &mut app, &progress_tx) {
                 return Ok(finish_run(&mut app));
-            }
-            if matches!(materialized, MaterializedStartup::ShowPicker) {
-                let picker_effs = dispatch::dispatch(Action::ShowSessionPicker, &mut app);
-                if process_effects(picker_effs, &mut tasks, &mut app, &progress_tx) {
-                    return Ok(finish_run(&mut app));
-                }
             }
             presenter.request_presentation(&mut app, terminal, false);
         } else {
@@ -3117,12 +3117,17 @@ fn finish_run_with_stall_flush(
 fn finish_run(app: &mut AppView) -> RunResult {
     app.abandon_startup();
     let exit_info = app.active_agent().and_then(|agent| {
+        use crate::views::session_title;
         let sid = agent.session.session_id.as_ref()?;
+        let last_prompt = session_title::last_user_prompt_line(agent);
+        let last_response = session_title::last_agent_message_line(agent);
+        // Empty 0-turn sessions are never persisted (or pruned on exit); do not print
+        // a broken `Resume this session with:` hint pointing at a non-existent session.
+        if last_prompt.is_none() && last_response.is_none() {
+            return None;
+        }
         let summary = if app.screen_mode.is_fullscreen() {
-            use crate::views::session_title;
-            let last_prompt = session_title::last_user_prompt_line(agent);
-            let last_response = session_title::last_agent_message_line(agent);
-            (last_prompt.is_some() || last_response.is_some()).then(|| super::ExitSummary {
+            Some(super::ExitSummary {
                 title: session_title::entry_title(agent),
                 last_prompt,
                 last_response,

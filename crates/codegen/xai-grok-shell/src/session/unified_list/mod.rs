@@ -228,13 +228,12 @@ pub async fn build_unified_list(
     let exclude_conversations = excludes_conversations(&facet_filters, headless);
     let exclude_build = excludes_build(&facet_filters);
     let over = crate::session::merge::over_fetch(limit);
-    let cwd_scope = req.cwd_scope;
-    let can_relax = relax_eligible(RelaxGate {
-        opted_in: matches!(req.cwd_scope, CwdScope::RelaxIfEmpty),
-        no_facet_filters: facet_filters.is_empty(),
-        has_cwd: req.cwd.is_some(),
-        is_search: query.is_some(),
-    });
+    let cwd_scope = if req.cwd.is_some() {
+        CwdScope::Only
+    } else {
+        req.cwd_scope
+    };
+    let can_relax = false;
     let local_fut = async {
         if exclude_build {
             return LocalLane::default();

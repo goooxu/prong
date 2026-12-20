@@ -129,7 +129,7 @@ fn render_dim_line(buf: &mut Buffer, row: Rect, theme: &Theme, text: &str) {
 
 /// `/resume` session picker: Enter picks a session; `d` / `Ctrl+D` arms delete confirmation.
 const RESUME_FOOTER: &str =
-    "\u{2191}/\u{2193} navigate \u{00b7} enter confirm \u{00b7} d/ctrl+d delete \u{00b7} esc cancel";
+    "\u{2191}/\u{2193} navigate \u{00b7} enter confirm \u{00b7} d delete \u{00b7} esc cancel";
 const RESUME_DELETE_FOOTER: &str = "Delete this session?  y confirm \u{00b7} n cancel";
 
 /// `/mcps` list: Enter expands tools; reconnect is space (off then on); `r` re-lists status.

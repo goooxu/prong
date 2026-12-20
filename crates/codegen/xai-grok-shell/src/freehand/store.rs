@@ -591,7 +591,11 @@ pub fn list_sessions_in(
     let cwd_norm = cwd_filter.map(|p| dunce::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
     let mut sessions: Vec<SessionSummary> = entries
         .flatten()
-        .filter(|e| e.path().is_dir() && e.path().join("session.json").exists())
+        .filter(|e| {
+            !e.file_name().to_string_lossy().starts_with('.')
+                && e.path().is_dir()
+                && e.path().join("session.json").exists()
+        })
         .filter_map(|e| session_summary(&e.path()))
         .filter(|s| include_empty || s.turns > 0 || s.has_messages)
         .filter(|s| match &cwd_norm {
@@ -841,14 +845,30 @@ pub fn is_real_user_message(item: &Value) -> bool {
 /// (refuses deletion while a turn is running in another process).
 pub fn delete_session_in(sessions_root: &Path, query: &str) -> Result<String> {
     let dir = find_session_in(sessions_root, query, None)?;
-    let _guard = try_lock_session(&dir)?;
+    let guard = try_lock_session(&dir)?;
     let id = dir
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or(query)
         .to_string();
-    fs::remove_dir_all(&dir)
-        .with_context(|| format!("failed deleting session directory {}", dir.display()))?;
+    // Move to a hidden tombstone while still holding `.state/session.lock`, then
+    // release the lock fd BEFORE `remove_dir_all`. On NFS, unlinking an open
+    // `.state/session.lock` triggers a `.nfs*` silly-rename that makes `rmdir`
+    // fail with `ENOTEMPTY (Directory not empty)`.
+    let tombstone = sessions_root.join(format!(
+        ".deleting-{}-{}-{}",
+        id,
+        std::process::id(),
+        Uuid::new_v4().simple()
+    ));
+    let target = if fs::rename(&dir, &tombstone).is_ok() {
+        tombstone
+    } else {
+        dir
+    };
+    drop(guard);
+    fs::remove_dir_all(&target)
+        .with_context(|| format!("failed deleting session directory {}", target.display()))?;
     Ok(id)
 }
 
