@@ -17,7 +17,15 @@
 
 ## Quick install (Linux x86_64)
 
-Download the single 100% static binary (zero glibc dependency — works on Rocky/RHEL/CentOS, Ubuntu, Debian, Alpine) from [GitHub Releases](https://github.com/goooxu/prong/releases):
+Install the single 100% static binary (zero glibc dependency — works on Rocky/RHEL/CentOS, Ubuntu, Debian, Alpine) with automatic SHA-256 verification:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/goooxu/prong/main/install.sh | sh
+```
+
+Optional overrides: `PRONG_VERSION=v0.3.1` (default `latest`), `PRONG_INSTALL_DIR=/usr/local/bin` (default `~/.local/bin`).
+
+Or download the archive directly from [GitHub Releases](https://github.com/goooxu/prong/releases):
 
 ```sh
 mkdir -p ~/.local/bin
