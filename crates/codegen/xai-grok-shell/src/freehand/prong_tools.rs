@@ -323,6 +323,37 @@ impl ProngToolkit {
                                 }
                             }
                         }
+                        ToolNotification::MonitorEvent(event) => {
+                            if let Some(owner) = event.owner_session_id.as_deref()
+                                && owner != sid.0.as_ref()
+                            {
+                                continue;
+                            }
+                            if let Some(ref gw) = gw_opt {
+                                let notif = crate::extensions::notification::SessionNotification {
+                                    session_id: sid.clone(),
+                                    update: crate::extensions::notification::SessionUpdate::MonitorEvent {
+                                        task_id: event.task_id.clone(),
+                                        description: event.description.clone(),
+                                        event_text: event.raw_text.clone(),
+                                    },
+                                    meta: None,
+                                };
+                                if let Ok(raw) = serde_json::value::to_raw_value(&notif) {
+                                    let ext = acp::ExtNotification::new(
+                                        "x.ai/monitor_event",
+                                        raw.into(),
+                                    );
+                                    let _ = gw.ext_notification(ext).await;
+                                }
+                            }
+                            if let Some(ref tx) = wake_tx {
+                                let _ = tx.send(BackgroundWakeEvent {
+                                    prompt_id: format!("notifications-{}", uuid::Uuid::now_v7()),
+                                    message: event.event_text,
+                                });
+                            }
+                        }
                         _ => {}
                     }
                 }
