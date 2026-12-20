@@ -383,11 +383,37 @@ impl FreehandAgent {
         )
     }
 
-    /// Execute one full interactive/headless user turn (model <-> bash tool loop until
+    /// Execute one full interactive/headless user turn (model <-> tool loop until
     /// the model replies without a tool call or hits `max_rounds`).
     pub async fn run_user_turn(
         &mut self,
         user_input: &str,
+        max_rounds: Option<usize>,
+        cancel: CancellationToken,
+        on_event: impl FnMut(FreehandEvent),
+    ) -> Result<TurnOutcome> {
+        self.run_turn_inner(user_input, true, max_rounds, cancel, on_event)
+            .await
+    }
+
+    /// Execute a server-initiated synthetic wake turn (e.g., completed background bash task or
+    /// background subagent): skips user-turn snapshots and `messages.json`, appends the
+    /// `<system-reminder>` notification into `transcript.json`, and runs the full model+tool loop.
+    pub async fn run_synthetic_turn(
+        &mut self,
+        wake_message: &str,
+        max_rounds: Option<usize>,
+        cancel: CancellationToken,
+        on_event: impl FnMut(FreehandEvent),
+    ) -> Result<TurnOutcome> {
+        self.run_turn_inner(wake_message, false, max_rounds, cancel, on_event)
+            .await
+    }
+
+    async fn run_turn_inner(
+        &mut self,
+        user_input: &str,
+        record_user_turn: bool,
         max_rounds: Option<usize>,
         cancel: CancellationToken,
         mut on_event: impl FnMut(FreehandEvent),
@@ -398,22 +424,27 @@ impl FreehandAgent {
         self.load_transcript_if_edited("between turns", &mut on_event);
 
         // Record pre-turn git workspace snapshot & upstream-compatible messages.json record
-        let items_before = self.items.len();
-        let start_commit = match self.snapshots.checkpoint(user_input) {
-            Ok(Some(entry)) => Some(entry.commit),
-            Ok(None) => None,
-            Err(err) => {
-                let note = format!("[harness] snapshot checkpoint skipped ({err})");
-                on_event(FreehandEvent::HarnessNote(note));
-                None
-            }
+        let start_commit = if record_user_turn {
+            let items_before = self.items.len();
+            let commit = match self.snapshots.checkpoint(user_input) {
+                Ok(Some(entry)) => Some(entry.commit),
+                Ok(None) => None,
+                Err(err) => {
+                    let note = format!("[harness] snapshot checkpoint skipped ({err})");
+                    on_event(FreehandEvent::HarnessNote(note));
+                    None
+                }
+            };
+            let _user_index = append_user_message_record(
+                &self.session_dir,
+                user_input,
+                items_before,
+                commit.clone(),
+            )?;
+            commit
+        } else {
+            None
         };
-        let _user_index = append_user_message_record(
-            &self.session_dir,
-            user_input,
-            items_before,
-            start_commit.clone(),
-        )?;
 
         self.flush_pending_notes();
         self.items.push(user_text_item(user_input));

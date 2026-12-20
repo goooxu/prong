@@ -65,6 +65,14 @@ use xai_grok_workspace::permission::{PermissionHandle, spawn_permission_manager_
 const MAX_TOOL_RESULT_BYTES: usize = 64 * 1024;
 const MAX_CLASSIFIER_TURNS: usize = 16;
 
+/// Synthetic wake request emitted when a background bash task, monitor, or background
+/// subagent finishes so the parent Prong session automatically resumes the conversation.
+#[derive(Debug, Clone)]
+pub(crate) struct BackgroundWakeEvent {
+    pub prompt_id: String,
+    pub message: String,
+}
+
 /// Construction parameters for [`ProngToolkit`].
 pub(crate) struct ProngToolkitOptions {
     pub session_id: acp::SessionId,
@@ -79,6 +87,8 @@ pub(crate) struct ProngToolkitOptions {
     /// Optional pre-existing [`PermissionHandle`] (reused by child subagents).
     pub inherited_permissions: Option<PermissionHandle>,
     pub subagent_depth: u32,
+    /// Optional wake sink for auto-waking the parent session when a background task/subagent finishes.
+    pub wake_tx: Option<mpsc::UnboundedSender<BackgroundWakeEvent>>,
 }
 
 /// Result of executing one tool call through [`ProngToolkit`].
@@ -209,31 +219,111 @@ impl ProngToolkit {
             }
         };
 
-        // 2. Notification stream (forwards live bash streaming chunks to ACP Minimal TUI)
+        // 2. Notification stream (forwards live bash chunks, backgrounded-task UI updates,
+        // and completed-task auto-wake triggers to Minimal TUI & the parent session wake loop).
         let (notif_tx, mut notif_rx) = mpsc::unbounded_channel::<ToolNotification>();
         let notification_handle = ToolNotificationHandle::new(notif_tx);
-        if let Some(gw) = opts.gateway.clone() {
+        {
+            let gw_opt = opts.gateway.clone();
             let sid = opts.session_id.clone();
+            let wake_tx = opts.wake_tx.clone();
             tokio::task::spawn_local(async move {
                 while let Some(notif) = notif_rx.recv().await {
-                    if let ToolNotification::BashOutputChunk(chunk) = notif {
-                        let text = chunk.base.output_lossy();
-                        if !text.is_empty() {
-                            let update = acp::ToolCallUpdate::new(
-                                acp::ToolCallId::new(chunk.base.tool_call_id),
-                                acp::ToolCallUpdateFields::new()
-                                    .status(acp::ToolCallStatus::InProgress)
-                                    .content(vec![acp::ToolCallContent::from(
-                                        acp::ContentBlock::Text(acp::TextContent::new(text)),
-                                    )]),
-                            );
-                            let _ = gw
-                                .session_notification(acp::SessionNotification::new(
-                                    sid.clone(),
-                                    acp::SessionUpdate::ToolCallUpdate(update),
-                                ))
-                                .await;
+                    match notif {
+                        ToolNotification::BashOutputChunk(chunk) => {
+                            let Some(ref gw) = gw_opt else { continue };
+                            let text = chunk.base.output_lossy();
+                            if !text.is_empty() {
+                                let update = acp::ToolCallUpdate::new(
+                                    acp::ToolCallId::new(chunk.base.tool_call_id),
+                                    acp::ToolCallUpdateFields::new()
+                                        .status(acp::ToolCallStatus::InProgress)
+                                        .content(vec![acp::ToolCallContent::from(
+                                            acp::ContentBlock::Text(acp::TextContent::new(text)),
+                                        )]),
+                                );
+                                let _ = gw
+                                    .session_notification(acp::SessionNotification::new(
+                                        sid.clone(),
+                                        acp::SessionUpdate::ToolCallUpdate(update),
+                                    ))
+                                    .await;
+                            }
                         }
+                        ToolNotification::BashExecutionBackgrounded(bg) => {
+                            if let Some(ref gw) = gw_opt {
+                                let notif = crate::extensions::notification::SessionNotification {
+                                    session_id: sid.clone(),
+                                    update: crate::extensions::notification::SessionUpdate::TaskBackgrounded {
+                                        tool_call_id: bg.base.tool_call_id.clone(),
+                                        task_id: bg.task_id.clone(),
+                                        command: bg.base.command.clone(),
+                                        cwd: bg.base.cwd.to_string_lossy().to_string(),
+                                        output_file: bg.output_file.to_string_lossy().to_string(),
+                                        monitor_description: bg.monitor_description.clone(),
+                                        description: bg.description.clone(),
+                                    },
+                                    meta: None,
+                                };
+                                if let Ok(raw) = serde_json::value::to_raw_value(&notif) {
+                                    let ext = acp::ExtNotification::new(
+                                        "x.ai/task_backgrounded",
+                                        raw.into(),
+                                    );
+                                    let _ = gw.ext_notification(ext).await;
+                                }
+                            }
+                        }
+                        ToolNotification::TaskCompleted(task_snapshot) => {
+                            let is_monitor = task_snapshot.kind
+                                == xai_grok_tools::computer::types::TaskKind::Monitor;
+                            let task_id = task_snapshot.task_id.clone();
+                            let will_wake = if task_snapshot.is_auto_wake_suppressed() {
+                                false
+                            } else if let Some(ref tx) = wake_tx {
+                                let body = if is_monitor {
+                                    xai_grok_tools::reminders::task_completion::format_monitor_completion(
+                                        &task_snapshot,
+                                        Some("get_terminal_command_output"),
+                                    )
+                                } else {
+                                    xai_grok_tools::reminders::task_completion::format_bash_completion(
+                                        &task_snapshot,
+                                        Some("get_terminal_command_output"),
+                                        Some("read_file"),
+                                    )
+                                };
+                                let message = xai_grok_tools::reminders::wrap_reminder(&body);
+                                tx.send(BackgroundWakeEvent {
+                                    prompt_id: format!("task-completed-{task_id}"),
+                                    message,
+                                })
+                                .is_ok()
+                            } else {
+                                false
+                            };
+                            if let Some(ref gw) = gw_opt {
+                                let mut notification =
+                                    crate::extensions::notification::SessionNotification {
+                                        session_id: sid.clone(),
+                                        update: crate::extensions::notification::SessionUpdate::TaskCompleted {
+                                            task_snapshot,
+                                            will_wake,
+                                        },
+                                        meta: None,
+                                    };
+                                if let Some(params) =
+                                    crate::tools::task_completed_frame::encode(&mut notification)
+                                {
+                                    let ext = acp::ExtNotification::new(
+                                        crate::tools::task_completed_frame::METHOD,
+                                        params.into_inner().into(),
+                                    );
+                                    let _ = gw.ext_notification(ext).await;
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                 }
             });
@@ -245,6 +335,7 @@ impl ProngToolkit {
         let runner = ProngChildRunner {
             parent_session_id: opts.session_id.clone(),
             gateway: opts.gateway.clone(),
+            wake_tx: opts.wake_tx.clone(),
             cwd: opts.cwd.clone(),
             endpoint: endpoint.clone(),
             permissions: permissions.clone(),
@@ -803,6 +894,7 @@ async fn emit_xai_session_notification(
 struct ProngChildRunner {
     parent_session_id: acp::SessionId,
     gateway: Option<GatewaySender>,
+    wake_tx: Option<mpsc::UnboundedSender<BackgroundWakeEvent>>,
     cwd: PathBuf,
     endpoint: Arc<RwLock<FreehandEndpointConfig>>,
     permissions: PermissionHandle,
@@ -976,6 +1068,7 @@ impl ChildRunner for ProngChildRunner {
                 cli_permission_rules: vec![],
                 inherited_permissions: Some(permissions),
                 subagent_depth: next_depth,
+                wake_tx: None,
             })
             .await
             {
@@ -1166,9 +1259,36 @@ impl ChildRunner for ProngChildRunner {
 
     fn on_completed(
         &self,
-        _completion: ChildCompletion<Self::CompletionData>,
+        completion: ChildCompletion<Self::CompletionData>,
         terminal_published: Box<dyn FnOnce() + Send>,
     ) {
+        if completion.disposition.backgrounded
+            && completion.disposition.should_surface
+            && let Some(ref tx) = self.wake_tx
+        {
+            let status = if completion.result.cancelled {
+                "cancelled"
+            } else if completion.result.success {
+                "completed"
+            } else {
+                "failed"
+            };
+            let detail = if let Some(ref err) = completion.result.error {
+                format!("Error: {err}")
+            } else {
+                truncate_utf8(&completion.result.output, 8192)
+            };
+            let body = format!(
+                "Background subagent '{}' ({}) {status} in {:.1}s.\n\nResult:\n{detail}",
+                completion.request.description,
+                completion.request.id,
+                completion.result.duration_ms as f64 / 1000.0,
+            );
+            let _ = tx.send(BackgroundWakeEvent {
+                prompt_id: format!("subagent-completed-{}", completion.request.id),
+                message: xai_grok_tools::reminders::wrap_reminder(&body),
+            });
+        }
         terminal_published();
     }
 
