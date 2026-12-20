@@ -76,11 +76,6 @@ pub async fn follow_up_steer_enabled() -> bool {
     enabled
 }
 
-/// Persist `[ui].compact_mode` via `update_config`.
-pub async fn set_compact_mode(value: bool) -> Result<()> {
-    update_config(|cfg| cfg.ui.compact_mode = value).await
-}
-
 /// Persist `[ui].show_timestamps` via `update_config`.
 /// `UiConfig::show_timestamps` is `Option<bool>` (pager-side `None` means "use default"), so we wrap.
 pub async fn set_show_timestamps(value: bool) -> Result<()> {
@@ -331,37 +326,6 @@ pub(super) fn write_feature_override(
     })
 }
 
-/// Persist `[ui].fork_secondary_model` via `update_config`. Caller must validate against the model catalog. Empty string restores the built-in default. A length over [`MAX_DEFAULT_MODEL_LEN`] returns `Err`.
-pub async fn set_fork_secondary_model(value: String) -> Result<()> {
-    if value.len() > MAX_DEFAULT_MODEL_LEN {
-        anyhow::bail!(
-            "fork_secondary_model name too long ({} > {} bytes)",
-            value.len(),
-            MAX_DEFAULT_MODEL_LEN
-        );
-    }
-    update_config(|cfg| {
-        cfg.ui.fork_secondary_model = if value.is_empty() {
-            crate::models::default_model().to_string()
-        } else {
-            value
-        };
-    })
-    .await
-}
-
-/// Bounds for [`set_max_thoughts_width`].
-/// They mirror the pager's registry consts; a CI test pins the agreement.
-const MAX_THOUGHTS_WIDTH_SHELL_MIN: i64 = 40;
-const MAX_THOUGHTS_WIDTH_SHELL_MAX: i64 = 500;
-
-/// Persist `[ui].max_thoughts_width` via `update_config`.
-/// Defensively clamps to `[40, 500]` at the shell boundary.
-pub async fn set_max_thoughts_width(value: i64) -> Result<()> {
-    let clamped = value.clamp(MAX_THOUGHTS_WIDTH_SHELL_MIN, MAX_THOUGHTS_WIDTH_SHELL_MAX) as u16;
-    update_config(|cfg| cfg.ui.max_thoughts_width = clamped).await
-}
-
 /// Persist `[ui].scroll_speed` via `update_config`.
 /// Defensively clamps to `[1, 100]` at the shell boundary.
 pub async fn set_scroll_speed(value: i64) -> Result<()> {
@@ -429,40 +393,11 @@ pub async fn set_collapsed_edit_blocks(value: bool) -> Result<()> {
 }
 
 /// Persist `[ui].keep_text_selection` (`flash` | `hold` | `word_select`).
-/// Clears the legacy `selection_highlight_duration_ms` and the retired `double_click_action` keys it supersedes so the two can never drift.
-/// This makes any Settings write a one-shot disk migration away from the legacy keys.
 pub async fn set_keep_text_selection(value: String) -> Result<()> {
     update_config(|cfg| {
         cfg.ui.keep_text_selection = Some(value);
-        cfg.ui.selection_highlight_duration_ms = None;
-        cfg.ui.double_click_action = None;
     })
     .await
-}
-
-/// Persist `[ui].render_mermaid` via `update_config`.
-/// Value is one of the canonical strings `auto` | `on` | `off`.
-pub async fn set_render_mermaid(value: String) -> Result<()> {
-    update_config(|cfg| cfg.ui.render_mermaid = Some(value)).await
-}
-
-
-/// Persist `[ui].voice_capture_mode` via `update_config`.
-/// Value is one of the canonical strings `toggle` | `hold`.
-pub async fn set_voice_capture_mode(value: String) -> Result<()> {
-    update_config(|cfg| cfg.ui.voice_capture_mode = Some(value)).await
-}
-
-/// Persist `[ui].voice_stt_language` via `update_config`.
-/// Value is a canonical language code from the settings catalog (`en`, `es`, …) or `auto` (system locale, falling back to English).
-pub async fn set_voice_stt_language(value: String) -> Result<()> {
-    update_config(|cfg| cfg.ui.voice_stt_language = Some(value)).await
-}
-
-/// Persist `[ui].voice_keybind_enabled` via `update_config`.
-/// When `false` the Ctrl+Space / F8 voice chord is ignored (`/voice` still works).
-pub async fn set_voice_keybind_enabled(value: bool) -> Result<()> {
-    update_config(|cfg| cfg.ui.voice_keybind_enabled = Some(value)).await
 }
 
 /// Persist `[ui].default_selected_permission` via `update_config`.

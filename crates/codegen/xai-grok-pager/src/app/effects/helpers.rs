@@ -993,14 +993,6 @@ pub(crate) async fn persist_setting(
         format!("persist_setting({key}) expected {expected}, got {got:?}")
     }
     match key {
-        "compact_mode" => {
-            let SettingValue::Bool(b) = value else {
-                return Err(kind_mismatch("compact_mode", "Bool", &value));
-            };
-            xai_grok_shell::util::config::set_compact_mode(b)
-                .await
-                .map_err(|e| e.to_string())
-        }
         "trace_upload" => {
             let SettingValue::Bool(b) = value else {
                 return Err(kind_mismatch("trace_upload", "Bool", &value));
@@ -1024,14 +1016,6 @@ pub(crate) async fn persist_setting(
             xai_grok_shell::util::config::set_show_timestamps(b)
                 .await
                 .map_err(|e| e.to_string())
-        }
-        "dashboard_preview" => {
-            let SettingValue::Bool(enabled) = value else {
-                return Err(kind_mismatch("dashboard_preview", "Bool", &value));
-            };
-            xai_grok_shell::util::config::set_dashboard_preview(enabled)
-                .await
-                .map_err(|error| error.to_string())
         }
         "page_flip_on_send" => {
             let SettingValue::Bool(b) = value else {
@@ -1328,14 +1312,6 @@ pub(crate) async fn persist_setting(
                 .map_err(|e| e.to_string())?
                 .map_err(|e| e.to_string())
         }
-        "render_mermaid" => {
-            let SettingValue::Enum(s) = value else {
-                return Err(kind_mismatch("render_mermaid", "Enum", &value));
-            };
-            xai_grok_shell::util::config::set_render_mermaid(s.to_string())
-                .await
-                .map_err(|e| e.to_string())
-        }
         "screen_mode" => {
             let SettingValue::Enum(s) = value else {
                 return Err(kind_mismatch("screen_mode", "Enum", &value));
@@ -1344,51 +1320,11 @@ pub(crate) async fn persist_setting(
                 .await
                 .map_err(|e| e.to_string())
         }
-        "voice_keybind_enabled" => {
-            let SettingValue::Bool(b) = value else {
-                return Err(kind_mismatch("voice_keybind_enabled", "Bool", &value));
-            };
-            xai_grok_shell::util::config::set_voice_keybind_enabled(b)
-                .await
-                .map_err(|e| e.to_string())
-        }
-        "voice_capture_mode" => {
-            let SettingValue::Enum(s) = value else {
-                return Err(kind_mismatch("voice_capture_mode", "Enum", &value));
-            };
-            xai_grok_shell::util::config::set_voice_capture_mode(s.to_string())
-                .await
-                .map_err(|e| e.to_string())
-        }
-        "voice_stt_language" => {
-            let SettingValue::Enum(s) = value else {
-                return Err(kind_mismatch("voice_stt_language", "Enum", &value));
-            };
-            xai_grok_shell::util::config::set_voice_stt_language(s.to_string())
-                .await
-                .map_err(|e| e.to_string())
-        }
-        "max_thoughts_width" => {
-            let SettingValue::Int(i) = value else {
-                return Err(kind_mismatch("max_thoughts_width", "Int", &value));
-            };
-            xai_grok_shell::util::config::set_max_thoughts_width(i)
-                .await
-                .map_err(|e| e.to_string())
-        }
         "auto_update" => {
             let SettingValue::Bool(b) = value else {
                 return Err(kind_mismatch("auto_update", "Bool", &value));
             };
             xai_grok_shell::util::config::set_auto_update(b)
-                .await
-                .map_err(|e| e.to_string())
-        }
-        "fork_secondary_model" => {
-            let SettingValue::String(s) = value else {
-                return Err(kind_mismatch("fork_secondary_model", "String", &value));
-            };
-            xai_grok_shell::util::config::set_fork_secondary_model(s)
                 .await
                 .map_err(|e| e.to_string())
         }

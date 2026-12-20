@@ -911,7 +911,6 @@ fn build_rows(registry: &SettingsRegistry, visibility: RowVisibility) -> Vec<Row
 /// Construct the typed `Action::Set*` for a Bool setting.
 pub(super) fn action_for_bool(key: SettingKey, new: bool) -> Option<Action> {
     match key {
-        "compact_mode" => Some(Action::SetCompactMode(new)),
         "show_timestamps" => Some(Action::SetTimestamps(new)),
         "show_timeline" => Some(Action::SetTimeline(new)),
         "simple_mode" => Some(Action::SetSimpleMode(new)),
@@ -925,7 +924,6 @@ pub(super) fn action_for_bool(key: SettingKey, new: bool) -> Option<Action> {
         "contextual_hints.ssh_wrap" => Some(Action::SetContextualHintSshWrap(new)),
         "multiline_mode" => Some(Action::SetMultilineMode(new)),
         "vim_mode" => Some(Action::SetVimMode(new)),
-        "voice_keybind_enabled" => Some(Action::SetVoiceKeybindEnabled(new)),
         "remember_tool_approvals" => Some(Action::SetRememberToolApprovals(new)),
         "toolset.ask_user_question.timeout_enabled" => {
             Some(Action::SetAskUserQuestionTimeoutEnabled(new))
@@ -937,7 +935,6 @@ pub(super) fn action_for_bool(key: SettingKey, new: bool) -> Option<Action> {
         "prompt_suggestions" => Some(Action::SetPromptSuggestions(new)),
         "respect_manual_folds" => Some(Action::SetRespectManualFolds(new)),
         "page_flip_on_send" => Some(Action::SetPageFlipOnSend(new)),
-        "dashboard_preview" => Some(Action::SetDashboardPreview(new)),
         "confirm_before_rewind" => Some(Action::SetConfirmBeforeRewind(new)),
         "combine_queued_prompts" => Some(Action::SetCombineQueuedPrompts(new)),
 
@@ -1002,11 +999,6 @@ pub(super) fn action_for_enum_commit(key: SettingKey, choice: &'static str) -> O
             _ => None,
         },
         "screen_mode" => Some(Action::SetScreenMode(choice.to_string())),
-        "voice_capture_mode" => Some(Action::SetVoiceCaptureMode(choice.to_string())),
-        "voice_stt_language" => Some(Action::SetVoiceSttLanguage(choice.to_string())),
-        "render_mermaid" => {
-            crate::appearance::RenderMermaid::from_canonical(choice).map(Action::SetRenderMermaid)
-        }
         "keep_text_selection" => crate::appearance::TextSelection::from_canonical(choice)
             .map(Action::SetKeepTextSelection),
         // Junk canonicals fold to None, so Enter no-ops instead of mis-mapping
@@ -1040,15 +1032,6 @@ pub(super) fn action_for_string(
                     .map(Action::SetDefaultModel)
             }
         }
-        "fork_secondary_model" => {
-            if value.is_empty() {
-                Some(Action::ClearForkSecondaryModel)
-            } else {
-                snapshot
-                    .resolve_model_name(&value)
-                    .map(Action::SetForkSecondaryModel)
-            }
-        }
 
         _ => {
             let _ = value;
@@ -1061,7 +1044,6 @@ pub(super) fn action_for_string(
 /// Construct `Action::Set*` commit variant for an Int setting.
 pub(super) fn action_for_int(key: SettingKey, value: i64) -> Option<Action> {
     match key {
-        "max_thoughts_width" => Some(Action::SetMaxThoughtsWidth(value)),
         "scroll_speed" => Some(Action::SetScrollSpeed(value)),
         "scroll_lines" => Some(Action::SetScrollLines(value)),
         _ => None,

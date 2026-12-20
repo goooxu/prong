@@ -1213,10 +1213,6 @@ fn apply_requirements_inner(
         push("tools.respect_gitignore", format!("{val}"));
     }
     if let Some(val) = req_bool(req, "ui", "yolo") {
-        if config.ui.yolo != val {
-            config.ui.yolo = val;
-            push("ui.yolo", format!("{val}"));
-        }
         if !val && config.default_yolo_mode {
             config.default_yolo_mode = false;
             push("ui.yolo", "--yolo blocked".to_string());

@@ -394,9 +394,7 @@ pub fn apply_remote_keep_text_selection_default(remote_default: Option<&str>, ui
     let Some(value) = remote_default.and_then(TextSelection::from_canonical) else {
         return;
     };
-    let user_expressed_preference = ui.keep_text_selection.is_some()
-        || ui.selection_highlight_duration_ms.is_some()
-        || ui.double_click_action.as_deref() == Some("word_select");
+    let user_expressed_preference = ui.keep_text_selection.is_some();
     if user_expressed_preference {
         return;
     }
@@ -570,7 +568,7 @@ pub fn set_render_mermaid(value: RenderMermaid) {
 
 /// Seed all caches from the live `UiConfig` at startup so subsequent `load*()` calls never hit disk on the render hot path.
 pub fn prime(ui: &UiConfig) {
-    set(ui.compact_mode);
+    set(COMPACT_DEFAULT);
     set_timestamps(ui.show_timestamps.unwrap_or(TIMESTAMPS_DEFAULT));
     set_show_timeline(ui.show_timeline_enabled());
     set_page_flip_on_send(ui.page_flip_on_send_enabled());
@@ -617,22 +615,10 @@ fn load_bool_option_from_effective_config(key: &str) -> Option<bool> {
 /// Explicit `keep_text_selection` wins over a retired on-disk `double_click_action`.
 /// The remote soft default is applied at startup and does not change this resolution.
 fn text_selection_from_ui(ui: &UiConfig) -> TextSelection {
-    if let Some(kind) = ui
-        .keep_text_selection
+    ui.keep_text_selection
         .as_deref()
         .and_then(TextSelection::from_canonical)
-    {
-        return kind;
-    }
-    // The legacy keys apply only when keep_text_selection is unset or non-canonical
-    if ui.double_click_action.as_deref() == Some("word_select") {
-        return TextSelection::WordSelect;
-    }
-    match ui.selection_highlight_duration_ms {
-        Some(0) => TextSelection::Hold,
-        Some(_) => TextSelection::Flash,
-        None => KEEP_TEXT_SELECTION_DEFAULT,
-    }
+        .unwrap_or(KEEP_TEXT_SELECTION_DEFAULT)
 }
 
 fn load_keep_text_selection_from_effective_config() -> TextSelection {

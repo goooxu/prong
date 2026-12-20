@@ -98,7 +98,7 @@ pub fn resolve_collapsed_edit_blocks(
 /// [`UiConfig`]: crate::agent::config::UiConfig
 pub fn resolve_mouse_reporting_toggle(
     effective_config: Option<&TomlValue>,
-    ui: &crate::agent::config::UiConfig,
+    _ui: &crate::agent::config::UiConfig,
 ) -> crate::agent::config::Resolved<bool> {
     use crate::agent::config::BoolFlag;
     let from_effective = effective_config
@@ -106,7 +106,7 @@ pub fn resolve_mouse_reporting_toggle(
         .and_then(|ui| ui.get("mouse_reporting_toggle"))
         .and_then(|v| v.as_bool());
     BoolFlag::env("GROK_MOUSE_REPORTING_TOGGLE")
-        .config(from_effective.or(ui.mouse_reporting_toggle))
+        .config(from_effective)
         .resolve()
 }
 

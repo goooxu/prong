@@ -543,10 +543,8 @@ pub fn current_value_for(
 ) -> Option<SettingValue> {
     match key {
         // SHARED: UiConfig is the source of truth, the pager keeps a cache
-        "compact_mode" => Some(SettingValue::Bool(ui.compact_mode)),
         "show_timestamps" => Some(SettingValue::Bool(ui.show_timestamps.unwrap_or(true))),
         "show_timeline" => Some(SettingValue::Bool(ui.show_timeline_enabled())),
-        "dashboard_preview" => Some(SettingValue::Bool(ui.dashboard_preview_enabled())),
         // The cache is the send-path source of truth (same pattern as group_tool_verbs)
         "page_flip_on_send" => Some(SettingValue::Bool(
             crate::appearance::cache::load_page_flip_on_send(),
@@ -631,22 +629,6 @@ pub fn current_value_for(
         "screen_mode" => Some(SettingValue::Enum(canonical_screen_mode(
             ui.screen_mode.as_deref(),
         ))),
-        // SHELL: whether the Ctrl+Space or F8 chord is active; None means true
-        "voice_keybind_enabled" => {
-            Some(SettingValue::Bool(ui.voice_keybind_enabled.unwrap_or(true)))
-        }
-        // SHELL: canonicalized from `[ui].voice_capture_mode`; None falls back to "hold"
-        "voice_capture_mode" => Some(SettingValue::Enum(canonical_voice_capture_mode(
-            ui.voice_capture_mode.as_deref(),
-        ))),
-        // SHELL: canonicalized from `[ui].voice_stt_language`
-        // When unset, fall back to the live `voice_config.language` (snapshot mirror)
-        // That way an explicit `[voice].language` shows as the current choice instead of the registry default
-        "voice_stt_language" => Some(SettingValue::Enum(canonical_voice_stt_language(Some(
-            ui.voice_stt_language
-                .as_deref()
-                .unwrap_or(&pager.voice_stt_language),
-        )))),
         // Theme: unknown disk values fall through to the canonical default
         // auto_dark_theme and auto_light_theme additionally filter out "auto" (a circular reference)
         "theme" => Some(SettingValue::Enum(
@@ -668,12 +650,6 @@ pub fn current_value_for(
                 .and_then(crate::theme::canonical_name)
                 .filter(|s| *s != "auto")
                 .unwrap_or("grokday"),
-        )),
-        // render_mermaid: SHELL-owned (persisted to `[ui].render_mermaid`).
-        // Read from the process-wide cache mirror, which reflects the live value the render path uses
-        // The `vim_mode` snapshot field plays the same role for its setting
-        "render_mermaid" => Some(SettingValue::Enum(
-            crate::appearance::cache::load_render_mermaid().as_canonical(),
         )),
         // permission_mode: the live snapshot wins over the on-disk value
         // When yolo is on the value is "always-approve"; otherwise honor ui ("auto", "default", or "ask")
@@ -720,8 +696,6 @@ pub fn current_value_for(
         "default_model" => Some(SettingValue::String(
             pager.current_model_name.clone().unwrap_or_default(),
         )),
-        // max_thoughts_width: `u16` widened to `i64`.
-        "max_thoughts_width" => Some(SettingValue::Int(ui.max_thoughts_width as i64)),
         // coding_data_sharing: inverts the `_opt_out` bool.
         "coding_data_sharing" => Some(SettingValue::Enum(if pager.coding_data_sharing_opt_out {
             "opt-out"
@@ -734,22 +708,6 @@ pub fn current_value_for(
         )),
         // CLI batch: snapshot mirrors; `None` means the effective default `true`
         "auto_update" => Some(SettingValue::Bool(pager.auto_update.unwrap_or(true))),
-        // fork_secondary_model: the baseline value folds to the empty string
-        // The mirror persists the ModelId slug but the DynamicEnum canonicals are catalog display names, so resolve via the snapshot
-        // A stale id passes through raw
-        "fork_secondary_model" => Some(SettingValue::String({
-            let baseline = xai_grok_shell::models::default_model();
-            if ui.fork_secondary_model == baseline {
-                String::new()
-            } else {
-                pager
-                    .available_models
-                    .iter()
-                    .find(|(_, id)| id.0.as_ref() == ui.fork_secondary_model.as_str())
-                    .map(|(name, _)| name.clone())
-                    .unwrap_or_else(|| ui.fork_secondary_model.clone())
-            }
-        })),
 
         _ => None,
     }

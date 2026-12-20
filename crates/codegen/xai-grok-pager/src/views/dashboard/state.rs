@@ -1197,8 +1197,7 @@ impl DashboardState {
             voice_listening: false,
             voice_interim: None,
             multiline_mode: false,
-            preview_enabled: xai_grok_shell::agent::config::UiConfig::default()
-                .dashboard_preview_enabled(),
+            preview_enabled: true,
             usage_modal: None,
             // Fresh dashboard with no rows seeded, so the `+ New Agent` button is the default cursor target
             // Open sites that want a specific row seeded call `focus_row` after construction, which clears this atomically

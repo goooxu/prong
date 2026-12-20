@@ -452,9 +452,6 @@ pub enum Action {
     SetMultilineMode(bool),
     /// Open the prompt-history search panel on the active agent (composer as filter query). Dispatched by `/history`.
     OpenHistorySearch,
-    /// Set how ` ```mermaid ` code blocks are rendered (auto/on/off).
-    /// SHELL-owned: updates the process-wide cache mirror and persists to `[ui].render_mermaid` in config.toml via `Effect::PersistSetting`.
-    SetRenderMermaid(crate::appearance::RenderMermaid),
     /// Toggle vim-style scrollback keybindings (j/k, h/l, g/G, y/Y, etc.).
     /// Delegates to `set_vim_mode` so the new value is persisted to `[ui].vim_mode` in config.toml, the same path as the settings modal.
     ToggleVimMode,
@@ -503,27 +500,12 @@ pub enum Action {
     /// Set the hunk-tracker mode. Payload is the registry canonical string.
     /// Set default screen mode (`fullscreen` | `minimal`); restart-required.
     SetScreenMode(String),
-    /// Enable/disable the Ctrl+Space / F8 voice-dictation shortcut. SHELL-owned; persisted to `[ui].voice_keybind_enabled`.
-    /// Takes effect on the next keypress; `/voice` is unaffected.
-    SetVoiceKeybindEnabled(bool),
-    /// Set the voice capture mode (`toggle` | `hold`). SHELL-owned; persisted to `[ui].voice_capture_mode`.
-    /// Takes effect for the next Ctrl+Space press.
-    SetVoiceCaptureMode(String),
-    /// Set the voice STT language (catalog code or `auto`). SHELL-owned; persisted to `[ui].voice_stt_language`.
-    /// Takes effect for the next voice capture.
-    SetVoiceSttLanguage(String),
     /// Toggle timestamp display on messages.
     ToggleTimestamps,
-    /// Toggle compact mode (reduce user message padding).
-    ToggleCompactMode,
-    /// Set compact mode (reduce user message padding).
-    SetCompactMode(bool),
     /// Set timestamp display on messages.
     SetTimestamps(bool),
     /// Set timeline sidebar visibility (per-turn tick rail).
     SetTimeline(bool),
-    /// This action saves `[ui].dashboard_preview`.
-    SetDashboardPreview(bool),
     /// Set `[ui].page_flip_on_send` (default ON). Persists via `Effect::PersistSetting`.
     SetPageFlipOnSend(bool),
     /// Set `[ui].confirm_before_rewind` (default ON). Persists via `Effect::PersistSetting`.
@@ -562,15 +544,6 @@ pub enum Action {
     /// Clear the persisted default model (`cfg.models.default = None`).
     /// Active session's model is unchanged; next session resolves via the shell's default-resolution chain.
     ClearDefaultModel,
-    /// Commit the max-thoughts-width (column budget for the thoughts panel).
-    /// Payload is `i64`; clamped to `u16` at the shell helper boundary.
-    SetMaxThoughtsWidth(i64),
-    /// Commit the fork-secondary model. Typed `ModelId` payload, persisted to `[ui].fork_secondary_model`.
-    /// Rebroadcast via `ConfigUpdate::Ui` so running agents pick up the change.
-    SetForkSecondaryModel(acp::ModelId),
-    /// Clear the persisted fork-secondary model, restoring the built-in default.
-    /// Active agent keeps its value; next fork uses the default.
-    ClearForkSecondaryModel,
     /// Commit the `auto_update` preference. Persisted to `[cli].auto_update`.
     /// Restart-required: auto-update check fires once at startup.
     SetAutoUpdate(bool),

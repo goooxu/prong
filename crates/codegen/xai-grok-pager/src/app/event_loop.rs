@@ -1560,14 +1560,6 @@ pub(crate) async fn run(
     app.current_ui.permission_mode = Some(display_mode.to_string());
     super::dispatch::downgrade_displayed_auto_if_gated(&mut app);
     app.sync_permission_mode_slash_gate();
-    if let Some(ref pref) = app.current_ui.voice_stt_language {
-        app.voice_config.language =
-            crate::settings::canonical_voice_stt_language(Some(pref)).to_string();
-    }
-    crate::app::VOICE_KEYBIND_ENABLED.store(
-        app.current_ui.voice_keybind_enabled.unwrap_or(true),
-        std::sync::atomic::Ordering::Release,
-    );
     let resolved_hints = xai_grok_shell::util::config::resolve_contextual_hints(
         &app.current_ui.contextual_hints,
         app.remote_contextual_hints.as_ref(),
@@ -1593,7 +1585,6 @@ pub(crate) async fn run(
         Some(serde_json::json!({
             "enabled": mouse_toggle.value,
             "source": mouse_toggle.source.to_string(),
-            "ui_config_field": app.current_ui.mouse_reporting_toggle,
             "action_registered": action_registered,
             "shortcut": "Ctrl+R",
             "context": "scrollback_focused_only",
@@ -3335,15 +3326,9 @@ async fn drain_and_process(
             && app.voice_mode_enabled
             && xai_grok_voice::AUDIO_SUPPORTED
             && is_voice_chord(ke)
-            && voice_chord_claims_event(
-                ke.kind,
-                app.current_ui.voice_keybind_enabled.unwrap_or(true),
-                app.voice_hold_owned(),
-            )
+            && voice_chord_claims_event(ke.kind, false, app.voice_hold_owned())
         {
-            let hold_mode = crate::settings::canonical_voice_capture_mode(
-                app.current_ui.voice_capture_mode.as_deref(),
-            ) == "hold";
+            let hold_mode = true;
             let action = voice_chord_action(
                 hold_mode,
                 crate::app::kitty_releases_reported(),
