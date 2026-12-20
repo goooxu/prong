@@ -944,7 +944,10 @@ pub fn is_real_user_message(item: &Value) -> bool {
         return false;
     }
     let text = extract_item_text(item);
-    !text.starts_with("[harness]") && !text.starts_with(crate::freehand::compaction::SUMMARY_PREFIX)
+    let trimmed = text.trim_start();
+    !trimmed.starts_with("[harness]")
+        && !trimmed.starts_with("<system-reminder>")
+        && !trimmed.starts_with(crate::freehand::compaction::SUMMARY_PREFIX)
 }
 
 /// Permanently delete a FreeHand session after acquiring non-blocking `.state/session.lock`

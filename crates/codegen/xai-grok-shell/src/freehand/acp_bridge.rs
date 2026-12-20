@@ -54,7 +54,7 @@ struct PendingFreehandSession {
 pub(crate) struct FreehandSessionHost {
     sessions: RefCell<HashMap<String, Rc<AsyncMutex<FreehandAgent>>>>,
     pending: RefCell<HashMap<String, PendingFreehandSession>>,
-    active_cancels: RefCell<HashMap<String, CancellationToken>>,
+    active_cancels: Rc<RefCell<HashMap<String, CancellationToken>>>,
     session_lifetimes: RefCell<HashMap<String, CancellationToken>>,
 }
 
@@ -108,7 +108,13 @@ impl FreehandSessionHost {
         let mut wake_rx_opt = None;
         if pending.mode == SessionMode::Prong {
             let cli_rules = agent.cfg.borrow().cli_agent_overrides.permission_rules.clone();
-            let (wake_tx, wake_rx) = mpsc::unbounded_channel::<BackgroundWakeEvent>();
+            let wake_tx = if pending.interactive {
+                let (tx, rx) = mpsc::unbounded_channel::<BackgroundWakeEvent>();
+                wake_rx_opt = Some(rx);
+                Some(tx)
+            } else {
+                None
+            };
             let toolkit = ProngToolkit::new(ProngToolkitOptions {
                 session_id: acp::SessionId::new(pending.session_id.clone()),
                 cwd: pending.cwd.clone(),
@@ -121,12 +127,11 @@ impl FreehandSessionHost {
                 cli_permission_rules: cli_rules,
                 inherited_permissions: None,
                 subagent_depth: 0,
-                wake_tx: Some(wake_tx),
+                wake_tx,
             })
             .await
             .map_err(|e| acp::Error::internal_error().data(e.to_string()))?;
             fh_agent.attach_prong_toolkit(toolkit);
-            wake_rx_opt = Some(wake_rx);
         }
         let sid_str = pending.session_id.clone();
         let rc = self.insert_session(pending.session_id, fh_agent);
@@ -165,6 +170,8 @@ impl FreehandSessionHost {
         }
         let gw = agent.gateway.clone();
         let sid = acp::SessionId::new(sid_str.to_string());
+        let sid_key = sid_str.to_string();
+        let active_cancels = self.active_cancels.clone();
         let max_rounds = agent
             .cfg
             .borrow()
@@ -181,7 +188,16 @@ impl FreehandSessionHost {
                 if lifetime.is_cancelled() {
                     break;
                 }
+                let mut fh_guard = handle.lock().await;
+                if lifetime.is_cancelled() {
+                    break;
+                }
                 let turn_start = std::time::Instant::now();
+                let turn_cancel = lifetime.child_token();
+                active_cancels
+                    .borrow_mut()
+                    .insert(sid_key.clone(), turn_cancel.clone());
+
                 let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<FreehandEvent>();
                 let gw_pump = gw.clone();
                 let sid_pump = sid.clone();
@@ -214,30 +230,20 @@ impl FreehandSessionHost {
                     }
                 });
 
-                let turn_res = {
-                    let mut fh_guard = handle.lock().await;
-                    if lifetime.is_cancelled() {
-                        drop(ev_tx);
-                        let _ = pump_task.await;
-                        break;
-                    }
-                    fh_guard
-                        .run_synthetic_turn(&wake.message, max_rounds, lifetime.clone(), |ev| {
-                            let _ = ev_tx.send(ev);
-                        })
-                        .await
-                };
+                let turn_res = fh_guard
+                    .run_synthetic_turn(&wake.message, max_rounds, turn_cancel.clone(), |ev| {
+                        let _ = ev_tx.send(ev);
+                    })
+                    .await;
                 drop(ev_tx);
                 let _ = pump_task.await;
+                active_cancels.borrow_mut().remove(&sid_key);
 
                 let elapsed_ms = turn_start.elapsed().as_millis() as u64;
                 let (stop_reason, agent_result, usage) = match turn_res {
                     Ok(outcome) => {
-                        let u = {
-                            let fh_guard = handle.lock().await;
-                            Some(build_prompt_usage(&fh_guard))
-                        };
-                        let reason = if lifetime.is_cancelled() {
+                        let u = Some(build_prompt_usage(&fh_guard));
+                        let reason = if turn_cancel.is_cancelled() {
                             "cancelled"
                         } else {
                             "end_turn"
@@ -246,6 +252,7 @@ impl FreehandSessionHost {
                     }
                     Err(err) => ("error".to_string(), Some(err.to_string()), None),
                 };
+                drop(fh_guard);
 
                 let notif = crate::extensions::notification::SessionNotification {
                     session_id: sid.clone(),
@@ -536,7 +543,8 @@ async fn replay_transcript_to_client(
             if text.is_empty() {
                 continue;
             }
-            if text.starts_with("[harness]") {
+            let trimmed = text.trim_start();
+            if trimmed.starts_with("[harness]") || trimmed.starts_with("<system-reminder>") {
                 let notif = acp::SessionNotification::new(
                     session_id.clone(),
                     acp::SessionUpdate::AgentThoughtChunk(acp::ContentChunk::new(
@@ -675,7 +683,13 @@ async fn attach_freehand_session(
                 .or_else(|| extract_meta_str(meta, "permission_mode"))
                 .map(str::to_owned);
             let cli_rules = agent.cfg.borrow().cli_agent_overrides.permission_rules.clone();
-            let (wake_tx, wake_rx) = mpsc::unbounded_channel::<BackgroundWakeEvent>();
+            let wake_tx = if !is_headless {
+                let (tx, rx) = mpsc::unbounded_channel::<BackgroundWakeEvent>();
+                wake_rx_opt = Some(rx);
+                Some(tx)
+            } else {
+                None
+            };
             let toolkit = ProngToolkit::new(ProngToolkitOptions {
                 session_id: acp::SessionId::new(canonical_id.clone()),
                 cwd: fh_agent.cwd.clone(),
@@ -688,12 +702,11 @@ async fn attach_freehand_session(
                 cli_permission_rules: cli_rules,
                 inherited_permissions: None,
                 subagent_depth: 0,
-                wake_tx: Some(wake_tx),
+                wake_tx,
             })
             .await
             .map_err(|e| acp::Error::internal_error().data(e.to_string()))?;
             fh_agent.attach_prong_toolkit(toolkit);
-            wake_rx_opt = Some(wake_rx);
         }
         let items = fh_agent.items.clone();
         let handle = agent
