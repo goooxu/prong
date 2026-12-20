@@ -1,0 +1,1048 @@
+//! Prong default-mode 17-tool bridge + Grok security review (`PermissionHandle` + Auto-review).
+//!
+//! Used exclusively by [`crate::freehand::SessionMode::Prong`] (default `prong`, `~/.prong/sessions/`).
+//! Keeps `--freehand` (`~/.freehand/sessions/`) 100% pure single-`bash` and upstream-compatible while
+//! giving Prong's default mode:
+//! - All 17 pure-local Grok tools via [`xai_grok_tools::bridge::ToolBridge`]
+//! - Full Grok permission policy (`--allow`/`--deny`, `config.toml`, `GatePreflight`, `AcpPrompter`)
+//! - Live Auto-review LLM classifier side-query backed by the active OpenAI Responses endpoint
+//! - Native subagent execution (`task`, `send_subagent_message`, `get_task_output`, `kill_task`, `wait_tasks`)
+//! - Interactive `ask_user_question` and `todo_write` ACP notifications
+
+use crate::freehand::FreehandEndpointConfig;
+use crate::freehand::runtime::{FreehandAgent, call_responses_classifier_query};
+use crate::freehand::store::{create_session_for_mode_in, extract_item_text};
+use crate::freehand::{SessionMode, flat_sessions_root_for};
+use crate::session::acp_conversion::{acp_plan_update, acp_tool_update};
+use xai_grok_workspace::resolution as permission_resolution;
+use agent_client_protocol::{self as acp, Client as _};
+use anyhow::Result;
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Instant;
+use tokio::sync::{RwLock, mpsc};
+use tokio_util::sync::CancellationToken;
+use xai_acp_lib::AcpAgentGatewaySender as GatewaySender;
+use xai_grok_tools::bridge::ToolBridge;
+use xai_grok_tools::computer::local::{LocalFs, LocalTerminalBackend};
+use xai_grok_tools::implementations::grok_build::ask_user_question::{
+    AskUserQuestionExtRequest, AskUserQuestionExtResponse, AskUserQuestionMode,
+    types::{UserQuestionError, UserQuestionRequest, UserQuestionResponse, UserQuestionSender},
+};
+use xai_grok_tools::implementations::grok_build::task::backend::{
+    ChannelBackend, SubagentBackendResource,
+};
+use xai_grok_tools::implementations::grok_build::task::coordinator::{
+    ChildCompletion, ChildControl, ChildRunOutput, ChildRunRequest, ChildRunner, CoordinatorConfig,
+    SubagentCoordinator, SubagentProgress,
+};
+use xai_grok_tools::implementations::grok_build::task::root_control::NoRootControl;
+use xai_grok_tools::implementations::grok_build::task::types::{
+    SessionIdResource, SubagentDepthCounter, SubagentDescribeOutcome, SubagentResult,
+    SubagentValidateTypeOutcome,
+};
+use xai_grok_tools::implementations::{grok_build, opencode};
+use xai_grok_tools::notification::types::{ToolNotification, ToolNotificationHandle};
+use xai_grok_tools::registry::types::{
+    SessionContext, SubagentSessionResources, ToolConfig, ToolServerConfig,
+};
+use xai_grok_tools::types::ToolInput;
+use xai_grok_tools::types::definition::ToolDefinition;
+use xai_grok_tools::types::output::ToolOutput;
+use xai_grok_tools::types::tool::ToolKind;
+use xai_grok_workspace::permission::auto_mode::{
+    ClassifierMessage, ClassifierTurn, LlmPermissionClassifier,
+};
+use xai_grok_workspace::permission::types::{
+    AccessKind, ClientType, Decision, PermissionConfig, PermissionRequest, PermissionRule,
+    RequestPathContext,
+};
+use xai_grok_workspace::permission::{PermissionHandle, spawn_permission_manager_with_pin};
+
+const MAX_TOOL_RESULT_BYTES: usize = 64 * 1024;
+const MAX_CLASSIFIER_TURNS: usize = 16;
+
+/// Construction parameters for [`ProngToolkit`].
+pub(crate) struct ProngToolkitOptions {
+    pub session_id: acp::SessionId,
+    pub cwd: PathBuf,
+    pub session_dir: PathBuf,
+    pub endpoint: FreehandEndpointConfig,
+    pub gateway: Option<GatewaySender>,
+    pub interactive: bool,
+    pub yolo_mode: bool,
+    pub permission_mode_hint: Option<String>,
+    pub cli_permission_rules: Vec<PermissionRule>,
+    /// Optional pre-existing [`PermissionHandle`] (reused by child subagents).
+    pub inherited_permissions: Option<PermissionHandle>,
+    pub subagent_depth: u32,
+}
+
+/// Result of executing one tool call through [`ProngToolkit`].
+#[derive(Debug, Clone)]
+pub(crate) struct ToolExecOutcome {
+    pub output_text: String,
+    pub exit_code: i32,
+    pub preview: String,
+    pub denied: bool,
+}
+
+/// Active 17-tool registry + Grok security review handle attached to a `SessionMode::Prong` session.
+pub(crate) struct ProngToolkit {
+    session_id: acp::SessionId,
+    cwd: PathBuf,
+    gateway: Option<GatewaySender>,
+    bridge: ToolBridge,
+    permissions: PermissionHandle,
+    endpoint: Arc<RwLock<FreehandEndpointConfig>>,
+    cached_schemas: Vec<Value>,
+}
+
+/// Build the `ToolServerConfig` enabling all 17 pure-local Grok tools.
+pub(crate) fn build_seventeen_tool_server_config() -> ToolServerConfig {
+    ToolServerConfig {
+        tools: vec![
+            ToolConfig::for_tool::<grok_build::BashTool>(),
+            ToolConfig::for_tool::<grok_build::ReadFileTool>(),
+            ToolConfig::for_tool::<grok_build::SearchReplaceTool>(),
+            ToolConfig::for_tool::<opencode::OpenCodeWriteTool>(),
+            ToolConfig::for_tool::<grok_build::ListDirTool>(),
+            ToolConfig::for_tool::<grok_build::GrepTool>(),
+            ToolConfig::for_tool::<grok_build::KillTaskTool>(),
+            ToolConfig::for_tool::<grok_build::KillTerminalCommandTool>(),
+            ToolConfig::for_tool::<grok_build::TodoWriteTool>(),
+            ToolConfig::for_tool::<grok_build::UpdateGoalTool>(),
+            ToolConfig::for_tool::<grok_build::TaskOutputTool>(),
+            ToolConfig::for_tool::<grok_build::GetTerminalCommandOutputTool>(),
+            ToolConfig::for_tool::<grok_build::WaitTasksTool>(),
+            ToolConfig::for_tool::<grok_build::TaskTool>(),
+            ToolConfig::for_tool::<grok_build::SendSubagentMessageTool>(),
+            ToolConfig::for_tool::<grok_build::AskUserQuestionTool>(),
+            ToolConfig::for_tool::<grok_build::MonitorTool>(),
+        ],
+        behavior_preset: None,
+    }
+}
+
+/// Convert `xai-grok-tools` [`ToolDefinition`] entries into OpenAI Responses API function tool schemas.
+pub(crate) fn tool_definitions_to_responses_schemas(defs: &[ToolDefinition]) -> Vec<Value> {
+    defs.iter()
+        .map(|d| {
+            json!({
+                "type": "function",
+                "name": d.function.name,
+                "description": d.function.description.clone().unwrap_or_default(),
+                "parameters": d.function.parameters,
+                "strict": false,
+            })
+        })
+        .collect()
+}
+
+/// Standalone helper used by unit tests to verify all 17 Grok tool schemas build cleanly.
+pub async fn build_default_prong_tool_schemas(cwd: PathBuf, session_dir: PathBuf) -> Result<Vec<Value>> {
+    let (notif_tx, _notif_rx) = mpsc::unbounded_channel();
+    let bridge = ToolBridge::finalize_builder(
+        ToolBridge::get_builder(),
+        build_seventeen_tool_server_config(),
+        SessionContext {
+            backend: Arc::new(LocalTerminalBackend::new_local(Default::default())),
+            fs: Arc::new(LocalFs),
+            cwd,
+            session_folder: session_dir.clone(),
+            session_env: Arc::new(HashMap::new()),
+            notification_handle: ToolNotificationHandle::new(notif_tx),
+            owner_session_id: None,
+            subagent: None,
+            parent_scheduler_handle: None,
+            skills: vec![],
+            state_path: session_dir.join(".state").join("tool_state.json"),
+            memory_backend: None,
+            web_search_config: Default::default(),
+            web_fetch_config: Default::default(),
+            lsp: None,
+            image_gen_config: Default::default(),
+            video_gen_config: Default::default(),
+            app_builder_deployer_config: Default::default(),
+            api_key_provider: None,
+            auth_provider: None,
+            attribution_callback: None,
+            system_reminder_tag: xai_grok_tools::reminders::DEFAULT_REMINDER_TAG,
+        },
+    )
+    .await
+    .map_err(|e| anyhow::anyhow!("failed initializing Prong 17-tool bridge: {e}"))?;
+    let defs = bridge.tool_definitions().await;
+    Ok(tool_definitions_to_responses_schemas(&defs))
+}
+
+impl ProngToolkit {
+    pub(crate) async fn new(opts: ProngToolkitOptions) -> Result<Self> {
+        let endpoint = Arc::new(RwLock::new(opts.endpoint.clone()));
+
+        // 1. Permission manager (full Grok security review + Auto-review LLM classifier)
+        let permissions = match opts.inherited_permissions {
+            Some(existing) => existing,
+            None => {
+                spawn_prong_permissions(
+                    &opts.session_id,
+                    &opts.cwd,
+                    opts.gateway.clone(),
+                    opts.interactive,
+                    opts.yolo_mode,
+                    opts.permission_mode_hint.as_deref(),
+                    opts.cli_permission_rules,
+                    endpoint.clone(),
+                )
+                .await
+            }
+        };
+
+        // 2. Notification stream (forwards live bash streaming chunks to ACP Minimal TUI)
+        let (notif_tx, mut notif_rx) = mpsc::unbounded_channel::<ToolNotification>();
+        let notification_handle = ToolNotificationHandle::new(notif_tx);
+        if let Some(gw) = opts.gateway.clone() {
+            let sid = opts.session_id.clone();
+            tokio::task::spawn_local(async move {
+                while let Some(notif) = notif_rx.recv().await {
+                    if let ToolNotification::BashOutputChunk(chunk) = notif {
+                        let text = chunk.base.output_lossy();
+                        if !text.is_empty() {
+                            let update = acp::ToolCallUpdate::new(
+                                acp::ToolCallId::new(chunk.base.tool_call_id),
+                                acp::ToolCallUpdateFields::new()
+                                    .status(acp::ToolCallStatus::InProgress)
+                                    .content(vec![acp::ToolCallContent::from(
+                                        acp::ContentBlock::Text(acp::TextContent::new(text)),
+                                    )]),
+                            );
+                            let _ = gw
+                                .session_notification(acp::SessionNotification::new(
+                                    sid.clone(),
+                                    acp::SessionUpdate::ToolCallUpdate(update),
+                                ))
+                                .await;
+                        }
+                    }
+                }
+            });
+        }
+
+        // 3. Subagent coordinator (wires `task`, `send_subagent_message`, `get_task_output`, `kill_task`, `wait_tasks`)
+        let (sub_sender, sub_rx) = SubagentCoordinator::<ProngChildRunner>::channel();
+        let sub_event_tx = sub_sender.event_sender();
+        let runner = ProngChildRunner {
+            cwd: opts.cwd.clone(),
+            endpoint: endpoint.clone(),
+            permissions: permissions.clone(),
+            parent_depth: opts.subagent_depth,
+        };
+        let coord_cfg = CoordinatorConfig::default();
+        tokio::task::spawn_local(
+            SubagentCoordinator::from_channel(sub_rx, runner, coord_cfg).run(),
+        );
+        let subagent_resources = SubagentSessionResources {
+            backend: SubagentBackendResource(Arc::new(ChannelBackend::from_coordinator(sub_sender))),
+            event_sender: sub_event_tx,
+            depth: SubagentDepthCounter(opts.subagent_depth),
+            session_id: SessionIdResource(opts.session_id.0.to_string()),
+        };
+
+        // 4. Finalize ToolBridge with all 17 Grok pure-local tools
+        let terminal_backend = Arc::new(LocalTerminalBackend::new_local(Default::default()));
+        let state_path = opts.session_dir.join(".state").join("tool_state.json");
+        let bridge = ToolBridge::finalize_builder(
+            ToolBridge::get_builder(),
+            build_seventeen_tool_server_config(),
+            SessionContext {
+                backend: terminal_backend,
+                fs: Arc::new(LocalFs),
+                cwd: opts.cwd.clone(),
+                session_folder: opts.session_dir.clone(),
+                session_env: Arc::new(HashMap::new()),
+                notification_handle,
+                owner_session_id: Some(opts.session_id.0.to_string()),
+                subagent: Some(subagent_resources),
+                parent_scheduler_handle: None,
+                skills: vec![],
+                state_path,
+                memory_backend: None,
+                web_search_config: Default::default(),
+                web_fetch_config: Default::default(),
+                lsp: None,
+                image_gen_config: Default::default(),
+                video_gen_config: Default::default(),
+                app_builder_deployer_config: Default::default(),
+                api_key_provider: None,
+                auth_provider: None,
+                attribution_callback: None,
+                system_reminder_tag: xai_grok_tools::reminders::DEFAULT_REMINDER_TAG,
+            },
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("failed initializing Prong 17-tool bridge: {e}"))?;
+
+        // 5. Wire interactive `ask_user_question` reverse-RPC over ACP when gateway is present
+        if let Some(gw) = opts.gateway.clone() {
+            let (q_tx, mut q_rx) = mpsc::unbounded_channel::<UserQuestionRequest>();
+            bridge.update_resource(UserQuestionSender(q_tx)).await;
+            let sid = opts.session_id.clone();
+            tokio::task::spawn_local(async move {
+                while let Some(mut request) = q_rx.recv().await {
+                    let ext_req = AskUserQuestionExtRequest {
+                        session_id: sid.0.to_string(),
+                        tool_call_id: request.tool_call_id.clone(),
+                        questions: request.questions.clone(),
+                        mode: AskUserQuestionMode::Default,
+                    };
+                    let raw = match serde_json::value::to_raw_value(&ext_req) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            let _ = request
+                                .result_tx
+                                .send(Err(UserQuestionError::MalformedResponse(e.to_string())));
+                            continue;
+                        }
+                    };
+                    let acp_req = acp::ExtRequest::new("x.ai/ask_user_question", raw.into());
+                    let questions_for_resp = request.questions.clone();
+                    let resp = tokio::select! {
+                        biased;
+                        () = request.result_tx.closed() => Ok(UserQuestionResponse::Cancelled),
+                        res = gw.ext_method(acp_req) => match res {
+                            Ok(raw_resp) => {
+                                match serde_json::from_str::<AskUserQuestionExtResponse>(raw_resp.0.get()) {
+                                    Ok(typed) => Ok(typed.into_response(questions_for_resp)),
+                                    Err(e) => Err(UserQuestionError::MalformedResponse(e.to_string())),
+                                }
+                            }
+                            Err(_) => Ok(UserQuestionResponse::Cancelled),
+                        }
+                    };
+                    let _ = request.result_tx.send(resp);
+                }
+            });
+        }
+
+        let defs = bridge.tool_definitions().await;
+        let cached_schemas = tool_definitions_to_responses_schemas(&defs);
+
+        Ok(Self {
+            session_id: opts.session_id,
+            cwd: opts.cwd,
+            gateway: opts.gateway,
+            bridge,
+            permissions,
+            endpoint,
+            cached_schemas,
+        })
+    }
+
+    /// Update the shared endpoint configuration (called after `/model` or `/effort` changes).
+    pub(crate) async fn sync_endpoint(&self, new_ep: FreehandEndpointConfig) {
+        *self.endpoint.write().await = new_ep;
+    }
+
+    /// OpenAI Responses API function schemas for all 17 tools.
+    pub(crate) fn responses_tool_schemas(&self) -> Vec<Value> {
+        self.cached_schemas.clone()
+    }
+
+    /// Refresh the Auto-review classifier's recent transcript window from `transcript.json` items.
+    pub(crate) fn update_classifier_transcript(&self, items: &[Value]) {
+        let mut turns = Vec::new();
+        for item in items {
+            let role = item.get("role").and_then(Value::as_str);
+            let kind = item.get("type").and_then(Value::as_str);
+            if role == Some("user") {
+                let text = extract_item_text(item);
+                let trimmed = text.trim();
+                if !trimmed.is_empty() && !trimmed.starts_with("[harness]") {
+                    turns.push(ClassifierTurn::UserText(trimmed.to_string()));
+                }
+            } else if kind == Some("function_call") {
+                let tool = item
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("tool")
+                    .to_string();
+                let args = item
+                    .get("arguments")
+                    .and_then(Value::as_str)
+                    .unwrap_or("{}")
+                    .to_string();
+                turns.push(ClassifierTurn::AssistantToolUse { tool, args });
+            }
+        }
+        if turns.len() > MAX_CLASSIFIER_TURNS {
+            turns = turns.split_off(turns.len() - MAX_CLASSIFIER_TURNS);
+        }
+        self.permissions.set_classifier_transcript(turns);
+    }
+
+    /// Parse, security-review, execute, and emit ACP UI updates for one tool call.
+    pub(crate) async fn execute_tool_call(
+        &self,
+        call_id: &str,
+        name: &str,
+        args_raw: &str,
+        cancel: &CancellationToken,
+    ) -> ToolExecOutcome {
+        let args_val: Value = match serde_json::from_str(args_raw) {
+            Ok(v) => v,
+            Err(e) => {
+                let msg = format!("Invalid JSON arguments for tool '{name}': {e}");
+                return ToolExecOutcome {
+                    preview: msg.clone(),
+                    output_text: msg,
+                    exit_code: 1,
+                    denied: false,
+                };
+            }
+        };
+
+        let tool_input = match self.bridge.try_parse(name, args_val.clone()).await {
+            Ok(parsed) => parsed,
+            Err(e) => {
+                let msg = format!("Invalid parameters for tool '{name}': {e}");
+                return ToolExecOutcome {
+                    preview: msg.clone(),
+                    output_text: msg,
+                    exit_code: 1,
+                    denied: false,
+                };
+            }
+        };
+
+        let access_kind = AccessKind::from(&tool_input);
+        let title = format_tool_title(name, &args_val);
+        let acp_kind = map_acp_tool_kind(self.bridge.tool_kind(name));
+
+        // Notify TUI that the tool call started (pending permission review)
+        if let Some(gw) = &self.gateway {
+            let tc = acp::ToolCall::new(acp::ToolCallId::new(call_id), title.clone())
+                .kind(acp_kind)
+                .status(acp::ToolCallStatus::Pending)
+                .raw_input(args_val.clone());
+            let _ = gw
+                .session_notification(acp::SessionNotification::new(
+                    self.session_id.clone(),
+                    acp::SessionUpdate::ToolCall(tc),
+                ))
+                .await;
+        }
+
+        // Security review via Grok's PermissionHandle (policy + GatePreflight + Auto-review + AcpPrompter)
+        let perm_update = acp::ToolCallUpdate::new(
+            acp::ToolCallId::new(call_id),
+            acp::ToolCallUpdateFields::new()
+                .title(title.clone())
+                .kind(acp_kind)
+                .raw_input(args_val.clone()),
+        );
+        let path_context = Some(RequestPathContext {
+            real_cwd: self.cwd.clone(),
+            display_cwd: None,
+        });
+        let resolution = self
+            .permissions
+            .request(PermissionRequest {
+                path_context,
+                session_id: Some(self.session_id.0.to_string()),
+                ..PermissionRequest::new(access_kind, perm_update)
+            })
+            .await;
+
+        match resolution.decision {
+            Decision::Allow | Decision::Ask => {}
+            Decision::PolicyDeny(reason) => {
+                let msg = format!("Tool '{name}' blocked by permission policy: {reason}");
+                self.emit_failed_update(call_id, &msg).await;
+                return ToolExecOutcome {
+                    preview: msg.clone(),
+                    output_text: msg,
+                    exit_code: 1,
+                    denied: true,
+                };
+            }
+            Decision::Reject(reason) => {
+                let msg = if reason.trim().is_empty() {
+                    format!("Tool '{name}' was rejected by security review / user.")
+                } else {
+                    format!("Tool '{name}' rejected: {reason}")
+                };
+                self.emit_failed_update(call_id, &msg).await;
+                return ToolExecOutcome {
+                    preview: msg.clone(),
+                    output_text: msg,
+                    exit_code: 1,
+                    denied: true,
+                };
+            }
+            Decision::FollowupMessage(msg) => {
+                let text = format!("User interrupted tool '{name}' with follow-up: {msg}");
+                self.emit_failed_update(call_id, &text).await;
+                return ToolExecOutcome {
+                    preview: text.clone(),
+                    output_text: text,
+                    exit_code: 1,
+                    denied: true,
+                };
+            }
+            Decision::Cancelled => {
+                let msg = format!("Tool '{name}' cancelled.");
+                self.emit_failed_update(call_id, &msg).await;
+                return ToolExecOutcome {
+                    preview: msg.clone(),
+                    output_text: msg,
+                    exit_code: 130,
+                    denied: true,
+                };
+            }
+        }
+
+        // Mark in-progress before executing
+        if let Some(gw) = &self.gateway {
+            let update = acp::ToolCallUpdate::new(
+                acp::ToolCallId::new(call_id),
+                acp::ToolCallUpdateFields::new().status(acp::ToolCallStatus::InProgress),
+            );
+            let _ = gw
+                .session_notification(acp::SessionNotification::new(
+                    self.session_id.clone(),
+                    acp::SessionUpdate::ToolCallUpdate(update),
+                ))
+                .await;
+        }
+
+        // Execute through ToolBridge (with cooperative cancel)
+        let call_fut = self.bridge.call(name, args_val, call_id);
+        let run_res = tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                let msg = format!("[harness] tool '{name}' cancelled by user");
+                self.emit_failed_update(call_id, &msg).await;
+                return ToolExecOutcome {
+                    preview: msg.clone(),
+                    output_text: msg,
+                    exit_code: 130,
+                    denied: false,
+                };
+            }
+            res = call_fut => res,
+        };
+
+        match run_res {
+            Ok(tool_res) => {
+                // Emit rich ACP ToolCallUpdate (+ Plan update for todo_write)
+                if let Some(gw) = &self.gateway {
+                    if let Some(plan) = acp_plan_update(&tool_res.output) {
+                        let _ = gw
+                            .session_notification(acp::SessionNotification::new(
+                                self.session_id.clone(),
+                                acp::SessionUpdate::Plan(plan),
+                            ))
+                            .await;
+                    }
+                    if let Some(update) = acp_tool_update(&tool_res.output, call_id, None, None) {
+                        let _ = gw
+                            .session_notification(acp::SessionNotification::new(
+                                self.session_id.clone(),
+                                acp::SessionUpdate::ToolCallUpdate(update),
+                            ))
+                            .await;
+                    } else {
+                        let preview_text = truncate_utf8(&tool_res.prompt_text, 4096);
+                        let update = acp::ToolCallUpdate::new(
+                            acp::ToolCallId::new(call_id),
+                            acp::ToolCallUpdateFields::new()
+                                .status(acp::ToolCallStatus::Completed)
+                                .content(vec![acp::ToolCallContent::from(
+                                    acp::ContentBlock::Text(acp::TextContent::new(preview_text)),
+                                )]),
+                        );
+                        let _ = gw
+                            .session_notification(acp::SessionNotification::new(
+                                self.session_id.clone(),
+                                acp::SessionUpdate::ToolCallUpdate(update),
+                            ))
+                            .await;
+                    }
+                }
+                let exit_code = tool_output_exit_code(&tool_res.output);
+                let output_text = truncate_utf8(&tool_res.prompt_text, MAX_TOOL_RESULT_BYTES);
+                let preview = output_text.lines().take(8).collect::<Vec<_>>().join("\n");
+                ToolExecOutcome {
+                    output_text,
+                    exit_code,
+                    preview,
+                    denied: false,
+                }
+            }
+            Err(err) => {
+                let msg = format!("Tool '{name}' failed: {err}");
+                self.emit_failed_update(call_id, &msg).await;
+                ToolExecOutcome {
+                    preview: msg.clone(),
+                    output_text: msg,
+                    exit_code: 1,
+                    denied: false,
+                }
+            }
+        }
+    }
+
+    async fn emit_failed_update(&self, call_id: &str, msg: &str) {
+        if let Some(gw) = &self.gateway {
+            let update = acp::ToolCallUpdate::new(
+                acp::ToolCallId::new(call_id),
+                acp::ToolCallUpdateFields::new()
+                    .status(acp::ToolCallStatus::Failed)
+                    .content(vec![acp::ToolCallContent::from(acp::ContentBlock::Text(
+                        acp::TextContent::new(msg.to_string()),
+                    ))]),
+            );
+            let _ = gw
+                .session_notification(acp::SessionNotification::new(
+                    self.session_id.clone(),
+                    acp::SessionUpdate::ToolCallUpdate(update),
+                ))
+                .await;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn spawn_prong_permissions(
+    session_id: &acp::SessionId,
+    cwd: &PathBuf,
+    gateway: Option<GatewaySender>,
+    interactive: bool,
+    yolo_mode: bool,
+    permission_mode_hint: Option<&str>,
+    cli_permission_rules: Vec<PermissionRule>,
+    endpoint: Arc<RwLock<FreehandEndpointConfig>>,
+) -> PermissionHandle {
+    let project_trusted = crate::agent::folder_trust::project_scope_allowed(cwd.as_path());
+    let yolo_lock = permission_resolution::yolo_policy_lock();
+    let yolo_pin = yolo_lock.as_ref().map(|lock| lock.reason.message());
+    let mut permission_config = permission_resolution::resolve_permission_config_with_fallback_pinned(
+        cwd.as_path(),
+        project_trusted,
+        yolo_lock.as_ref(),
+    )
+    .await;
+
+    if !cli_permission_rules.is_empty() {
+        match &mut permission_config {
+            Some(cfg) => {
+                let mut merged = cli_permission_rules;
+                merged.append(&mut cfg.rules);
+                cfg.rules = merged;
+            }
+            None => {
+                permission_config = Some(PermissionConfig::new(cli_permission_rules));
+            }
+        }
+    }
+    permission_resolution::apply_permission_mode_hint(
+        &mut permission_config,
+        permission_mode_hint,
+        yolo_pin,
+    );
+    let deny_read_globs = permission_config
+        .as_ref()
+        .map(permission_resolution::deny_read_globs_from_config)
+        .unwrap_or_default();
+
+    let client_type = if interactive {
+        ClientType::GrokPager
+    } else {
+        ClientType::Generic
+    };
+
+    let Some(gw) = gateway else {
+        return PermissionHandle::allow_all();
+    };
+    let abs_cwd = xai_grok_paths::AbsPathBuf::new(cwd.clone())
+        .or_else(|_| {
+            let cur = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+            xai_grok_paths::AbsPathBuf::new(cur.join(cwd))
+        })
+        .unwrap_or_else(|_| xai_grok_paths::AbsPathBuf::new(PathBuf::from("/")).expect("root abs"));
+
+    let (permissions, _events_rx) = spawn_permission_manager_with_pin(
+        session_id.clone(),
+        gw,
+        abs_cwd,
+        client_type,
+        permission_config,
+        deny_read_globs,
+        vec![],
+        yolo_mode,
+        None,
+        crate::util::config::remember_tool_approvals_from_disk(),
+        yolo_pin,
+        None,
+    );
+
+    if !yolo_mode {
+        permissions.set_auto_mode(true);
+        wire_responses_auto_classifier(&permissions, endpoint);
+    }
+
+    permissions
+}
+
+/// Wire Grok's Auto-review LLM classifier onto the active OpenAI Responses API endpoint.
+fn wire_responses_auto_classifier(
+    permissions: &PermissionHandle,
+    endpoint: Arc<RwLock<FreehandEndpointConfig>>,
+) {
+    let auto_cfg = crate::util::config::resolve_auto_mode_config_from_disk();
+    let (prompt_type, _classifier_effort) =
+        crate::util::config::auto_mode_classifier_defaults(&auto_cfg, false);
+    let classify_timeout = crate::util::config::auto_mode_classify_timeout(&auto_cfg);
+
+    let (tx, mut rx) = mpsc::unbounded_channel::<(
+        Vec<ClassifierMessage>,
+        tokio::sync::oneshot::Sender<
+            Result<String, xai_grok_workspace::permission::ClassifierFailure>,
+        >,
+    )>();
+
+    let http = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .timeout(classify_timeout)
+        .build()
+        .unwrap_or_default();
+
+    tokio::task::spawn_local(async move {
+        let json_schema = xai_grok_workspace::permission::classifier_output_json_schema();
+        while let Some((messages, respond_to)) = rx.recv().await {
+            let ep = endpoint.read().await.clone();
+            let fut = call_responses_classifier_query(&http, &ep, &messages, &json_schema);
+            let res = match tokio::time::timeout(classify_timeout, fut).await {
+                Ok(Ok(text)) => Ok(text),
+                Ok(Err(e)) => Err(
+                    xai_grok_workspace::permission::ClassifierFailure::TransportError(
+                        e.to_string(),
+                    ),
+                ),
+                Err(_) => Err(xai_grok_workspace::permission::ClassifierFailure::Timeout),
+            };
+            let _ = respond_to.send(res);
+        }
+    });
+
+    let clf = LlmPermissionClassifier::with_channel(tx, prompt_type);
+    permissions.set_classifier_with_side_query(clf, true);
+}
+
+// ---------------------------------------------------------------------------
+// Subagent ChildRunner for Prong default mode (`task` / `wait_tasks` / etc.)
+// ---------------------------------------------------------------------------
+
+struct ProngChildControl {
+    cancel: CancellationToken,
+}
+
+impl ChildControl for ProngChildControl {
+    type ProgressFuture = std::future::Ready<SubagentProgress>;
+
+    fn progress(&self) -> Self::ProgressFuture {
+        std::future::ready(SubagentProgress::default())
+    }
+
+    fn cancel(&self) {
+        self.cancel.cancel();
+    }
+}
+
+struct ProngChildRunner {
+    cwd: PathBuf,
+    endpoint: Arc<RwLock<FreehandEndpointConfig>>,
+    permissions: PermissionHandle,
+    parent_depth: u32,
+}
+
+impl ChildRunner for ProngChildRunner {
+    type Control = ProngChildControl;
+    type RootControl = NoRootControl;
+    type CompletionData = ();
+    type RunFuture = Pin<Box<dyn std::future::Future<Output = ChildRunOutput<()>>>>;
+    type ValidateFuture =
+        Pin<Box<dyn std::future::Future<Output = SubagentValidateTypeOutcome>>>;
+    type DescribeFuture = Pin<Box<dyn std::future::Future<Output = SubagentDescribeOutcome>>>;
+
+    fn run(&self, req: ChildRunRequest<Self::Control>) -> Self::RunFuture {
+        let cwd = self.cwd.clone();
+        let endpoint_arc = self.endpoint.clone();
+        let permissions = self.permissions.clone();
+        let next_depth = self.parent_depth.saturating_add(1);
+
+        Box::pin(async move {
+            let started = Instant::now();
+            let ep = endpoint_arc.read().await.clone();
+            let subagent_id = req.request.id.clone();
+            let subagent_type = req.request.subagent_type.clone();
+            let child_sid = format!("sub-{subagent_id}");
+            let cancel = req.cancellation.clone();
+
+            let _ = req
+                .reporter
+                .started(
+                    xai_grok_tools::implementations::grok_build::task::coordinator::StartedChild {
+                        child_session_id: child_sid.clone(),
+                        persona: Some(subagent_type.clone()),
+                        resumed_from: None,
+                        child_cwd: cwd.to_string_lossy().to_string(),
+                        worktree_path: None,
+                        effective_model_id: ep.model.clone(),
+                        definition_background: false,
+                        control: ProngChildControl {
+                            cancel: cancel.clone(),
+                        },
+                    },
+                )
+                .await;
+
+            // Create ephemeral child session directory under ~/.prong/sessions/.subagents/
+            let sub_root = flat_sessions_root_for(SessionMode::Prong).join(".subagents");
+            let session_dir = match create_session_for_mode_in(
+                SessionMode::Prong,
+                &sub_root,
+                &cwd,
+                &ep,
+                false,
+                Some(&child_sid),
+            ) {
+                Ok(dir) => dir,
+                Err(err) => {
+                    return ChildRunOutput {
+                        result: SubagentResult {
+                            success: false,
+                            output: Arc::from(""),
+                            error: Some(format!("failed creating subagent session: {err}")),
+                            cancelled: false,
+                            subagent_id,
+                            child_session_id: child_sid,
+                            subagent_type,
+                            duration_ms: started.elapsed().as_millis() as u64,
+                            ..Default::default()
+                        },
+                        completion_data: (),
+                        snapshot_ref: None,
+                    };
+                }
+            };
+
+            let mut child_agent =
+                match FreehandAgent::open_with_mode(session_dir.clone(), ep.clone(), SessionMode::Prong) {
+                    Ok(a) => a,
+                    Err(err) => {
+                        return ChildRunOutput {
+                            result: SubagentResult {
+                                success: false,
+                                output: Arc::from(""),
+                                error: Some(format!("failed opening subagent session: {err}")),
+                                cancelled: false,
+                                subagent_id,
+                                child_session_id: child_sid,
+                                subagent_type,
+                                duration_ms: started.elapsed().as_millis() as u64,
+                                ..Default::default()
+                            },
+                            completion_data: (),
+                            snapshot_ref: None,
+                        };
+                    }
+                };
+
+            if let Ok(toolkit) = ProngToolkit::new(ProngToolkitOptions {
+                session_id: acp::SessionId::new(child_sid.clone()),
+                cwd: cwd.clone(),
+                session_dir: session_dir.clone(),
+                endpoint: ep,
+                gateway: None,
+                interactive: false,
+                yolo_mode: false,
+                permission_mode_hint: None,
+                cli_permission_rules: vec![],
+                inherited_permissions: Some(permissions),
+                subagent_depth: next_depth,
+            })
+            .await
+            {
+                child_agent.attach_prong_toolkit(toolkit);
+            }
+
+            let prompt = req.request.prompt.clone();
+            match child_agent
+                .run_user_turn(&prompt, Some(32), cancel.clone(), |_| {})
+                .await
+            {
+                Ok(outcome) => {
+                    let was_cancelled = cancel.is_cancelled();
+                    let _ = std::fs::remove_dir_all(&session_dir);
+                    ChildRunOutput {
+                        result: SubagentResult {
+                            success: !was_cancelled,
+                            output: Arc::from(outcome.reply),
+                            error: None,
+                            cancelled: was_cancelled,
+                            subagent_id,
+                            child_session_id: child_sid,
+                            tool_calls: child_agent.meta.tool_calls as u32,
+                            turns: outcome.turns_total as u32,
+                            duration_ms: started.elapsed().as_millis() as u64,
+                            tokens_used: outcome.input_tokens,
+                            output_tokens_used: outcome.output_tokens,
+                            total_tokens_used: outcome.input_tokens + outcome.output_tokens,
+                            subagent_type,
+                            ..Default::default()
+                        },
+                        completion_data: (),
+                        snapshot_ref: None,
+                    }
+                }
+                Err(err) => {
+                    let _ = std::fs::remove_dir_all(&session_dir);
+                    ChildRunOutput {
+                        result: SubagentResult {
+                            success: false,
+                            output: Arc::from(""),
+                            error: Some(err.to_string()),
+                            cancelled: cancel.is_cancelled(),
+                            subagent_id,
+                            child_session_id: child_sid,
+                            duration_ms: started.elapsed().as_millis() as u64,
+                            subagent_type,
+                            ..Default::default()
+                        },
+                        completion_data: (),
+                        snapshot_ref: None,
+                    }
+                }
+            }
+        })
+    }
+
+    fn validate_type(
+        &self,
+        _subagent_type: String,
+        _parent_session_id: String,
+    ) -> Self::ValidateFuture {
+        Box::pin(async { SubagentValidateTypeOutcome::Ok })
+    }
+
+    fn describe_type(
+        &self,
+        _subagent_type: String,
+        _harness_agent_type: Option<String>,
+        _parent_session_id: String,
+    ) -> Self::DescribeFuture {
+        Box::pin(async { SubagentDescribeOutcome::Unavailable })
+    }
+
+    fn on_completed(
+        &self,
+        _completion: ChildCompletion<Self::CompletionData>,
+        terminal_published: Box<dyn FnOnce() + Send>,
+    ) {
+        terminal_published();
+    }
+
+    fn supports_wake(&self) -> bool {
+        false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Small presentation & conversion helpers
+// ---------------------------------------------------------------------------
+
+fn format_tool_title(name: &str, args: &Value) -> String {
+    match name {
+        "run_terminal_cmd" => {
+            let cmd = args
+                .get("command")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .lines()
+                .next()
+                .unwrap_or("");
+            if cmd.is_empty() {
+                "bash".to_string()
+            } else {
+                truncate_utf8(cmd, 80)
+            }
+        }
+        "read_file" | "search_replace" | "write" => {
+            let path = args
+                .get("target_file")
+                .or_else(|| args.get("file_path"))
+                .or_else(|| args.get("path"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if path.is_empty() {
+                name.to_string()
+            } else {
+                format!("{name} {path}")
+            }
+        }
+        "grep" => {
+            let pat = args
+                .get("pattern")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if pat.is_empty() {
+                "grep".to_string()
+            } else {
+                format!("grep {}", truncate_utf8(pat, 60))
+            }
+        }
+        "list_dir" => {
+            let p = args
+                .get("path")
+                .or_else(|| args.get("relative_workspace_path"))
+                .and_then(Value::as_str)
+                .unwrap_or(".");
+            format!("list_dir {p}")
+        }
+        _ => name.to_string(),
+    }
+}
+
+fn map_acp_tool_kind(kind: Option<ToolKind>) -> acp::ToolKind {
+    match kind {
+        Some(ToolKind::Read) => acp::ToolKind::Read,
+        Some(ToolKind::Edit) => acp::ToolKind::Edit,
+        Some(ToolKind::Search) => acp::ToolKind::Search,
+        Some(ToolKind::Execute | ToolKind::BackgroundTaskAction | ToolKind::KillTaskAction) => {
+            acp::ToolKind::Execute
+        }
+        _ => acp::ToolKind::Other,
+    }
+}
+
+fn tool_output_exit_code(output: &ToolOutput) -> i32 {
+    match output {
+        ToolOutput::Bash(b) => b.exit_code,
+        _ => 0,
+    }
+}
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}… [truncated]", &s[..end])
+}

@@ -597,10 +597,7 @@ fn main() {
         let report = match e.downcast_ref::<xai_grok_pager::app::StartupFailure>() {
             Some(startup) => startup.user_report(),
             None => {
-                if let Some(guide) = e.downcast_ref::<xai_grok_pager::app::SessionModeRequiredError>()
-                {
-                    guide.to_string()
-                } else if let Some(guide) =
+                if let Some(guide) =
                     e.downcast_ref::<xai_grok_pager::app::FirstRunGuideError>()
                 {
                     guide.to_string()
@@ -716,10 +713,9 @@ async fn async_main(mut args: PagerArgs) -> Result<()> {
                 let effective_mode = xai_grok_shell::freehand::resolve_session_mode(
                     args.effective_cli_session_mode(),
                     &agent_config,
-                )
-                .ok_or(xai_grok_pager::app::SessionModeRequiredError)?;
+                );
                 xai_grok_shell::freehand::set_cli_session_mode(effective_mode);
-                if effective_mode == xai_grok_shell::freehand::SessionMode::Freehand {
+                if effective_mode.uses_freehand_runtime() {
                     return xai_grok_pager::freehand_cmd::run_export(export_args);
                 }
                 return xai_grok_pager::export_cmd::run(export_args);
@@ -732,8 +728,7 @@ async fn async_main(mut args: PagerArgs) -> Result<()> {
         let effective_mode = xai_grok_shell::freehand::resolve_session_mode(
             args.effective_cli_session_mode(),
             &probe_cfg,
-        )
-        .ok_or(xai_grok_pager::app::SessionModeRequiredError)?;
+        );
         xai_grok_shell::freehand::set_cli_session_mode(effective_mode);
     }
     let headless_prompt = xai_grok_pager::headless::HeadlessPrompt::from_args(

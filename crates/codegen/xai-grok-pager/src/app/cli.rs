@@ -53,7 +53,7 @@ pub struct PagerArgs {
     /// Working directory.
     #[arg(long)]
     pub cwd: Option<PathBuf>,
-    /// Session management mode: `grok` (`~/.grok/sessions/`) or `freehand` (`~/.freehand/sessions/`).
+    /// Session management mode: `prong` (default, `~/.prong/sessions/`), `grok` (`~/.grok/sessions/`), or `freehand` (`~/.freehand/sessions/`).
     #[arg(long = "session-mode", value_enum, global = true)]
     pub session_mode: Option<xai_grok_shell::freehand::SessionMode>,
     /// Shortcut for `--session-mode grok` (Grok-compatible sessions in `~/.grok/sessions/`).
@@ -502,7 +502,7 @@ impl PagerArgs {
             return Ok(());
         };
         if xai_grok_shell::freehand::effective_session_mode_fast(self.effective_cli_session_mode())
-            == Some(xai_grok_shell::freehand::SessionMode::Freehand)
+            .uses_freehand_runtime()
         {
             if let Ok(dir) = xai_grok_shell::freehand::store::find_session(
                 &target,

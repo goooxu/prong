@@ -853,10 +853,14 @@ pub fn set_plan_mode_pending(v: &mut AgentView, val: Option<bool>) {
     v.plan_mode_pending = val;
 }
 
-/// True when Prong is running in `--freehand` / `--session-mode freehand` mode.
+/// Active Prong session mode label (`"prong"`, `"freehand"`, or `"grok"`).
+pub fn active_session_mode_label() -> &'static str {
+    xai_grok_shell::freehand::effective_session_mode_fast(None).as_str()
+}
+
+/// True when Prong is running on the flat-session FreeHand runtime (default `Prong` mode or `--freehand`).
 pub fn is_freehand_session_mode() -> bool {
-    xai_grok_shell::freehand::effective_session_mode_fast(None)
-        == Some(xai_grok_shell::freehand::SessionMode::Freehand)
+    xai_grok_shell::freehand::effective_session_mode_fast(None).uses_freehand_runtime()
 }
 
 /// Test-only mutable access to `PromptWidget::suggestions`.
