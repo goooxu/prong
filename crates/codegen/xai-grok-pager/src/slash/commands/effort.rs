@@ -16,9 +16,9 @@ impl SlashCommand for EffortCommand {
         name: "effort",
         description: "Set reasoning effort for the current model",
         // Levels are model-specific; empty-args and UnknownToken errors list the active model's offered option ids instead of a hardcoded set.
-        usage: "/effort <level>",
+        usage: "/effort [level]",
         takes_args: true,
-        args_required: true,
+        args_required: false,
         session_scoped: true,
         arg_placeholder: "<level>",
     }
@@ -49,17 +49,20 @@ impl SlashCommand for EffortCommand {
                 .into_iter()
                 .map(|opt| opt.id)
                 .collect();
+            if offered.is_empty() {
+                return CommandResult::Error(
+                    "current model does not support reasoning effort".into(),
+                );
+            }
             let current = ctx
                 .models
                 .reasoning_effort
-                .map(|e| format!(" (current: {e})"))
-                .unwrap_or_default();
-            let levels = if offered.is_empty() {
-                "<level>".to_string()
-            } else {
-                offered.join("|")
-            };
-            return CommandResult::Error(format!("Usage: /effort <{levels}>{current}"));
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "default".to_string());
+            let levels = offered.join("|");
+            return CommandResult::Message(format!(
+                "Reasoning effort: {current}  (available: {levels} — use /effort <level>)"
+            ));
         }
 
         match ctx.models.resolve_effort_for_model(&model_id, trimmed) {
@@ -125,7 +128,7 @@ mod tests {
     }
 
     #[test]
-    fn empty_args_errors_with_usage() {
+    fn empty_args_displays_current_and_available_levels() {
         let mut state = ModelState::default();
         let (id, info) = model_with_reasoning("reasoning-x", "Reasoning X");
         state.available.insert(id.clone(), info);
@@ -134,15 +137,14 @@ mod tests {
         let mut ctx = dummy_exec_ctx(&state);
         let result = EffortCommand.run(&mut ctx, "");
         match result {
-            CommandResult::Error(msg) => {
-                assert!(msg.contains("Usage: /effort"));
+            CommandResult::Message(msg) => {
+                assert!(msg.contains("Reasoning effort: medium"), "msg={msg}");
                 // Legacy menu option ids only, not none/minimal
                 assert!(msg.contains("xhigh|high|medium|low"), "msg={msg}");
-                assert!(msg.contains("current: medium"));
                 assert!(!msg.contains("none"));
                 assert!(!msg.contains("minimal"));
             }
-            other => panic!("expected Error, got {other:?}"),
+            other => panic!("expected Message, got {other:?}"),
         }
     }
 
