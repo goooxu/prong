@@ -89,6 +89,7 @@ pub fn compose_builtin(
                 let pct = window.used_percentage?;
                 let warn_at = window
                     .auto_compact_threshold_percent
+                    .filter(|&pct| pct > 0)
                     .unwrap_or(CONTEXT_WARN_PCT);
                 let tone = if pct >= warn_at {
                     SegmentTone::Warn

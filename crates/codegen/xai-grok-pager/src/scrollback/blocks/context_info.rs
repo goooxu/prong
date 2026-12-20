@@ -404,14 +404,19 @@ impl ContextInfoBlock {
         // a context window that isn't actually at the threshold.
         if total > 0 {
             let threshold_percent = snapshot.auto_compact_threshold_percent;
-            let threshold_tokens = total.saturating_mul(threshold_percent as u64).div_ceil(100);
-            let remaining = threshold_tokens.saturating_sub(used);
-            let (text, style) = if usage_pct >= threshold_percent {
+            let (text, style) = if threshold_percent == 0 {
+                (
+                    "Auto-compact disabled \u{00b7} use /compact manually".to_string(),
+                    muted,
+                )
+            } else if usage_pct >= threshold_percent {
                 (
                     format!("Auto-compact triggers next turn (at {threshold_percent}%)"),
                     Style::default().fg(quantize(theme.warning)),
                 )
             } else {
+                let threshold_tokens = total.saturating_mul(threshold_percent as u64).div_ceil(100);
+                let remaining = threshold_tokens.saturating_sub(used);
                 // Use `fmt_tok_big` (same as the header) so the remaining count rolls over to `m` for wide context windows
                 // A 4m window at 60% reads `~1.0m tokens remaining`, not `~1000k tokens remaining`
                 (
@@ -437,7 +442,12 @@ impl ContextInfoBlock {
         // The tip about approaching auto-compact only shows in the gap between the "getting close" mark (80%) and the
         // actual auto-compact threshold. A second warning-styled tip suggesting a manual `/compact` would just stack
         // visually and contradict itself.
-        if (80..snapshot.auto_compact_threshold_percent).contains(&usage_pct) {
+        let show_manual_compact_tip = if snapshot.auto_compact_threshold_percent == 0 {
+            usage_pct >= 80
+        } else {
+            (80..snapshot.auto_compact_threshold_percent).contains(&usage_pct)
+        };
+        if show_manual_compact_tip {
             lines.push(Line::from(""));
             lines.push(Line::from(Span::styled(
                 "Tip: run /compact to free up context space.".to_string(),
