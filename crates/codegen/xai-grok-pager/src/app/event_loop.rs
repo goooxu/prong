@@ -3118,12 +3118,17 @@ fn finish_run_with_stall_flush(
 fn finish_run(app: &mut AppView) -> RunResult {
     app.abandon_startup();
     let exit_info = app.active_agent().and_then(|agent| {
+        use crate::views::session_title;
         let sid = agent.session.session_id.as_ref()?;
+        let last_prompt = session_title::last_user_prompt_line(agent);
+        let last_response = session_title::last_agent_message_line(agent);
+        // Empty 0-turn sessions are never persisted (or pruned on exit); do not print
+        // a broken `Resume this session with:` hint pointing at a non-existent session.
+        if last_prompt.is_none() && last_response.is_none() {
+            return None;
+        }
         let summary = if app.screen_mode.is_fullscreen() {
-            use crate::views::session_title;
-            let last_prompt = session_title::last_user_prompt_line(agent);
-            let last_response = session_title::last_agent_message_line(agent);
-            (last_prompt.is_some() || last_response.is_some()).then(|| super::ExitSummary {
+            Some(super::ExitSummary {
                 title: session_title::entry_title(agent),
                 last_prompt,
                 last_response,
