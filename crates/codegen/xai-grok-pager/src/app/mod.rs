@@ -23,32 +23,6 @@ pub use crate::link_opener;
 use xai_grok_telemetry::region;
 use xai_grok_telemetry::region::Parent;
 
-/// Marker error when no session mode (`--grok` / `--freehand` / `PRONG_SESSION_MODE` / `[session] mode`) was specified.
-/// Printed directly without an `Error:` prefix.
-#[derive(Debug)]
-pub struct SessionModeRequiredError;
-
-impl std::fmt::Display for SessionModeRequiredError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(SESSION_MODE_REQUIRED_GUIDE)
-    }
-}
-
-impl std::error::Error for SessionModeRequiredError {}
-
-pub(crate) const SESSION_MODE_REQUIRED_GUIDE: &str = "\
-Please specify a session mode (`--grok` or `--freehand`):
-
-  prong --grok        Grok-compatible sessions (~/.grok/sessions/) + 17 local tools
-  prong --freehand    FreeHand-compatible sessions (~/.freehand/sessions/) + single bash tool
-
-Or set a persistent default in ~/.prong/config.toml:
-
-  [session]
-  mode = \"grok\"       # or \"freehand\"
-
-Or export PRONG_SESSION_MODE=grok (or freehand).";
-
 /// Marker error for first-run unconfigured startup: printed directly without an `Error:` prefix.
 #[derive(Debug)]
 pub struct FirstRunGuideError;
@@ -133,9 +107,9 @@ Welcome to Prong! Before starting, configure an API endpoint (OpenAI Responses A
      auth_provider = \"vault\"
 
 4) Quick start with xAI directly (no config.toml required)
-   export XAI_API_KEY=\"xai-...\" && prong --grok
+   export XAI_API_KEY=\"xai-...\" && prong
 
-Session modes: pass `--grok` (~/.grok/sessions/) or `--freehand` (~/.freehand/sessions/), or set `[session] mode` in ~/.prong/config.toml.";
+Session modes: default `prong` (~/.prong/sessions/, FreeHand loop + 17 local tools + Auto-review), `--grok` (~/.grok/sessions/), or `--freehand` (~/.freehand/sessions/).";
 
 /// Print the API endpoint & session mode configuration guide plus the resolved `config.toml` path (read-only).
 pub fn print_config_guide() {
@@ -1374,12 +1348,16 @@ fn print_exit_resume_hint(info: &ExitInfo, max_width: usize, w: &mut impl Write)
         let _ = writeln!(w);
     }
     let _ = writeln!(w, "Resume this session with:");
-    if xai_grok_shell::freehand::effective_session_mode_fast(None)
-        == Some(xai_grok_shell::freehand::SessionMode::Freehand)
-    {
-        let _ = writeln!(w, "  prong --freehand --resume {}", info.session_id);
-    } else {
-        let _ = writeln!(w, "  prong --grok --resume {}", info.session_id);
+    match xai_grok_shell::freehand::effective_session_mode_fast(None) {
+        xai_grok_shell::freehand::SessionMode::Prong => {
+            let _ = writeln!(w, "  prong --resume {}", info.session_id);
+        }
+        xai_grok_shell::freehand::SessionMode::Freehand => {
+            let _ = writeln!(w, "  prong --freehand --resume {}", info.session_id);
+        }
+        xai_grok_shell::freehand::SessionMode::Grok => {
+            let _ = writeln!(w, "  prong --grok --resume {}", info.session_id);
+        }
     }
 }
 /// Screen-mode relaunch failure fallback (same quit tail as plain resume).

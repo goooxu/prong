@@ -1,11 +1,9 @@
-//! FreeHand-style session management & minimal Bitter-Lesson runtime.
+//! Flat session management & minimal Bitter-Lesson runtime for Prong's default mode
+//! (`~/.prong/sessions/`) and upstream FreeHand compatibility (`--freehand`, `~/.freehand/sessions/`).
 //!
-//! Coexists symmetrically with Prong's Grok-compatible JSONL session manager, selected explicitly via:
-//! - `--grok` / `--freehand` / `--session-mode <grok|freehand>`
-//! - `PRONG_SESSION_MODE=grok|freehand`
-//! - `[session] mode = "grok" | "freehand"` in `~/.prong/config.toml`
-//!
-//! On-disk layouts are directly compatible with upstream projects:
+//! Coexists with Prong's Grok-compatible JSONL session manager (`--grok`, `~/.grok/sessions/`):
+//! - default (`prong`, no flag): Prong native mode (`$PRONG_HOME/sessions/`, default `~/.prong/sessions/`) —
+//!   FreeHand's transparent Bitter-Lesson runtime upgraded with Grok's 17 pure-local tools and full security review.
 //! - `--grok`: `$GROK_HOME/sessions/` (default `~/.grok/sessions/`; or `$PRONG_HOME/grok/sessions/`
 //!   when only `PRONG_HOME` is explicitly set for isolated runs)
 //! - `--freehand`: `$FREEHAND_HOME/sessions/` (default `~/.freehand/sessions/`; or `$PRONG_HOME/freehand/sessions/`
@@ -13,6 +11,7 @@
 
 pub(crate) mod acp_bridge;
 pub mod compaction;
+pub mod prong_tools;
 pub mod runtime;
 pub mod snapshots;
 pub mod store;
@@ -23,11 +22,16 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-/// Session management mode selectable explicitly via CLI (`--grok` / `--freehand` / `--session-mode`),
+/// Session management mode selectable via CLI (`--grok` / `--freehand` / `--session-mode`),
 /// env `PRONG_SESSION_MODE`, or `[session] mode = ...` in `~/.prong/config.toml`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+/// Defaults to [`SessionMode::Prong`] when omitted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum SessionMode {
+    /// Default Prong mode (`~/.prong/sessions/`): FreeHand's transparent flat-session Bitter-Lesson
+    /// runtime upgraded with Grok's 17 pure-local tools and full Auto-review security gate.
+    #[default]
+    Prong,
     /// Grok-compatible harness-managed JSONL sessions (`~/.grok/sessions/<cwd>/<uuid>/`) & 17-tool coding runtime.
     Grok,
     /// FreeHand-compatible flat session storage (`~/.freehand/sessions/<id>/`),
@@ -39,6 +43,7 @@ pub enum SessionMode {
 impl SessionMode {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Prong => "prong",
             Self::Grok => "grok",
             Self::Freehand => "freehand",
         }
@@ -46,10 +51,21 @@ impl SessionMode {
 
     pub fn parse_str(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
+            "prong" => Some(Self::Prong),
             "grok" => Some(Self::Grok),
             "freehand" => Some(Self::Freehand),
             _ => None,
         }
+    }
+
+    /// True for modes powered by the flat-session FreeHand runtime (`Prong` default and `--freehand`).
+    pub fn uses_freehand_runtime(self) -> bool {
+        matches!(self, Self::Prong | Self::Freehand)
+    }
+
+    /// True only for Prong's default 17-tool + security-review mode (`~/.prong/sessions/`).
+    pub fn is_prong_default(self) -> bool {
+        matches!(self, Self::Prong)
     }
 }
 
@@ -58,13 +74,15 @@ use std::sync::atomic::{AtomicU8, Ordering};
 const CLI_MODE_UNSET: u8 = 0;
 const CLI_MODE_GROK: u8 = 1;
 const CLI_MODE_FREEHAND: u8 = 2;
+const CLI_MODE_PRONG: u8 = 3;
 
 static CLI_SESSION_MODE: AtomicU8 = AtomicU8::new(CLI_MODE_UNSET);
 
-/// Record the process-wide `--grok` / `--freehand` / `--session-mode` CLI flag once at startup
-/// so every subsystem (`MvpAgent`, pre-ACP resume pinning, `sessions`/`export` CLI) resolves identically.
+/// Record the process-wide session mode once at startup so every subsystem
+/// (`MvpAgent`, pre-ACP resume pinning, `export` CLI, TUI hints) resolves identically.
 pub fn set_cli_session_mode(mode: SessionMode) {
     let v = match mode {
+        SessionMode::Prong => CLI_MODE_PRONG,
         SessionMode::Grok => CLI_MODE_GROK,
         SessionMode::Freehand => CLI_MODE_FREEHAND,
     };
@@ -73,6 +91,7 @@ pub fn set_cli_session_mode(mode: SessionMode) {
 
 fn process_cli_session_mode() -> Option<SessionMode> {
     match CLI_SESSION_MODE.load(Ordering::Relaxed) {
+        CLI_MODE_PRONG => Some(SessionMode::Prong),
         CLI_MODE_GROK => Some(SessionMode::Grok),
         CLI_MODE_FREEHAND => Some(SessionMode::Freehand),
         _ => None,
@@ -81,35 +100,36 @@ fn process_cli_session_mode() -> Option<SessionMode> {
 
 /// Resolve effective session mode with precedence:
 /// explicit override > CLI `--grok`/`--freehand`/`--session-mode` > `PRONG_SESSION_MODE` env var >
-/// `[session] mode` in `config.toml`. Returns `None` when no mode was explicitly configured.
+/// `[session] mode` in `config.toml` > [`SessionMode::Prong`] (default).
 pub fn resolve_session_mode(
     cli_override: Option<SessionMode>,
     agent_config: &AgentConfig,
-) -> Option<SessionMode> {
+) -> SessionMode {
     if let Some(mode) = cli_override.or_else(process_cli_session_mode) {
-        return Some(mode);
+        return mode;
     }
     if let Ok(env_val) = std::env::var("PRONG_SESSION_MODE")
         && let Some(mode) = SessionMode::parse_str(&env_val)
     {
-        return Some(mode);
+        return mode;
     }
-    agent_config.session.mode
+    agent_config.session.mode.unwrap_or(SessionMode::Prong)
 }
 
 /// Resolve effective session mode before an `AgentConfig` is loaded (fast path for CLI/resume helpers).
-pub fn effective_session_mode_fast(cli_override: Option<SessionMode>) -> Option<SessionMode> {
+pub fn effective_session_mode_fast(cli_override: Option<SessionMode>) -> SessionMode {
     if let Some(mode) = cli_override.or_else(process_cli_session_mode) {
-        return Some(mode);
+        return mode;
     }
     if let Ok(env_val) = std::env::var("PRONG_SESSION_MODE")
         && let Some(mode) = SessionMode::parse_str(&env_val)
     {
-        return Some(mode);
+        return mode;
     }
     crate::config::load_agent_config_disk_only()
         .ok()
         .and_then(|c| c.session.mode)
+        .unwrap_or(SessionMode::Prong)
 }
 
 /// FreeHand-compatible session `config.json` schema (`provider`, `model`, `api_base`,
@@ -396,6 +416,29 @@ pub fn ensure_private_dir(dir: &Path) {
     }
 }
 
+/// Resolve the Prong native home directory (`$PRONG_HOME`, default `~/.prong`).
+pub fn prong_home() -> PathBuf {
+    if let Ok(ph) = std::env::var("PRONG_HOME")
+        && !ph.trim().is_empty()
+    {
+        PathBuf::from(ph)
+    } else if let Some(home) = std::env::var_os("HOME") {
+        PathBuf::from(home).join(".prong")
+    } else {
+        PathBuf::from(".prong")
+    }
+}
+
+/// Root directory for Prong default-mode sessions (`$PRONG_HOME/sessions`, default `~/.prong/sessions`).
+pub fn prong_sessions_root() -> PathBuf {
+    prong_home().join("sessions")
+}
+
+/// Root directory for Prong default-mode workspace snapshots (`$PRONG_HOME/snapshots`).
+pub fn prong_snapshots_root() -> PathBuf {
+    prong_home().join("snapshots")
+}
+
 /// Root directory for FreeHand sessions (`$FREEHAND_HOME/sessions`, default `~/.freehand/sessions`).
 pub fn freehand_sessions_root() -> PathBuf {
     freehand_home().join("sessions")
@@ -404,4 +447,22 @@ pub fn freehand_sessions_root() -> PathBuf {
 /// Root directory for shared external-git workspace snapshots (`$FREEHAND_HOME/snapshots`).
 pub fn freehand_snapshots_root() -> PathBuf {
     freehand_home().join("snapshots")
+}
+
+/// Flat-session root for the requested mode (`~/.prong/sessions/` for `Prong`, `~/.freehand/sessions/` for `Freehand`).
+pub fn flat_sessions_root_for(mode: SessionMode) -> PathBuf {
+    match mode {
+        SessionMode::Prong => prong_sessions_root(),
+        SessionMode::Freehand => freehand_sessions_root(),
+        SessionMode::Grok => grok_session_home().join("sessions"),
+    }
+}
+
+/// Snapshot store root for the requested flat-session mode (`~/.prong/snapshots/` for `Prong`, `~/.freehand/snapshots/` for `Freehand`).
+pub fn flat_snapshots_root_for(mode: SessionMode) -> PathBuf {
+    match mode {
+        SessionMode::Prong => prong_snapshots_root(),
+        SessionMode::Freehand => freehand_snapshots_root(),
+        SessionMode::Grok => grok_session_home().join("snapshots"),
+    }
 }

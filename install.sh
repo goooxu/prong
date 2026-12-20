@@ -142,6 +142,7 @@ main() {
     say ""
     say "Next steps:"
     say "  prong --setup     # show ~/.prong/config.toml endpoint examples"
+    say "  prong             # start in default mode (~/.prong/sessions/, 17 tools + Auto-review)"
     say "  prong --grok      # start in Grok-compatible mode (~/.grok/sessions/)"
     say "  prong --freehand  # start in FreeHand-compatible mode (~/.freehand/sessions/)"
 }

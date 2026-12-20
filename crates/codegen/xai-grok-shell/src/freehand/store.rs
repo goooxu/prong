@@ -14,7 +14,8 @@
 //! - `.state/session.lock`              — exclusive `fs2` lock held during turns & delete
 
 use crate::freehand::{
-    FreehandEndpointConfig, ensure_private_dir, freehand_home, freehand_sessions_root,
+    FreehandEndpointConfig, SessionMode, effective_session_mode_fast, ensure_private_dir,
+    flat_sessions_root_for, freehand_home, prong_home,
 };
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
@@ -41,6 +42,25 @@ Your editable context is stored in {transcript_path}. The framework writes it af
 After each turn the framework appends one line with the turn number, the current context size, tokens and cost so far, and elapsed time. When the task is done, reply without calling a tool: that reply ends the task, so say what was produced and where."#;
 
 pub const INTERACTIVE_NOTE: &str = "\n\nThis is an interactive session with a person. A reply without a tool call ends your turn and is shown to them; their next message continues the session.\n";
+
+/// Concise Bitter-Lesson system prompt for Prong's default mode (`~/.prong/sessions/`):
+/// preserves FreeHand's minimal transparent loop & editable `transcript.json` contract,
+/// while introducing Grok's 17 structured local tools and security review gate.
+pub const PRONG_PROMPT_TEMPLATE: &str = r#"You are Prong, a fast pure-local coding agent running inside a minimal, transparent loop: each round sends this conversation to you, executes the tools you call, and appends their results. How you plan, explore, verify, and manage your context is yours to decide. Complete the task accurately and efficiently.
+
+Workspace: {workdir}
+
+Tools (17 pure-local):
+- Files & search: `read_file`, `search_replace`, `write`, `list_dir`, `grep` (prefer these over shell commands for inspecting and editing files).
+- Terminal & background jobs: `run_terminal_cmd`, `get_terminal_command_output`, `kill_terminal_command`, `monitor`, `wait_tasks`.
+- Subagents: `task`, `send_subagent_message`, `get_task_output`, `kill_task` (delegate parallel exploration or isolated work via `task` instead of invoking external AI CLIs).
+- Planning & interaction: `todo_write`, `update_goal`, `ask_user_question`.
+
+Security review: tool calls are checked against local permission rules and automated safety review; sensitive or destructive actions may require user confirmation or be denied. Respect denials and explain clearly if blocked.
+
+Your editable context lives at {transcript_path}. The harness saves it after every turn. If you edit it to prune or summarize stale context, your edited version is sent on the next call (invalid JSON or API rejections automatically roll back).
+
+After each turn the harness appends a single `[harness]` meter line with turn count, context size, token totals, and elapsed time. When finished, reply without calling a tool and clearly state what changed and where."#;
 
 /// Upstream-compatible `session.json` manifest.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -293,6 +313,29 @@ pub fn render_prompt(session_dir: &Path, interactive: bool) -> String {
     prompt
 }
 
+/// Render the appropriate system prompt for `mode` (`Prong` default 17-tool prompt vs `Freehand` single-bash prompt).
+pub fn render_prompt_for_mode(
+    mode: SessionMode,
+    session_dir: &Path,
+    workdir: &Path,
+    interactive: bool,
+) -> String {
+    if mode == SessionMode::Prong {
+        let transcript_path = session_dir.join("transcript.json");
+        let mut prompt = PRONG_PROMPT_TEMPLATE
+            .replace("{workdir}", &workdir.to_string_lossy())
+            .replace("{transcript_path}", &transcript_path.to_string_lossy());
+        if interactive {
+            prompt.push_str(INTERACTIVE_NOTE);
+        } else {
+            prompt.push('\n');
+        }
+        prompt
+    } else {
+        render_prompt(session_dir, interactive)
+    }
+}
+
 /// Validate that a session ID is a single safe directory name (no `/`, `\`, `..`, `.`, or control chars).
 pub fn validate_session_id(raw: &str) -> Result<&str> {
     let trimmed = raw.trim();
@@ -317,8 +360,9 @@ pub fn generate_session_id() -> String {
     format!("{ts}-{short}")
 }
 
-/// Create a new flat FreeHand session directory under `root`.
-pub fn create_session_in(
+/// Create a new flat session directory under `root` for the given mode (`Prong` or `Freehand`).
+pub fn create_session_for_mode_in(
+    mode: SessionMode,
     root: &Path,
     cwd: &Path,
     endpoint: &FreehandEndpointConfig,
@@ -331,13 +375,13 @@ pub fn create_session_in(
     };
     let dir = root.join(&sid);
     if dir.exists() {
-        bail!("FreeHand session '{}' already exists at {}", sid, dir.display());
+        bail!("session '{}' already exists at {}", sid, dir.display());
     }
     fs::create_dir_all(dir.join(".state"))?;
     fs::create_dir_all(dir.join("log").join("outputs"))?;
 
     let cwd_str = cwd.to_string_lossy().to_string();
-    let prompt = render_prompt(&dir, interactive);
+    let prompt = render_prompt_for_mode(mode, &dir, cwd, interactive);
     atomic_write_bytes(&dir.join("prompt.md"), prompt.as_bytes())?;
     atomic_write_json(&dir.join("config.json"), &endpoint.sanitized_for_disk(cwd))?;
 
@@ -363,15 +407,61 @@ pub fn create_session_in(
     Ok(dir)
 }
 
-/// Convenience wrapper using `$FREEHAND_HOME/sessions` (default `~/.freehand/sessions`).
+/// Create a new flat FreeHand session directory under `root`.
+pub fn create_session_in(
+    root: &Path,
+    cwd: &Path,
+    endpoint: &FreehandEndpointConfig,
+    interactive: bool,
+    explicit_id: Option<&str>,
+) -> Result<PathBuf> {
+    create_session_for_mode_in(
+        SessionMode::Freehand,
+        root,
+        cwd,
+        endpoint,
+        interactive,
+        explicit_id,
+    )
+}
+
+/// Create a new flat session under the mode-specific root (`~/.prong/sessions` or `~/.freehand/sessions`).
+pub fn create_session_for_mode(
+    mode: SessionMode,
+    cwd: &Path,
+    endpoint: &FreehandEndpointConfig,
+    interactive: bool,
+    explicit_id: Option<&str>,
+) -> Result<PathBuf> {
+    let home = match mode {
+        SessionMode::Prong => prong_home(),
+        _ => freehand_home(),
+    };
+    ensure_private_dir(&home);
+    create_session_for_mode_in(
+        mode,
+        &flat_sessions_root_for(mode),
+        cwd,
+        endpoint,
+        interactive,
+        explicit_id,
+    )
+}
+
+/// Convenience wrapper using the active flat-session root (`~/.prong/sessions` or `~/.freehand/sessions`).
 pub fn create_session(
     cwd: &Path,
     endpoint: &FreehandEndpointConfig,
     interactive: bool,
     explicit_id: Option<&str>,
 ) -> Result<PathBuf> {
-    ensure_private_dir(&freehand_home());
-    create_session_in(&freehand_sessions_root(), cwd, endpoint, interactive, explicit_id)
+    create_session_for_mode(
+        effective_session_mode_fast(None),
+        cwd,
+        endpoint,
+        interactive,
+        explicit_id,
+    )
 }
 
 /// Read `transcript.json`, supporting both `{"items": [...]}` and a bare JSON array `[...]`.
@@ -619,8 +709,16 @@ pub fn list_sessions_in(
     sessions
 }
 
+pub fn list_sessions_for_mode(
+    mode: SessionMode,
+    cwd_filter: Option<&Path>,
+    limit: usize,
+) -> Vec<SessionSummary> {
+    list_sessions_in(&flat_sessions_root_for(mode), cwd_filter, false, limit)
+}
+
 pub fn list_sessions(cwd_filter: Option<&Path>, limit: usize) -> Vec<SessionSummary> {
-    list_sessions_in(&freehand_sessions_root(), cwd_filter, false, limit)
+    list_sessions_for_mode(effective_session_mode_fast(None), cwd_filter, limit)
 }
 
 /// Resolve a FreeHand session by exact ID, unique ID prefix, or case-insensitive title match.
@@ -693,8 +791,16 @@ pub fn find_session_in(root: &Path, query: &str, cwd_hint: Option<&Path>) -> Res
     bail!("FreeHand session '{}' not found", q)
 }
 
+pub fn find_session_for_mode(
+    mode: SessionMode,
+    query: &str,
+    cwd_hint: Option<&Path>,
+) -> Result<PathBuf> {
+    find_session_in(&flat_sessions_root_for(mode), query, cwd_hint)
+}
+
 pub fn find_session(query: &str, cwd_hint: Option<&Path>) -> Result<PathBuf> {
-    find_session_in(&freehand_sessions_root(), query, cwd_hint)
+    find_session_for_mode(effective_session_mode_fast(None), query, cwd_hint)
 }
 
 /// Fork a FreeHand session into a new flat directory (`… (branch)`), optionally rewinding
@@ -872,8 +978,12 @@ pub fn delete_session_in(sessions_root: &Path, query: &str) -> Result<String> {
     Ok(id)
 }
 
+pub fn delete_session_for_mode(mode: SessionMode, query: &str) -> Result<String> {
+    delete_session_in(&flat_sessions_root_for(mode), query)
+}
+
 pub fn delete_session(query: &str) -> Result<String> {
-    delete_session_in(&freehand_sessions_root(), query)
+    delete_session_for_mode(effective_session_mode_fast(None), query)
 }
 
 /// Export a FreeHand session transcript as Markdown.

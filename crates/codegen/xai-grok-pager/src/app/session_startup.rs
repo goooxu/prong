@@ -806,18 +806,25 @@ async fn most_recent_session_id(
     cwd: &str,
     selection: RecentSessionSelection,
 ) -> anyhow::Result<(String, Option<String>)> {
-    if xai_grok_shell::freehand::effective_session_mode_fast(None)
-        == Some(xai_grok_shell::freehand::SessionMode::Freehand)
-    {
-        let recent = xai_grok_shell::freehand::store::list_sessions(
+    let active_mode = xai_grok_shell::freehand::effective_session_mode_fast(None);
+    if active_mode.uses_freehand_runtime() {
+        let recent = xai_grok_shell::freehand::store::list_sessions_for_mode(
+            active_mode,
             Some(std::path::Path::new(cwd)),
             1,
         );
         let first = recent.first().ok_or_else(|| {
-            anyhow::anyhow!(
-                "No FreeHand session found for current directory. \
-                 Use 'prong --freehand' to start a new session."
-            )
+            if active_mode == xai_grok_shell::freehand::SessionMode::Freehand {
+                anyhow::anyhow!(
+                    "No FreeHand session found for current directory. \
+                     Use 'prong --freehand' to start a new session."
+                )
+            } else {
+                anyhow::anyhow!(
+                    "No session found for current directory. \
+                     Use 'prong' to start a new session."
+                )
+            }
         })?;
         let title = if first.title.trim().is_empty() {
             None
@@ -1015,14 +1022,14 @@ async fn resolve_existing_session(
     session_id: &str,
     cwd: &str,
 ) -> anyhow::Result<ResolvedExisting> {
-    if xai_grok_shell::freehand::effective_session_mode_fast(None)
-        == Some(xai_grok_shell::freehand::SessionMode::Freehand)
-    {
-        let dir = xai_grok_shell::freehand::store::find_session(
+    let active_mode = xai_grok_shell::freehand::effective_session_mode_fast(None);
+    if active_mode.uses_freehand_runtime() {
+        let dir = xai_grok_shell::freehand::store::find_session_for_mode(
+            active_mode,
             session_id,
             Some(std::path::Path::new(cwd)),
         )
-        .map_err(|_| anyhow::anyhow!("FreeHand session '{session_id}' does not exist"))?;
+        .map_err(|_| anyhow::anyhow!("session '{session_id}' does not exist"))?;
         let summary = xai_grok_shell::freehand::store::session_summary(&dir);
         let canonical_id = dir
             .file_name()

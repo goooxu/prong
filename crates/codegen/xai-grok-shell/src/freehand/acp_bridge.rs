@@ -11,13 +11,15 @@
 use crate::agent::MvpAgent;
 use crate::extensions::notification::{PromptUsage, PromptUsageModel};
 use crate::extensions::usage::SessionUsageResponse;
+use crate::freehand::prong_tools::{ProngToolkit, ProngToolkitOptions};
 use crate::freehand::runtime::{FreehandAgent, FreehandEvent};
 use crate::freehand::store::{
-    SessionSummary, atomic_write_json, clear_title, create_session, delete_session,
-    extract_item_text, find_session, fork_session_with_options_in, generate_session_id,
-    list_sessions, read_messages, read_transcript_items, set_title, validate_session_id,
+    SessionSummary, atomic_write_json, clear_title, create_session_for_mode,
+    delete_session_for_mode, extract_item_text, find_session_for_mode,
+    fork_session_with_options_in, generate_session_id, list_sessions_for_mode, read_messages,
+    read_transcript_items, set_title, validate_session_id,
 };
-use crate::freehand::{freehand_sessions_root, resolve_endpoint_config};
+use crate::freehand::{SessionMode, flat_sessions_root_for, resolve_endpoint_config};
 use crate::session::fork::{ForkSessionRequest, ForkSessionResponse};
 use crate::session::{
     CompactConversationRequest, CompactConversationResponse, ContextInfo, ExtMethodResult,
@@ -39,9 +41,12 @@ use tokio_util::sync::CancellationToken;
 #[derive(Clone)]
 struct PendingFreehandSession {
     session_id: String,
+    mode: SessionMode,
     cwd: PathBuf,
     endpoint: crate::freehand::FreehandEndpointConfig,
     interactive: bool,
+    yolo_mode: bool,
+    permission_mode_hint: Option<String>,
 }
 
 /// Resident FreeHand sessions owned by `MvpAgent` when `--session-mode freehand` is active.
@@ -77,8 +82,9 @@ impl FreehandSessionHost {
         Some(entry.clone())
     }
 
-    fn ensure_materialized(
+    async fn ensure_materialized(
         &self,
+        agent: &MvpAgent,
         sid: &acp::SessionId,
     ) -> Result<Option<Rc<AsyncMutex<FreehandAgent>>>, acp::Error> {
         if let Some(existing) = self.get_session(sid) {
@@ -87,15 +93,36 @@ impl FreehandSessionHost {
         let Some(pending) = self.pending.borrow_mut().remove(sid.0.as_ref()) else {
             return Ok(None);
         };
-        let session_dir = create_session(
+        let session_dir = create_session_for_mode(
+            pending.mode,
             &pending.cwd,
             &pending.endpoint,
             pending.interactive,
             Some(&pending.session_id),
         )
         .map_err(|e| acp::Error::internal_error().data(e.to_string()))?;
-        let fh_agent = FreehandAgent::open(session_dir, pending.endpoint)
+        let mut fh_agent =
+            FreehandAgent::open_with_mode(session_dir.clone(), pending.endpoint.clone(), pending.mode)
+                .map_err(|e| acp::Error::internal_error().data(e.to_string()))?;
+        if pending.mode == SessionMode::Prong {
+            let cli_rules = agent.cfg.borrow().cli_agent_overrides.permission_rules.clone();
+            let toolkit = ProngToolkit::new(ProngToolkitOptions {
+                session_id: acp::SessionId::new(pending.session_id.clone()),
+                cwd: pending.cwd.clone(),
+                session_dir,
+                endpoint: pending.endpoint,
+                gateway: Some(agent.gateway.clone()),
+                interactive: pending.interactive,
+                yolo_mode: pending.yolo_mode,
+                permission_mode_hint: pending.permission_mode_hint,
+                cli_permission_rules: cli_rules,
+                inherited_permissions: None,
+                subagent_depth: 0,
+            })
+            .await
             .map_err(|e| acp::Error::internal_error().data(e.to_string()))?;
+            fh_agent.attach_prong_toolkit(toolkit);
+        }
         Ok(Some(self.insert_session(pending.session_id, fh_agent)))
     }
 
@@ -296,25 +323,37 @@ pub(crate) async fn handle_new_session(
         .and_then(Value::as_bool)
         .unwrap_or(false);
 
+    let mode = agent.active_session_mode();
+    let sessions_root = flat_sessions_root_for(mode);
+    let yolo_mode = arguments
+        .meta
+        .as_ref()
+        .and_then(|m| m.get("yoloMode").or_else(|| m.get("yolo_mode")))
+        .and_then(Value::as_bool)
+        .unwrap_or(agent.default_yolo_mode());
+    let permission_mode_hint = extract_meta_str(arguments.meta.as_ref(), "permissionMode")
+        .or_else(|| extract_meta_str(arguments.meta.as_ref(), "permission_mode"))
+        .map(str::to_owned);
+
     let endpoint = resolve_agent_endpoint(agent, model_override, effort_override);
     let sid_str = match explicit_id {
         Some(id) => {
             validate_session_id(id)
                 .map_err(|e| acp::Error::invalid_params().data(e.to_string()))?;
-            let target_dir = freehand_sessions_root().join(id);
+            let target_dir = sessions_root.join(id);
             let existing_sid = acp::SessionId::new(id.to_owned());
             if target_dir.exists()
                 || agent.freehand_host.get_session(&existing_sid).is_some()
                 || agent.freehand_host.get_pending(&existing_sid).is_some()
             {
                 return Err(acp::Error::invalid_params()
-                    .data(format!("FreeHand session '{id}' already exists")));
+                    .data(format!("session '{id}' already exists")));
             }
             id.to_owned()
         }
         None => generate_session_id(),
     };
-    let transcript_path = freehand_sessions_root()
+    let transcript_path = sessions_root
         .join(&sid_str)
         .join("transcript.json")
         .to_string_lossy()
@@ -322,9 +361,12 @@ pub(crate) async fn handle_new_session(
     let session_id = acp::SessionId::new(sid_str.clone());
     agent.freehand_host.insert_pending(PendingFreehandSession {
         session_id: sid_str,
+        mode,
         cwd,
         endpoint: endpoint.clone(),
         interactive: !non_interactive,
+        yolo_mode,
+        permission_mode_hint,
     });
 
     let (models, config_options) = build_session_model_state(
@@ -333,7 +375,7 @@ pub(crate) async fn handle_new_session(
         endpoint.reasoning_effort.as_deref(),
     );
     let meta = json!({
-        "sessionMode": "freehand",
+        "sessionMode": mode.as_str(),
         "transcriptPath": transcript_path,
     });
 
@@ -394,19 +436,27 @@ async fn replay_transcript_to_client(
                 .or_else(|| item.get("id"))
                 .and_then(Value::as_str)
                 .unwrap_or("call_0");
+            let tool_name = item
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("bash");
             let args_raw = item
                 .get("arguments")
                 .and_then(Value::as_str)
                 .unwrap_or("{}");
-            let cmd = serde_json::from_str::<Value>(args_raw)
-                .ok()
-                .and_then(|v| v.get("command").and_then(Value::as_str).map(str::to_owned))
-                .unwrap_or_else(|| args_raw.to_string());
-            let title = format!("bash: {}", cmd.chars().take(60).collect::<String>());
+            let parsed_args = serde_json::from_str::<Value>(args_raw).unwrap_or_else(|_| json!({}));
+            let summary = parsed_args
+                .get("command")
+                .or_else(|| parsed_args.get("file_path"))
+                .or_else(|| parsed_args.get("path"))
+                .or_else(|| parsed_args.get("pattern"))
+                .and_then(Value::as_str)
+                .unwrap_or(args_raw);
+            let title = format!("{tool_name}: {}", summary.chars().take(60).collect::<String>());
             let tc = acp::ToolCall::new(acp::ToolCallId::new(call_id.to_string()), title)
                 .kind(acp::ToolKind::Execute)
                 .status(acp::ToolCallStatus::Completed)
-                .raw_input(json!({ "command": cmd }));
+                .raw_input(parsed_args);
             let notif = acp::SessionNotification::new(
                 session_id.clone(),
                 acp::SessionUpdate::ToolCall(tc),
@@ -449,6 +499,7 @@ async fn attach_freehand_session(
     let model_override = extract_meta_str(meta, "modelId").or_else(|| extract_meta_str(meta, "model"));
     let effort_override = extract_meta_str(meta, "reasoningEffort");
 
+    let mode = agent.active_session_mode();
     let existing = agent.freehand_host.get_session(session_id);
     let (model_name, effort_opt, replay_items) = if let Some(handle) = existing {
         let guard = handle.lock().await;
@@ -458,8 +509,8 @@ async fn attach_freehand_session(
             guard.items.clone(),
         )
     } else {
-        let dir = find_session(session_id.0.as_ref(), cwd_opt).map_err(|e| {
-            acp::Error::resource_not_found(Some(format!("FreeHand session not found: {e}")))
+        let dir = find_session_for_mode(mode, session_id.0.as_ref(), cwd_opt).map_err(|e| {
+            acp::Error::resource_not_found(Some(format!("session not found: {e}")))
         })?;
         let mut endpoint = resolve_agent_endpoint(agent, model_override, effort_override);
         // Honor the session's persisted model & effort if caller did not explicitly override
@@ -474,10 +525,38 @@ async fn attach_freehand_session(
                 endpoint.reasoning_effort = saved_cfg.reasoning_effort;
             }
         }
-        let fh_agent = FreehandAgent::open(dir, endpoint.clone())
+        let mut fh_agent = FreehandAgent::open_with_mode(dir.clone(), endpoint.clone(), mode)
             .map_err(|e| acp::Error::internal_error().data(e.to_string()))?;
-        let items = fh_agent.items.clone();
         let canonical_id = fh_agent.session_id.clone();
+        if mode == SessionMode::Prong {
+            let is_headless =
+                agent.cfg.borrow().mode == crate::agent::config::AgentMode::Headless;
+            let yolo_mode = meta
+                .and_then(|m| m.get("yoloMode").or_else(|| m.get("yolo_mode")))
+                .and_then(Value::as_bool)
+                .unwrap_or(agent.default_yolo_mode());
+            let permission_mode_hint = extract_meta_str(meta, "permissionMode")
+                .or_else(|| extract_meta_str(meta, "permission_mode"))
+                .map(str::to_owned);
+            let cli_rules = agent.cfg.borrow().cli_agent_overrides.permission_rules.clone();
+            let toolkit = ProngToolkit::new(ProngToolkitOptions {
+                session_id: acp::SessionId::new(canonical_id.clone()),
+                cwd: fh_agent.cwd.clone(),
+                session_dir: dir,
+                endpoint: endpoint.clone(),
+                gateway: Some(agent.gateway.clone()),
+                interactive: !is_headless,
+                yolo_mode,
+                permission_mode_hint,
+                cli_permission_rules: cli_rules,
+                inherited_permissions: None,
+                subagent_depth: 0,
+            })
+            .await
+            .map_err(|e| acp::Error::internal_error().data(e.to_string()))?;
+            fh_agent.attach_prong_toolkit(toolkit);
+        }
+        let items = fh_agent.items.clone();
         let handle = agent
             .freehand_host
             .insert_session(canonical_id.clone(), fh_agent);
@@ -539,11 +618,12 @@ pub(crate) async fn handle_resume_session(
         .config_options(Some(config_options)))
 }
 
-/// Handle `acp::Agent::list_sessions` in FreeHand mode.
+/// Handle `acp::Agent::list_sessions` in flat-session mode (`Prong` or `FreeHand`).
 pub(crate) async fn handle_list_sessions(
     args: acp::ListSessionsRequest,
 ) -> Result<acp::ListSessionsResponse, acp::Error> {
-    let sessions = list_sessions(args.cwd.as_deref(), 50);
+    let mode = crate::freehand::effective_session_mode_fast(None);
+    let sessions = list_sessions_for_mode(mode, args.cwd.as_deref(), 50);
     let rows: Vec<acp::SessionInfo> = sessions.into_iter().map(summary_to_acp_info).collect();
     Ok(acp::ListSessionsResponse::new(rows))
 }
@@ -569,10 +649,12 @@ pub(crate) async fn handle_prompt(
     arguments: acp::PromptRequest,
 ) -> Result<acp::PromptResponse, acp::Error> {
     let sid = arguments.session_id.clone();
+    let mode = agent.active_session_mode();
     let handle = agent
         .freehand_host
-        .ensure_materialized(&sid)?
-        .ok_or_else(|| acp::Error::invalid_params().data("unknown FreeHand session id"))?;
+        .ensure_materialized(agent, &sid)
+        .await?
+        .ok_or_else(|| acp::Error::invalid_params().data("unknown session id"))?;
 
     let mut prompt_parts = Vec::new();
     for block in &arguments.prompt {
@@ -687,7 +769,7 @@ pub(crate) async fn handle_prompt(
             };
             let meta = json!({
                 "usage": usage,
-                "sessionMode": "freehand",
+                "sessionMode": mode.as_str(),
                 "transcriptEdits": outcome.transcript_edits,
             });
             Ok(acp::PromptResponse::new(stop).meta(meta.as_object().cloned()))
@@ -707,6 +789,7 @@ pub(crate) async fn handle_set_model(
         let new_ep =
             resolve_agent_endpoint(agent, Some(args.model_id.0.as_ref()), effort.as_deref());
         fh.endpoint = new_ep.clone();
+        fh.sync_toolkit_endpoint().await;
         let _ = atomic_write_json(
             &fh.session_dir.join("config.json"),
             &new_ep.sanitized_for_disk(&fh.cwd),
@@ -750,6 +833,7 @@ pub(crate) async fn handle_set_config_option(
             let effort = fh.endpoint.reasoning_effort.clone();
             fh.endpoint = resolve_agent_endpoint(agent, Some(val), effort.as_deref());
         }
+        fh.sync_toolkit_endpoint().await;
         let _ = atomic_write_json(
             &fh.session_dir.join("config.json"),
             &fh.endpoint.sanitized_for_disk(&fh.cwd),
@@ -806,21 +890,49 @@ pub(crate) async fn try_handle_ext_method(
 ) -> Option<Result<acp::ExtResponse, acp::Error>> {
     let method = args.method.as_ref();
     match method {
-        "x.ai/session/list" | "x.ai/sessions/list" => Some(handle_ext_session_list(args).await),
+        "x.ai/session/list" | "x.ai/sessions/list" => {
+            Some(handle_ext_session_list(agent, args).await)
+        }
         "x.ai/session/info" => Some(handle_ext_session_info(agent, args).await),
         "x.ai/session/usage" => Some(handle_ext_session_usage(agent, args).await),
         "x.ai/session/close" => Some(handle_ext_session_close(agent, args).await),
         "x.ai/session/rename" => Some(handle_ext_session_rename(agent, args).await),
         "x.ai/session/delete" => Some(handle_ext_session_delete(agent, args).await),
         "x.ai/session/fork" => Some(handle_ext_session_fork(agent, args).await),
-        "x.ai/commands/list" => Some(crate::extensions::to_raw_response(&json!({
-            "commands": [
-                {"name": "compact", "description": "Manually summarize older context (opt-in)"},
-                {"name": "context", "description": "Show context window usage and session stats"},
-                {"name": "session-info", "description": "Show FreeHand session details"},
-            ],
-            "tools": ["bash"],
-        }))),
+        "x.ai/commands/list" => {
+            let mode = agent.active_session_mode();
+            let tools: Value = if mode == SessionMode::Prong {
+                json!([
+                    "run_terminal_cmd",
+                    "read_file",
+                    "search_replace",
+                    "write",
+                    "list_dir",
+                    "grep",
+                    "kill_task",
+                    "kill_terminal_command",
+                    "todo_write",
+                    "update_goal",
+                    "get_task_output",
+                    "get_terminal_command_output",
+                    "wait_tasks",
+                    "task",
+                    "send_subagent_message",
+                    "ask_user_question",
+                    "monitor"
+                ])
+            } else {
+                json!(["bash"])
+            };
+            Some(crate::extensions::to_raw_response(&json!({
+                "commands": [
+                    {"name": "compact", "description": "Manually summarize older context (opt-in)"},
+                    {"name": "context", "description": "Show context window usage and session stats"},
+                    {"name": "session-info", "description": "Show session details"},
+                ],
+                "tools": tools,
+            })))
+        }
         m if m.starts_with("x.ai/compact_conversation") => {
             Some(handle_ext_compact(agent, args).await)
         }
@@ -830,7 +942,10 @@ pub(crate) async fn try_handle_ext_method(
     }
 }
 
-async fn handle_ext_session_list(args: &acp::ExtRequest) -> Result<acp::ExtResponse, acp::Error> {
+async fn handle_ext_session_list(
+    agent: &MvpAgent,
+    args: &acp::ExtRequest,
+) -> Result<acp::ExtResponse, acp::Error> {
     let params: Value = serde_json::from_str(args.params.get()).unwrap_or_else(|_| json!({}));
     let cwd = params
         .get("cwd")
@@ -843,7 +958,7 @@ async fn handle_ext_session_list(args: &acp::ExtRequest) -> Result<acp::ExtRespo
         .map(|n| n as usize)
         .unwrap_or(50);
 
-    let list = list_sessions(cwd.as_deref(), limit);
+    let list = list_sessions_for_mode(agent.active_session_mode(), cwd.as_deref(), limit);
     let sessions: Vec<Value> = list
         .into_iter()
         .map(|s| {
@@ -957,11 +1072,12 @@ async fn handle_ext_session_info(
     let mut context = ContextInfo::from_notification(last_ctx, context_total);
     context.auto_compact_threshold_percent = 0; // Auto-compaction disabled in FreeHand mode
 
+    let mode = agent.active_session_mode();
     let info_resp = SessionInfoResponse {
         session_id,
         cwd,
         data: SessionInfoData {
-            agent_name: Some("freehand".to_string()),
+            agent_name: Some(mode.as_str().to_string()),
             model: Some(model.clone()),
             model_display_name: Some(model.clone()),
             resolved_model_id: Some(model),
@@ -1038,8 +1154,9 @@ async fn handle_ext_session_rename(
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let session_id = acp::SessionId::new(sid.to_string());
-    let _ = agent.freehand_host.ensure_materialized(&session_id)?;
-    let dir = find_session(sid, None)
+    let mode = agent.active_session_mode();
+    let _ = agent.freehand_host.ensure_materialized(agent, &session_id).await?;
+    let dir = find_session_for_mode(mode, sid, None)
         .map_err(|e| acp::Error::resource_not_found(Some(e.to_string())))?;
 
     if reset_to_auto {
@@ -1096,10 +1213,11 @@ async fn handle_ext_session_delete(
     let sid_obj = acp::SessionId::new(sid);
     let was_pending = agent.freehand_host.get_pending(&sid_obj).is_some();
     agent.freehand_host.remove_session(&sid_obj);
+    let mode = agent.active_session_mode();
     let removed = if was_pending {
         sid.to_owned()
     } else {
-        delete_session(sid).map_err(|e| acp::Error::internal_error().data(e.to_string()))?
+        delete_session_for_mode(mode, sid).map_err(|e| acp::Error::internal_error().data(e.to_string()))?
     };
     crate::extensions::to_raw_response(&json!({
         "deleted": true,
@@ -1120,15 +1238,20 @@ async fn handle_ext_session_fork(
         return Err(acp::Error::invalid_params()
             .data("cannot fork an empty FreeHand session before sending a prompt"));
     }
-    let src_dir = find_session(&req.source_session_id, Some(std::path::Path::new(&req.source_cwd)))
-        .map_err(|e| acp::Error::resource_not_found(Some(e.to_string())))?;
+    let mode = agent.active_session_mode();
+    let src_dir = find_session_for_mode(
+        mode,
+        &req.source_session_id,
+        Some(std::path::Path::new(&req.source_cwd)),
+    )
+    .map_err(|e| acp::Error::resource_not_found(Some(e.to_string())))?;
     let new_cwd_opt = if req.new_cwd.trim().is_empty() {
         None
     } else {
         Some(std::path::Path::new(&req.new_cwd))
     };
     let new_dir = fork_session_with_options_in(
-        &freehand_sessions_root(),
+        &flat_sessions_root_for(mode),
         &src_dir,
         req.new_session_id.as_deref(),
         req.target_prompt_index,

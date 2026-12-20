@@ -122,10 +122,14 @@ fn resolve_switch_window(
     Ok(SwitchContextWindow::Set(Some(window)))
 }
 impl MvpAgent {
-    pub(crate) fn is_freehand_mode(&self) -> bool {
+    pub(crate) fn active_session_mode(&self) -> crate::freehand::SessionMode {
         let cfg = self.cfg.borrow();
         crate::freehand::resolve_session_mode(cfg.session.mode, &cfg)
-            == Some(crate::freehand::SessionMode::Freehand)
+    }
+
+    /// True for flat-session modes backed by the FreeHand runtime (`Prong` default and `--freehand`).
+    pub(crate) fn is_freehand_mode(&self) -> bool {
+        self.active_session_mode().uses_freehand_runtime()
     }
 }
 

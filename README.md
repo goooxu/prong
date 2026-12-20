@@ -11,7 +11,7 @@
 ## Design
 
 - **Single display mode**: Scrollback-native Minimal terminal UI (inline startup, never clears prior terminal output) + headless mode (`-p` with `plain` / `json` / `streaming-json`)
-- **Two explicit, upstream-compatible session modes**: `--grok` (`~/.grok/sessions/`) and `--freehand` (`~/.freehand/sessions/`) sharing one binary, one Minimal TUI, one `~/.prong/config.toml`, and one native compaction engine (`xai-grok-compaction`)
+- **Default Prong mode + two upstream-compatible modes**: Plain `prong` (`~/.prong/sessions/`) combines FreeHand's transparent Bitter-Lesson runtime with Grok's 17 pure-local tools and full security review (`--allow`/`--deny` + Auto-review); `--grok` (`~/.grok/sessions/`) and `--freehand` (`~/.freehand/sessions/`) remain upstream-compatible — all sharing one binary, one Minimal TUI, one `~/.prong/config.toml`, and one native compaction engine (`xai-grok-compaction`)
 - **Single inference protocol**: OpenAI Responses API (`/v1/responses`), supporting `env_key`, dynamic `[auth_provider.<name>]` command credentials, and keyless custom `base_url` endpoints with SSE streaming and automatic non-streaming fallback
 - **Zero external service lock-in**: No telemetry/OTEL/Sentry, no OAuth/cloud sync, no SQLite/MCP/LSP/Worktree/GUI or compile-time Git library (`git2`/`gix`) dependencies, and no `protoc` required to build *(only `--freehand` optionally shells out to system `git` for `/rewind` snapshots)*
 
@@ -80,48 +80,49 @@ env_key = "OPENAI_API_KEY"       # omit for keyless local/internal endpoints
 # args = ["read", "op://Private/OpenAI/credential"]
 # token_ttl_secs = 3600
 
-# Optional: set a persistent session mode so you don't need --grok / --freehand every time
+# Optional: override the default session mode ("prong" is the default)
 # [session]
-# mode = "grok"                  # "grok" or "freehand"
+# mode = "prong"                 # "prong", "grok", or "freehand"
 ```
 
-## Session modes (`--grok` vs. `--freehand`)
+## Session modes (`prong` default vs. `--grok` vs. `--freehand`)
 
-Session commands require an explicit session mode via `--grok` / `--freehand` / `--session-mode <grok|freehand>`, `PRONG_SESSION_MODE`, or `[session] mode` in `~/.prong/config.toml`. Both modes share the same Minimal TUI, `/resume` picker (fuzzy search + `d` / `Ctrl+D` delete), `/fork`, `/rewind`, `/rename`, `/compact`, `/model`, `/effort`, and `~/.prong/config.toml`:
+Plain `prong` launches the default **Prong mode** (`~/.prong/sessions/`). Pass `--grok` or `--freehand` (or set `PRONG_SESSION_MODE` / `[session] mode` in `~/.prong/config.toml`) to switch to upstream-compatible storage and behavior. All three modes share the same Minimal TUI, `/resume` picker (fuzzy search + `d` delete), `/fork`, `/rewind`, `/rename`, `/compact`, `/model`, `/effort`, and `~/.prong/config.toml`:
 
-| Capability | `--grok` mode | `--freehand` mode |
-|---|---|---|
-| **Session directory** | `$GROK_HOME/sessions/` (default `~/.grok/sessions/`, compatible with `xai-org/grok-build`) | `$FREEHAND_HOME/sessions/` (default `~/.freehand/sessions/`, compatible with `microsoft/FreeHand`) |
-| **Tools** | 17 pure-local tools (`ReadFile`, `Write`, `SearchReplace`, `ListDir`, `Grep`, `Bash`, background tasks, `Monitor`, `Task`/Subagents, `TodoWrite`, `UpdateGoal`, `AskUserQuestion`) | Single `bash` tool + ~200-word minimal Bitter-Lesson prompt |
-| **Context management** | Harness-managed JSONL (`chat_history.jsonl`) + automatic compaction (`xai-grok-compaction`) | Model-editable `transcript.json` with SHA-256 detection, `.state/transcript.last_good.json` rollback, per-turn meter, manual `/compact` only (`xai-grok-compaction`) |
-| **File `/rewind`** | Built-in `rewind_points.jsonl` (zero Git) | External `git` CLI private snapshots (`$FREEHAND_HOME/snapshots/`) supporting `All`, `ConversationOnly`, `FilesOnly` |
-| **Permissions & extensions** | Auto-review + `--allow`/`--deny` rules, local Hooks, Skills, Subagents | Direct `bash` execution, `.state/session.lock` concurrency guard |
+| Capability | Default `prong` mode | `--grok` mode | `--freehand` mode |
+|---|---|---|---|
+| **Session directory** | `$PRONG_HOME/sessions/` (default `~/.prong/sessions/`, Prong-native) | `$GROK_HOME/sessions/` (default `~/.grok/sessions/`, compatible with `xai-org/grok-build`) | `$FREEHAND_HOME/sessions/` (default `~/.freehand/sessions/`, compatible with `microsoft/FreeHand`) |
+| **Tools** | 17 pure-local Grok tools (`read_file`, `search_replace`, `write`, `list_dir`, `grep`, `run_terminal_cmd`, background tasks, `monitor`, `task`/Subagents, `todo_write`, `update_goal`, `ask_user_question`) + concise ~300-word Bitter-Lesson prompt | Same 17 pure-local tools + full Grok prompt, Hooks, and Skills | Single `bash` tool + ~200-word minimal Bitter-Lesson prompt |
+| **Context management** | Model-editable `transcript.json` with SHA-256 detection, `.state/transcript.last_good.json` rollback, per-turn meter, manual `/compact` only (`xai-grok-compaction`) | Harness-managed JSONL (`chat_history.jsonl`) + automatic compaction (`xai-grok-compaction`) | Model-editable `transcript.json` with SHA-256 detection, `.state/transcript.last_good.json` rollback, per-turn meter, manual `/compact` only (`xai-grok-compaction`) |
+| **File `/rewind`** | External `git` CLI private snapshots (`$PRONG_HOME/snapshots/`) supporting `All`, `ConversationOnly`, `FilesOnly` | Built-in `rewind_points.jsonl` (zero Git) | External `git` CLI private snapshots (`$FREEHAND_HOME/snapshots/`) supporting `All`, `ConversationOnly`, `FilesOnly` |
+| **Permissions & safety** | Full Grok security review (Auto-review LLM classifier + `GatePreflight` + `--allow`/`--deny` + interactive TUI approval) + `.state/session.lock` | Full Grok security review + local Hooks, Skills, Subagents | Direct `bash` execution + `.state/session.lock` |
 
 ## Usage
 
 ```sh
-# Interactive Minimal terminal session (choose --grok or --freehand)
-prong --grok
-prong --freehand
+# Interactive Minimal terminal session
+prong                                 # default mode (~/.prong/sessions/, 17 tools + Auto-review)
+prong --grok                          # Grok-compatible mode (~/.grok/sessions/)
+prong --freehand                      # FreeHand-compatible mode (~/.freehand/sessions/)
 
 # Headless one-shot execution
-prong --grok -p "Summarize the repository structure"
+prong -p "Summarize the repository structure"
 prong --freehand -p "List all Rust crates" --output-format json
 prong --grok -p "Run tests and fix failures" --output-format streaming-json
 
-# Resume or export sessions (inside TUI, use /resume to browse, search, resume, or delete with d / Ctrl+D)
-prong --grok -c                       # continue most recent Grok session
-prong --grok -r <session-id>          # resume by ID or title
-prong --freehand -c                   # continue most recent FreeHand session
-prong --freehand -r <session-id>      # resume by ID, prefix, or title
-prong --grok export <session-id>      # export transcript as Markdown
+# Resume or export sessions (bare `-r` opens `/resume` picker; delete with `d`)
+prong -r                              # pick from current directory sessions
+prong -c                              # continue most recent session
+prong -r <session-id>                 # resume by ID, prefix, or title
+prong export <session-id>             # export transcript as Markdown
 
 # Mode-independent utility commands
+prong --setup                         # print ~/.prong/config.toml examples
+prong --version
 prong models
 prong du
 prong inspect
 prong doctor
-prong version
 ```
 
 ## Upstream Sync Guides

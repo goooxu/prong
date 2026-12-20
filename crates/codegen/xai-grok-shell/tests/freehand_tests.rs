@@ -761,25 +761,115 @@ auth_provider = "test-vault"
 }
 
 #[test]
-fn explicit_session_mode_has_no_silent_default_and_parses_grok_and_freehand() {
+fn default_session_mode_is_prong_and_parses_all_three_modes() {
     use xai_grok_shell::freehand::{SessionMode, resolve_session_mode};
+    assert_eq!(SessionMode::parse_str("prong"), Some(SessionMode::Prong));
     assert_eq!(SessionMode::parse_str("grok"), Some(SessionMode::Grok));
     assert_eq!(SessionMode::parse_str("freehand"), Some(SessionMode::Freehand));
-    assert_eq!(SessionMode::parse_str("default"), None);
+    assert_eq!(SessionMode::parse_str("unknown"), None);
+    assert!(SessionMode::Prong.uses_freehand_runtime());
+    assert!(SessionMode::Freehand.uses_freehand_runtime());
+    assert!(!SessionMode::Grok.uses_freehand_runtime());
 
     let empty_cfg = xai_grok_shell::agent::config::Config::default();
-    // Without CLI override, env var, or config `[session] mode`, resolve_session_mode must return None
     if std::env::var_os("PRONG_SESSION_MODE").is_none() {
-        assert_eq!(resolve_session_mode(None, &empty_cfg), None);
+        assert_eq!(resolve_session_mode(None, &empty_cfg), SessionMode::Prong);
     }
     assert_eq!(
         resolve_session_mode(Some(SessionMode::Grok), &empty_cfg),
-        Some(SessionMode::Grok)
+        SessionMode::Grok
     );
     assert_eq!(
         resolve_session_mode(Some(SessionMode::Freehand), &empty_cfg),
-        Some(SessionMode::Freehand)
+        SessionMode::Freehand
     );
+}
+
+#[tokio::test]
+async fn prong_default_mode_registers_all_17_grok_tools() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let tmp = TempDir::new().unwrap();
+            let cwd = tmp.path().join("proj");
+            let sdir = tmp.path().join("session");
+            fs::create_dir_all(&cwd).unwrap();
+            fs::create_dir_all(sdir.join(".state")).unwrap();
+
+            let schemas = xai_grok_shell::freehand::prong_tools::build_default_prong_tool_schemas(
+                cwd, sdir,
+            )
+            .await
+            .expect("Prong 17-tool bridge should initialize cleanly");
+            let names: std::collections::BTreeSet<&str> = schemas
+                .iter()
+                .filter_map(|v| v.get("name").and_then(|n| n.as_str()))
+                .collect();
+            assert_eq!(names.len(), 17, "expected 17 tools, got: {names:?}");
+            for expected in [
+                "run_terminal_cmd",
+                "read_file",
+                "search_replace",
+                "write",
+                "list_dir",
+                "grep",
+                "kill_task",
+                "kill_terminal_command",
+                "todo_write",
+                "update_goal",
+                "get_task_output",
+                "get_terminal_command_output",
+                "wait_tasks",
+                "task",
+                "send_subagent_message",
+                "ask_user_question",
+                "monitor",
+            ] {
+                assert!(
+                    names.contains(expected),
+                    "missing expected Grok tool '{expected}' in Prong default mode: {names:?}"
+                );
+            }
+        })
+        .await;
+}
+
+#[test]
+fn prong_default_session_writes_17_tool_prompt_separate_from_freehand() {
+    use xai_grok_shell::freehand::SessionMode;
+    use xai_grok_shell::freehand::store::create_session_for_mode_in;
+
+    let tmp = TempDir::new().unwrap();
+    let prong_root = tmp.path().join("prong-sessions");
+    let fh_root = tmp.path().join("freehand-sessions");
+    let cwd = tmp.path().join("proj");
+    fs::create_dir_all(&cwd).unwrap();
+
+    let pdir = create_session_for_mode_in(
+        SessionMode::Prong,
+        &prong_root,
+        &cwd,
+        &sample_endpoint(),
+        true,
+        Some("20261220-010000-prong1"),
+    )
+    .unwrap();
+    let fdir = create_session_for_mode_in(
+        SessionMode::Freehand,
+        &fh_root,
+        &cwd,
+        &sample_endpoint(),
+        true,
+        Some("20261220-010000-free01"),
+    )
+    .unwrap();
+
+    let pprompt = fs::read_to_string(pdir.join("prompt.md")).unwrap();
+    let fprompt = fs::read_to_string(fdir.join("prompt.md")).unwrap();
+    assert!(pprompt.contains("read_file"));
+    assert!(pprompt.contains("Security review"));
+    assert!(fprompt.contains("Tool: bash."));
+    assert!(!fprompt.contains("search_replace"));
 }
 
 #[test]

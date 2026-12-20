@@ -7,17 +7,18 @@
 //! - External `git` workspace snapshots before each user turn (`/rewind`)
 //! - OpenAI Responses API client with SSE streaming + automatic non-streaming fallback + keyless custom endpoints
 
-use crate::freehand::FreehandEndpointConfig;
 use crate::freehand::compaction::{
     DEFAULT_KEEP_RECENT_TOKENS, assemble_compacted_items, build_compaction_user_prompt,
     compaction_system_prompt, estimate_items_tokens, prepare_compaction,
 };
+use crate::freehand::prong_tools::ProngToolkit;
 use crate::freehand::snapshots::{RewindSummary, WorkspaceSnapshots};
 use crate::freehand::store::{
     SessionMeta, append_journal_event, append_user_message_record, atomic_write_bytes,
     atomic_write_json, extract_item_text, parse_transcript_items, read_manifest, read_messages,
     read_meta, read_transcript_items, sha256_hex, truncate_items_to_user_count, try_lock_session,
 };
+use crate::freehand::{FreehandEndpointConfig, SessionMode, flat_snapshots_root_for};
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
 use futures_util::StreamExt;
@@ -109,6 +110,7 @@ pub struct FreehandAgent {
     pub session_dir: PathBuf,
     pub session_id: String,
     pub cwd: PathBuf,
+    pub mode: SessionMode,
     pub endpoint: FreehandEndpointConfig,
     pub prompt: String,
     pub items: Vec<Value>,
@@ -122,15 +124,31 @@ pub struct FreehandAgent {
     http: reqwest::Client,
     started_at: Instant,
     snapshots: WorkspaceSnapshots,
+    toolkit: Option<ProngToolkit>,
 }
 
 impl FreehandAgent {
     /// Open an existing FreeHand session directory and load its persisted transcript & state.
     pub fn open(session_dir: PathBuf, endpoint: FreehandEndpointConfig) -> Result<Self> {
+        Self::open_with_mode(session_dir, endpoint, SessionMode::Freehand)
+    }
+
+    /// Open an existing flat session directory (`Prong` default or `Freehand`) and load its state.
+    pub fn open_with_mode(
+        session_dir: PathBuf,
+        endpoint: FreehandEndpointConfig,
+        mode: SessionMode,
+    ) -> Result<Self> {
         let manifest = read_manifest(&session_dir)?;
         let cwd = PathBuf::from(&manifest.cwd);
-        let prompt = fs::read_to_string(session_dir.join("prompt.md"))
-            .unwrap_or_else(|_| crate::freehand::store::render_prompt(&session_dir, manifest.interactive));
+        let prompt = fs::read_to_string(session_dir.join("prompt.md")).unwrap_or_else(|_| {
+            crate::freehand::store::render_prompt_for_mode(
+                mode,
+                &session_dir,
+                &cwd,
+                manifest.interactive,
+            )
+        });
         let mut meta = read_meta(&session_dir);
         if meta.t0 <= 0.0 {
             meta.t0 = Utc::now().timestamp_millis() as f64 / 1000.0;
@@ -167,11 +185,16 @@ impl FreehandAgent {
             .build()
             .context("failed constructing HTTP client")?;
 
-        let snapshots = WorkspaceSnapshots::new(&session_dir, &cwd);
+        let snapshots = WorkspaceSnapshots::with_store_root(
+            &session_dir,
+            &cwd,
+            &flat_snapshots_root_for(mode),
+        );
 
         Ok(Self {
             session_id: manifest.id,
             cwd,
+            mode,
             endpoint,
             prompt,
             items,
@@ -186,7 +209,20 @@ impl FreehandAgent {
             started_at: Instant::now(),
             snapshots,
             session_dir,
+            toolkit: None,
         })
+    }
+
+    /// Attach Prong's 17-tool + Grok security review toolkit (used by `SessionMode::Prong`).
+    pub(crate) fn attach_prong_toolkit(&mut self, toolkit: ProngToolkit) {
+        self.toolkit = Some(toolkit);
+    }
+
+    /// Sync updated model / effort config to the attached [`ProngToolkit`] (Auto-review classifier & subagents).
+    pub(crate) async fn sync_toolkit_endpoint(&self) {
+        if let Some(ref tk) = self.toolkit {
+            tk.sync_endpoint(self.endpoint.clone()).await;
+        }
     }
 
     pub fn transcript_path(&self) -> PathBuf {
@@ -489,6 +525,10 @@ impl FreehandAgent {
             // Save clean transcript snapshot before tool calls execute
             self.save_transcript(true)?;
 
+            if let Some(ref tk) = self.toolkit {
+                tk.update_classifier_transcript(&self.items);
+            }
+
             for (call_id, name, args_raw) in tool_calls {
                 if cancel.is_cancelled() {
                     self.items.push(json!({
@@ -498,7 +538,41 @@ impl FreehandAgent {
                     }));
                     continue;
                 }
-                let output = if name == "bash" {
+                let output = if self.toolkit.is_some() {
+                    self.meta.tool_calls += 1;
+                    if name == "run_terminal_cmd" || name == "bash" {
+                        self.meta.bash_calls += 1;
+                    }
+                    let _ = append_journal_event(
+                        &self.session_dir,
+                        &json!({
+                            "ts": Utc::now().timestamp_millis() as f64 / 1000.0,
+                            "turn": self.meta.turn,
+                            "kind": "tool_call",
+                            "call_id": call_id,
+                            "name": name,
+                        }),
+                    );
+                    let outcome = self
+                        .toolkit
+                        .as_ref()
+                        .expect("checked is_some")
+                        .execute_tool_call(&call_id, &name, &args_raw, &cancel)
+                        .await;
+                    let _ = append_journal_event(
+                        &self.session_dir,
+                        &json!({
+                            "ts": Utc::now().timestamp_millis() as f64 / 1000.0,
+                            "turn": self.meta.turn,
+                            "kind": "tool_result",
+                            "call_id": call_id,
+                            "name": name,
+                            "exit_code": outcome.exit_code,
+                            "denied": outcome.denied,
+                        }),
+                    );
+                    outcome.output_text
+                } else if name == "bash" {
                     self.meta.tool_calls += 1;
                     self.meta.bash_calls += 1;
                     let parsed_args: Value =
@@ -857,7 +931,11 @@ impl FreehandAgent {
             "store": false,
         });
         if include_bash_tool {
-            body["tools"] = json!([bash_tool_schema()]);
+            body["tools"] = if let Some(ref tk) = self.toolkit {
+                json!(tk.responses_tool_schemas())
+            } else {
+                json!([bash_tool_schema()])
+            };
         }
         if let Some(ref effort) = self.endpoint.reasoning_effort
             && !effort.trim().is_empty()
@@ -1261,6 +1339,80 @@ fn parse_responses_object(val: &Value) -> ApiResponse {
         total_tokens,
         incomplete_details,
     }
+}
+
+/// Non-streaming OpenAI Responses API side-query used by Prong's Auto-review LLM permission classifier.
+/// Reuses the active [`FreehandEndpointConfig`] (supporting `env_key`, `[auth_provider.*]`, keyless custom
+/// `base_url`, and automatic fallback if the server rejects `text.format` structured output).
+pub(crate) async fn call_responses_classifier_query(
+    http: &reqwest::Client,
+    endpoint: &FreehandEndpointConfig,
+    messages: &[xai_grok_workspace::permission::ClassifierMessage],
+    json_schema: &Value,
+) -> Result<String> {
+    use xai_grok_workspace::permission::ClassifierMessageRole;
+
+    let mut sys_parts = Vec::new();
+    let mut input_items = Vec::new();
+    for m in messages {
+        match m.role {
+            ClassifierMessageRole::System => sys_parts.push(m.text.as_str()),
+            ClassifierMessageRole::User => input_items.push(user_text_item(&m.text)),
+        }
+    }
+    let instructions = sys_parts.join("\n\n");
+    let url = format!("{}/responses", endpoint.base_url.trim_end_matches('/'));
+
+    let bearer = endpoint.resolve_bearer_async().await?;
+
+    let send_once = |with_schema: bool, token: Option<&str>| {
+        let mut body = json!({
+            "model": endpoint.model,
+            "instructions": instructions,
+            "input": input_items,
+            "stream": false,
+            "store": false,
+        });
+        if with_schema {
+            body["text"] = json!({
+                "format": {
+                    "type": "json_schema",
+                    "name": "permission_classifier_output",
+                    "strict": true,
+                    "schema": json_schema,
+                }
+            });
+        }
+        let mut req = http.post(&url).json(&body);
+        if let Some(tok) = token {
+            req = req.bearer_auth(tok);
+        }
+        for (k, v) in &endpoint.extra_headers {
+            req = req.header(k.as_str(), v.as_str());
+        }
+        req
+    };
+
+    let mut resp = send_once(true, bearer.as_deref()).send().await?;
+    if resp.status().as_u16() == 401 && endpoint.auth_provider.is_some() {
+        let rejected = bearer.as_deref().unwrap_or("");
+        if let Some(fresh) = endpoint.recover_rejected_bearer(rejected).await {
+            resp = send_once(true, Some(fresh.as_str())).send().await?;
+        }
+    }
+    if resp.status().as_u16() == 400 {
+        // Some custom Responses backends reject `text.format` json_schema; retry without it
+        resp = send_once(false, bearer.as_deref()).send().await?;
+    }
+
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        bail!("classifier Responses API HTTP {}: {}", status.as_u16(), text);
+    }
+    let val: Value = serde_json::from_str(&text)
+        .with_context(|| "classifier returned invalid JSON from Responses API")?;
+    Ok(parse_responses_object(&val).assistant_text)
 }
 
 #[cfg(test)]
