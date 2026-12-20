@@ -20,7 +20,6 @@ use crate::app::dispatch::prompt::{consume_chat_kind, dispatch_initial_prompt};
 use crate::app::dispatch::queue::{QueueDrain, maybe_drain_queue, note_peek_page_flip};
 use crate::app::dispatch::router::{confirmed_quit, dispatch};
 use crate::app::dispatch::status::notify_session_ready;
-use crate::app::dispatch::task_result::unregister_session_effect;
 use crate::app::dispatch::transcript::extensions_modal_tab_fetches;
 use crate::scrollback::block::RenderBlock;
 use crate::scrollback::blocks::SessionEvent;
@@ -435,7 +434,8 @@ pub(in crate::app::dispatch) fn dispatch_new_session_inner_with_id(
         ),
         None => (None, app.cwd.clone(), false),
     };
-    let mut effects = unregister_session_effect(previous_session_id);
+    let _ = previous_session_id;
+    let mut effects = Vec::new();
     reseed_tip_for_new_session(app);
     let agent_id = AgentId(app.next_agent_id);
     app.next_agent_id += 1;
@@ -547,8 +547,7 @@ pub(in crate::app::dispatch) fn dispatch_new_session_inner_with_id(
 /// Exit the current session and return to the welcome screen.
 /// Minimal has no welcome chrome, so this then opens an empty session (same as startup).
 pub(in crate::app::dispatch) fn dispatch_exit_session(app: &mut AppView) -> Vec<Effect> {
-    let mut effects =
-        unregister_session_effect(get_active_agent(app).and_then(|a| a.session.session_id.clone()));
+    let mut effects = Vec::new();
     show_welcome(app);
     app.welcome_prompt_focused = true;
     app.session_picker_entries = None;
@@ -941,7 +940,7 @@ fn abandon_agent_as_unused_husk(app: &mut AppView, id: AgentId) -> Vec<Effect> {
         })
         .unwrap_or((None, app.cwd.display().to_string()));
     remove_agent_and_cleanup(app, id);
-    let mut effects = unregister_session_effect(session_id.clone());
+    let mut effects = Vec::new();
     if let Some(session_id) = session_id {
         effects.extend(unused_husk_delete_effect(app, &session_id, cwd));
     }
@@ -980,11 +979,9 @@ fn unused_husk_delete_effect(
 }
 fn abandoned_husk_cleanup_effects(app: &AppView, session_id: acp::SessionId) -> Vec<Effect> {
     let cwd = app.cwd.display().to_string();
-    let mut effects = vec![Effect::UnregisterActiveSession {
-        session_id: session_id.clone(),
-    }];
-    effects.extend(unused_husk_delete_effect(app, &session_id, cwd));
-    effects
+    unused_husk_delete_effect(app, &session_id, cwd)
+        .into_iter()
+        .collect()
 }
 /// Move a home draft (text, images, chips) onto `id`'s already-configured composer. Usually a no-op: the first keystroke leaves home before anything is typed, so only a draft restored after a failed create or the ACK prompt gets carried.
 fn take_welcome_composer_onto_agent(app: &mut AppView, id: AgentId) {
@@ -1540,10 +1537,7 @@ pub(in crate::app::dispatch) fn handle_session_created(
                 session_id_clone.clone(),
             ));
         }
-        effects.push(Effect::RegisterActiveSession {
-            session_id: session_id_clone,
-            cwd: agent.session.cwd.display().to_string(),
-        });
+        let _ = session_id_clone;
         notify_session_ready(&app.notification_service, agent);
         note_peek_page_flip(app, agent_id, drain.page_flip_entry);
         identity_rebind.apply(app);
@@ -1678,10 +1672,7 @@ pub(in crate::app::dispatch) fn handle_worktree_session_created(
                 session_id_clone.clone(),
             ));
         }
-        effects.push(Effect::RegisterActiveSession {
-            session_id: session_id_clone,
-            cwd: agent.session.cwd.display().to_string(),
-        });
+        let _ = session_id_clone;
         notify_session_ready(&app.notification_service, agent);
         note_peek_page_flip(app, agent_id, drain.page_flip_entry);
         identity_rebind.apply(app);

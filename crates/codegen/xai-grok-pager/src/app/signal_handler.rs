@@ -17,29 +17,11 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use agent_client_protocol as acp;
-
 use super::ScreenMode;
 use crate::signal_streams::SignalStreams;
 
 /// Whether the active screen mode is fullscreen. Set by [`install`].
 static SCREEN_MODE_FULLSCREEN: AtomicBool = AtomicBool::new(false);
-
-/// Most recently active session ID for signal-handler cleanup.
-/// `parking_lot::Mutex` avoids poisoning in the `-> !` exit path.
-static CURRENT_SESSION_ID: parking_lot::Mutex<Option<acp::SessionId>> =
-    parking_lot::Mutex::new(None);
-
-pub(crate) fn set_current_session_id(id: Option<acp::SessionId>) {
-    *CURRENT_SESSION_ID.lock() = id;
-}
-
-pub(crate) fn clear_current_session_id_if(session_id: &acp::SessionId) {
-    let mut current = CURRENT_SESSION_ID.lock();
-    if current.as_ref() == Some(session_id) {
-        *current = None;
-    }
-}
 
 /// Lets the signal handler route SIGINT/SIGTERM/SIGHUP into the same graceful quit as `/exit` instead of a hard exit.
 /// The graceful quit runs teardown and history/telemetry flushes. Registered by the event loop before it starts.
@@ -205,10 +187,6 @@ fn shutdown_with_terminal_restore(exit_code: i32) -> ! {
     let _ = crossterm::terminal::disable_raw_mode();
     // Mark after teardown so concurrent paths see TERMINAL_OWNED == true until all escape sequences and tcsetattr have been written
     TERMINAL_OWNED.store(false, Ordering::Release);
-    // Best-effort unregister (non-blocking flock to avoid hanging).
-    if let Some(ref sid) = *CURRENT_SESSION_ID.lock() {
-        let _ = xai_grok_active_sessions::try_unregister(sid);
-    }
     flush_telemetry_and_exit(exit_code);
 }
 

@@ -66,25 +66,6 @@ use crate::app::dispatch::settings;
 use crate::scrollback::block::RenderBlock;
 use crate::scrollback::blocks::MemoryCommandKind;
 use agent_client_protocol as acp;
-pub(super) fn unregister_session_effect(session_id: Option<acp::SessionId>) -> Vec<Effect> {
-    session_id
-        .map(|sid| Effect::UnregisterActiveSession { session_id: sid })
-        .into_iter()
-        .collect()
-}
-pub(super) fn unregister_all_active_sessions(app: &AppView) -> Vec<Effect> {
-    app.agents
-        .values()
-        .filter_map(|a| {
-            a.session
-                .session_id
-                .as_ref()
-                .map(|sid| Effect::UnregisterActiveSession {
-                    session_id: sid.clone(),
-                })
-        })
-        .collect()
-}
 fn displaced_draft_feedback_notice(
     outcome: xai_grok_shell::session::FeedbackOutcome,
 ) -> &'static str {
@@ -1594,7 +1575,8 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
             for id in to_remove {
                 remove_agent_and_cleanup(app, id);
             }
-            let mut effects = unregister_session_effect(Some(sid));
+            let _ = sid;
+            let mut effects = Vec::new();
             if after == AfterSessionDelete::Dashboard {
                 if let Some(d) = app.dashboard.as_mut() {
                     d.delete_confirm = None;

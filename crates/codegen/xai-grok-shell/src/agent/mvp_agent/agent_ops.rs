@@ -563,35 +563,6 @@ impl MvpAgent {
     pub async fn flush_all_sessions(&self, grace: std::time::Duration) {
         self.freehand_host.cancel_all();
         self.activity.flush_all_sessions(grace).await;
-        self.prune_empty_newly_created_grok_sessions().await;
-    }
-
-    /// Delete any Grok session newly created in this process that never received
-    /// a prompt (0 messages and untitled), avoiding meaningless empty directories
-    /// under `~/.grok/sessions/` when opening `/resume` (`-r`) or quitting immediately.
-    async fn prune_empty_newly_created_grok_sessions(&self) {
-        use crate::session::storage::StorageAdapter as _;
-        let created: Vec<crate::session::info::Info> =
-            std::mem::take(&mut *self.newly_created_grok_sessions.borrow_mut());
-        if created.is_empty() {
-            return;
-        }
-        let grok_home = crate::freehand::grok_session_home();
-        let adapter = crate::session::storage::jsonl::JsonlStorageAdapter::with_root(grok_home);
-        for info in created {
-            let Ok(summary) = adapter.load_summary(&info).await else {
-                continue;
-            };
-            // Note: `num_chat_messages` includes the injected system prompt/context (typically 2)
-            // even before the user sends anything; `num_messages == 0` is the real 0-turn check.
-            if summary.num_messages == 0 && summary.session_summary.is_empty() {
-                let session_dir = crate::session::persistence::session_dir(&info);
-                let _ = adapter.delete_session(&info).await;
-                if let Some(parent) = session_dir.parent() {
-                    let _ = tokio::fs::remove_dir(parent).await;
-                }
-            }
-        }
     }
     /// Install the channel that fans new session cwds into the leader's `ConfigFileWatcher::watch_path`.
     /// Called once after the watcher is constructed in `agent/app.rs`.
@@ -2422,7 +2393,6 @@ impl MvpAgent {
             activity,
             session_registry: SessionRegistry::default(),
             freehand_host: crate::freehand::acp_bridge::FreehandSessionHost::default(),
-            newly_created_grok_sessions: RefCell::new(Vec::new()),
             resident_roster_titles: RefCell::new(HashMap::new()),
             initialize_request: OnceLock::new(),
             gateway,

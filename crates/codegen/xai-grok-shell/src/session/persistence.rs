@@ -369,6 +369,13 @@ pub enum PersistenceMsg {
     /// Per-turn dashboard summary as `(text, prompt_id)`.
     /// Replaces (`Some`) or clears (`None`, on conversation rewind) the previous one in `summary.json`.
     LastTurnSummary(Option<(String, String)>),
+    /// Stage initial startup context purely in memory for a newly created lazy session.
+    /// Written to disk together with `summary.json` only if/when the session materializes on its first real turn.
+    StageInitialContext {
+        prompt_context: Box<xai_grok_agent::PromptContext>,
+        system_prompt: String,
+        conversation: Vec<ConversationItem>,
+    },
     /// Enable remote writeback for a session created `Local` before remote settings resolved (non-blocking startup); backfills its local history.
     UpgradeToWriteback {
         auth_manager: Arc<xai_grok_login::AuthManager>,
@@ -1462,6 +1469,7 @@ mod generated_title_tests;
 pub struct PersistenceHandle {
     pub tx: mpsc::UnboundedSender<PersistenceMsg>,
     noop: bool,
+    deferred: bool,
     disk_full_rx: watch::Receiver<bool>,
 }
 
@@ -1477,6 +1485,7 @@ fn actor_channel() -> (
     let handle = PersistenceHandle {
         tx,
         noop: false,
+        deferred: false,
         disk_full_rx,
     };
     (handle, rx, weak, disk_full_tx)
@@ -1525,6 +1534,7 @@ impl PersistenceHandle {
         Self {
             tx,
             noop: false,
+            deferred: false,
             disk_full_rx,
         }
     }
@@ -1534,12 +1544,19 @@ impl PersistenceHandle {
         Self {
             tx,
             noop: true,
+            deferred: false,
             disk_full_rx: watch::channel(false).1,
         }
     }
 
     pub fn is_noop(&self) -> bool {
         self.noop
+    }
+
+    /// True when this handle belongs to a newly created session whose on-disk directory
+    /// is deferred until the first real user turn or explicit rename.
+    pub(crate) fn is_deferred(&self) -> bool {
+        self.deferred
     }
 
     #[cfg(test)]
@@ -1591,9 +1608,33 @@ enum PendingAppendOutcome {
     NotCommittedErr(acp::SessionNotification, io::Error),
 }
 
+struct DeferredSessionInit {
+    jsonl_storage: JsonlStorageAdapter,
+    model_id: acp::ModelId,
+    identity: SessionIdentity,
+    session_kind: Option<String>,
+    prompt_context: Option<Box<xai_grok_agent::PromptContext>>,
+    system_prompt: Option<String>,
+    initial_conversation: Option<Vec<ConversationItem>>,
+    pending_git_head: Option<(Option<String>, Option<String>)>,
+    pending_signals: Option<SessionSignals>,
+}
+
+fn conversation_has_real_turns(items: &[ConversationItem]) -> bool {
+    items.iter().any(|item| match item {
+        ConversationItem::System(_) => false,
+        ConversationItem::User(u) => {
+            u.synthetic_reason != xai_grok_sampling_types::SyntheticReason::ProjectInstructions
+        }
+        _ => true,
+    })
+}
+
 struct SessionPersistence {
     info: Info,
     storage: Arc<dyn StorageAdapter>,
+    /// Deferred on-disk creation state for newly created sessions until their first real turn.
+    deferred_init: Option<DeferredSessionInit>,
     /// Pending ACP notification for merging consecutive text chunks
     pending_notification: Option<acp::SessionNotification>,
     rx: mpsc::UnboundedReceiver<PersistenceMsg>,
@@ -2079,18 +2120,156 @@ impl SessionPersistence {
         synced
     }
 
+    /// Materialize a newly created Grok session's on-disk directory & initial files on its first real write.
+    /// No-op once materialized (or for resumed sessions).
+    async fn materialize_if_deferred(&mut self) -> io::Result<()> {
+        let Some(init) = self.deferred_init.take() else {
+            return Ok(());
+        };
+        let mut summary = init
+            .jsonl_storage
+            .init_session(&self.info, init.model_id.clone())
+            .await?;
+        touch_worktree_for_session(&self.info).await;
+        let identity = init.identity.clone();
+        let _ = init
+            .jsonl_storage
+            .stamp_session_identity_if_absent(&self.info, None, move |_| identity.clone())
+            .await?;
+        if summary.session_kind.is_none()
+            && let Some(kind) = init.session_kind
+        {
+            init.jsonl_storage
+                .set_session_kind_if_absent(&self.info, kind)
+                .await?;
+        }
+        if summary.current_model_id != init.model_id {
+            init.jsonl_storage
+                .update_current_model(&self.info, &init.model_id)
+                .await?;
+            summary.current_model_id = init.model_id;
+        }
+        if let Some(ref ctx) = init.prompt_context {
+            crate::session::acp_session::save_prompt_context(&self.info, ctx);
+        }
+        if let Some(ref sys) = init.system_prompt {
+            crate::session::acp_session::save_system_prompt(&self.info, sys);
+        }
+        if let Some(ref conv) = init.initial_conversation {
+            crate::session::acp_session::persist_chat_history_jsonl_sync(&self.info, conv);
+        }
+        if let Some((commit, branch)) = init.pending_git_head {
+            let _ = self
+                .storage
+                .update_git_head(&self.info, commit, branch)
+                .await;
+        }
+        if let Some(signals) = init.pending_signals {
+            let _ = self.storage.write_signals(&self.info, &signals).await;
+        }
+        Ok(())
+    }
+
     async fn run(mut self) {
         // Persistence traffic counts as worktree activity, debounced to avoid per-message DB writes
         // Long-resident sessions (leader/remote, active for days without a re-open) thus stay out of gc expiry
         // The constructors fire the t=0 touch, so this starts at now().
         let mut last_worktree_touch = std::time::Instant::now();
         while let Some(msg) = self.rx.recv().await {
-            if last_worktree_touch.elapsed() >= WORKTREE_TOUCH_INTERVAL {
+            if self.deferred_init.is_none()
+                && last_worktree_touch.elapsed() >= WORKTREE_TOUCH_INTERVAL
+            {
                 last_worktree_touch = std::time::Instant::now();
                 // Detached on purpose: opportunistic refresh, no ordering need.
                 spawn_worktree_touch(&self.info);
             }
+            // Intercept startup/idle messages while the session has not yet materialized on disk
+            // so opening and exiting `prong --grok` (even via SIGKILL) never creates empty session files.
+            if self.deferred_init.is_some() {
+                match msg {
+                    PersistenceMsg::StageInitialContext {
+                        prompt_context,
+                        system_prompt,
+                        conversation,
+                    } => {
+                        if let Some(ref mut init) = self.deferred_init {
+                            init.prompt_context = Some(prompt_context);
+                            init.system_prompt = Some(system_prompt);
+                            init.initial_conversation = Some(conversation);
+                        }
+                        continue;
+                    }
+                    PersistenceMsg::ReplaceChatHistory(items)
+                        if !conversation_has_real_turns(&items) =>
+                    {
+                        if let Some(ref mut init) = self.deferred_init {
+                            init.initial_conversation = Some(items);
+                        }
+                        continue;
+                    }
+                    PersistenceMsg::GitHead { commit, branch } => {
+                        if let Some(ref mut init) = self.deferred_init {
+                            init.pending_git_head = Some((commit, branch));
+                        }
+                        continue;
+                    }
+                    PersistenceMsg::Signals(signals) => {
+                        if let Some(ref mut init) = self.deferred_init {
+                            init.pending_signals = Some(signals);
+                        }
+                        continue;
+                    }
+                    PersistenceMsg::CurrentModel { model_id, .. } => {
+                        if let Some(ref mut init) = self.deferred_init {
+                            init.model_id = model_id;
+                        }
+                        continue;
+                    }
+                    PersistenceMsg::AnnouncementState(_)
+                    | PersistenceMsg::UpgradeToWriteback { .. }
+                    | PersistenceMsg::Flush => {
+                        continue;
+                    }
+                    PersistenceMsg::FlushAndAck { respond_to }
+                    | PersistenceMsg::ProbeWritable { respond_to } => {
+                        let _ = respond_to.send(Ok(()));
+                        continue;
+                    }
+                    other => {
+                        if let Err(err) = self.materialize_if_deferred().await {
+                            tracing::warn!(%err, "failed materializing deferred Grok session");
+                            self.note_write_failure(&err);
+                        }
+                        self.dispatch_message(other).await;
+                        continue;
+                    }
+                }
+            }
+            if let PersistenceMsg::StageInitialContext {
+                prompt_context,
+                system_prompt,
+                conversation,
+            } = msg
+            {
+                crate::session::acp_session::save_prompt_context(&self.info, &prompt_context);
+                crate::session::acp_session::save_system_prompt(&self.info, &system_prompt);
+                crate::session::acp_session::persist_chat_history_jsonl_sync(
+                    &self.info,
+                    &conversation,
+                );
+                continue;
+            }
+            self.dispatch_message(msg).await;
+        }
+
+        if self.deferred_init.is_none() {
+            let _ = self.flush_pending().await;
+        }
+    }
+
+    async fn dispatch_message(&mut self, msg: PersistenceMsg) {
             match msg {
+                PersistenceMsg::StageInitialContext { .. } => {}
                 PersistenceMsg::UpgradeToWriteback { auth_manager } => {
                     self.upgrade_to_writeback(auth_manager).await;
                 }
@@ -2569,9 +2748,6 @@ impl SessionPersistence {
                     let _ = one_shot.send(result);
                 }
             }
-        }
-
-        let _ = self.flush_pending().await;
     }
 
     async fn copy_session_dir_to_memory(&self) -> anyhow::Result<SessionStateCopy> {
@@ -2910,43 +3086,33 @@ pub(crate) async fn new(
     } = deps;
     let root_dir = grok_home();
     let storage = JsonlStorageAdapter::with_root(root_dir);
+    let identity = mint_next_session_identity(None, false);
 
-    let mut summary = storage.init_session(info, model_id.clone()).await?;
-    touch_worktree_for_session(info).await;
-    // Mint under the summary lock against the live on-disk id, not the pre-lock snapshot:
-    // a concurrent cold-spawn stamp that already persisted a parseable agent must survive
-    let identity = stamp_session_identity(&storage, info, summary.agent_id.as_deref()).await?;
-    summary.agent_id = Some(identity.agent_id.clone());
-    summary.attempt_id = Some(identity.attempt_id.clone());
-
-    // Stamp the claimed kind only on a summary that has none yet: a dir left by a crash keeps its persisted kind (init_session already loaded it)
-    // Goes through the locked atomic summary writer so it cannot clobber a concurrent writer's fields or leave a torn summary.json
-    if summary.session_kind.is_none()
-        && let Some(kind) = session_kind
-    {
-        storage
-            .set_session_kind_if_absent(info, kind.clone())
-            .await?;
-        summary.session_kind = Some(kind);
-    }
-
-    if summary.current_model_id != model_id {
-        storage.update_current_model(info, &model_id).await?;
-        summary.current_model_id = model_id;
-    }
-
-    let (handle, rx, summary_tx, disk_full_tx) = actor_channel();
+    let (mut handle, rx, summary_tx, disk_full_tx) = actor_channel();
+    handle.deferred = true;
 
     let info_clone = info.clone();
+    let deferred_init = DeferredSessionInit {
+        jsonl_storage: storage.clone(),
+        model_id,
+        identity: identity.clone(),
+        session_kind,
+        prompt_context: None,
+        system_prompt: None,
+        initial_conversation: None,
+        pending_git_head: None,
+        pending_signals: None,
+    };
     let storage: Arc<dyn StorageAdapter> = Arc::new(storage);
-    let remote_sync = init_remote_sync(&summary, storage_mode, auth_manager)?;
+    let _ = (storage_mode, auth_manager);
     tokio::task::spawn(async move {
         let persistence = SessionPersistence {
             info: info_clone,
             storage: storage.clone(),
+            deferred_init: Some(deferred_init),
             pending_notification: None,
             rx,
-            remote_sync: remote_sync.clone(),
+            remote_sync: None,
             created_fresh: true,
             relay_sync,
             summary: crate::session::summary::SummaryGenerator::new(
@@ -3053,6 +3219,7 @@ pub(crate) async fn new_with_explicit_dir(
         let persistence = SessionPersistence {
             info: info_clone,
             storage: storage.clone(),
+            deferred_init: None,
             pending_notification: None,
             rx,
             remote_sync: None,
@@ -3199,6 +3366,7 @@ pub(crate) async fn load_light(
         let persistence = SessionPersistence {
             info: loaded_info,
             storage: storage.clone(),
+            deferred_init: None,
             pending_notification: None,
             rx,
             remote_sync: remote_sync.clone(),

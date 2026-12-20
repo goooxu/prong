@@ -5,7 +5,6 @@ use crate::app::actions::Effect;
 use crate::app::agent::AgentId;
 use crate::app::app_view::{ActiveView, AppView};
 use crate::app::dispatch::ctx::{SwitchCause, show_welcome, switch_to_agent};
-use crate::app::dispatch::task_result::unregister_session_effect;
 use crate::scrollback::block::RenderBlock;
 use agent_client_protocol as acp;
 /// Removes the agent and clears `forked_from` pointers to it on surviving agents.
@@ -49,7 +48,6 @@ pub(in crate::app::dispatch) fn drop_other_agents_in_minimal(
     let mut effects = Vec::new();
     for (id, session_id) in stale {
         effects.extend(quiesce_session_effect(session_id.as_ref()));
-        effects.extend(unregister_session_effect(session_id));
         remove_agent_and_cleanup(app, id);
     }
     effects
@@ -90,7 +88,6 @@ pub(in crate::app::dispatch) fn dispatch_sessions_confirm_close(
         .get(&closed_id)
         .and_then(|agent| agent.session.session_id.clone());
     let mut effects = quiesce_session_effect(session_id.as_ref());
-    effects.extend(unregister_session_effect(session_id));
     remove_agent_and_cleanup(app, closed_id);
     effects
 }

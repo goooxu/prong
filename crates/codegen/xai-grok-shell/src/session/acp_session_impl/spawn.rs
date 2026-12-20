@@ -1401,7 +1401,9 @@ pub(crate) async fn spawn_session_actor(
     let system_prompt = agent.system_prompt().to_string();
     let mut prompt_context = agent.prompt_context().clone();
     prompt_context.normalize_for_persistence();
-    save_prompt_context(&session_info, &prompt_context);
+    if !persistence.is_deferred() {
+        save_prompt_context(&session_info, &prompt_context);
+    }
     let is_subagent_spawn = startup_hints.is_subagent;
     let session_non_interactive = startup_hints.non_interactive;
     install_system_prompt(
@@ -1443,10 +1445,14 @@ pub(crate) async fn spawn_session_actor(
             permissions.set_project_instructions(Some(body));
         }
     }
-    if let Some(ConversationItem::System(sys)) = conversation.first() {
-        save_system_prompt(&session_info, &sys.content);
+    let effective_system_prompt = if let Some(ConversationItem::System(sys)) = conversation.first()
+    {
+        sys.content.to_string()
     } else {
-        save_system_prompt(&session_info, &system_prompt);
+        system_prompt.clone()
+    };
+    if !persistence.is_deferred() {
+        save_system_prompt(&session_info, &effective_system_prompt);
     }
     let initial_prefix_carries_fallback_date = resumed_prefix_carries_fallback_date(
         agent
@@ -1456,7 +1462,15 @@ pub(crate) async fn spawn_session_actor(
         &conversation,
     );
     drop(prefix_build);
-    {
+    if persistence.is_deferred() {
+        let _ = persistence
+            .tx
+            .send(crate::session::persistence::PersistenceMsg::StageInitialContext {
+                prompt_context: Box::new(prompt_context),
+                system_prompt: effective_system_prompt,
+                conversation: conversation.clone(),
+            });
+    } else {
         let _persist_step =
             spawn_step!("history_persist", history_items = conversation.len() as i64);
         persist_chat_history_jsonl_sync(&session_info, &conversation);
@@ -1665,7 +1679,10 @@ pub(crate) async fn spawn_session_actor(
             })
         }
     });
-    if !startup_hints.is_subagent && !crate::session::resume_status::exists(&workflow_session_dir) {
+    if !startup_hints.is_subagent
+        && !persistence.is_deferred()
+        && !crate::session::resume_status::exists(&workflow_session_dir)
+    {
         let snapshot = crate::session::resume_status::reconstruct_from_disk(
             &workflow_session_dir,
             session_info.id.0.as_ref(),

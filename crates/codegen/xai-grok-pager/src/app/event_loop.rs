@@ -1005,18 +1005,7 @@ fn run_pending_mode_switch(
                     session_id,
                 });
             }
-            let effs: Vec<super::actions::Effect> = app
-                .agents
-                .values()
-                .filter_map(|a| {
-                    a.session.session_id.as_ref().map(|sid| {
-                        super::actions::Effect::UnregisterActiveSession {
-                            session_id: sid.clone(),
-                        }
-                    })
-                })
-                .collect();
-            let _ = process_effects(effs, tasks, app, progress_tx);
+            let _ = (tasks, progress_tx);
             true
         }
     }
