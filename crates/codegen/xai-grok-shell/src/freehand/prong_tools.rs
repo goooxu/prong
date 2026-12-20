@@ -65,6 +65,14 @@ use xai_grok_workspace::permission::{PermissionHandle, spawn_permission_manager_
 const MAX_TOOL_RESULT_BYTES: usize = 64 * 1024;
 const MAX_CLASSIFIER_TURNS: usize = 16;
 
+/// Synthetic wake request emitted when a background bash task, monitor, or background
+/// subagent finishes so the parent Prong session automatically resumes the conversation.
+#[derive(Debug, Clone)]
+pub(crate) struct BackgroundWakeEvent {
+    pub prompt_id: String,
+    pub message: String,
+}
+
 /// Construction parameters for [`ProngToolkit`].
 pub(crate) struct ProngToolkitOptions {
     pub session_id: acp::SessionId,
@@ -79,6 +87,8 @@ pub(crate) struct ProngToolkitOptions {
     /// Optional pre-existing [`PermissionHandle`] (reused by child subagents).
     pub inherited_permissions: Option<PermissionHandle>,
     pub subagent_depth: u32,
+    /// Optional wake sink for auto-waking the parent session when a background task/subagent finishes.
+    pub wake_tx: Option<mpsc::UnboundedSender<BackgroundWakeEvent>>,
 }
 
 /// Result of executing one tool call through [`ProngToolkit`].
@@ -90,6 +100,13 @@ pub(crate) struct ToolExecOutcome {
     pub denied: bool,
 }
 
+/// Live counters updated by a child subagent's [`ProngToolkit`] for periodic `SubagentProgress` ticks.
+#[derive(Default)]
+struct ChildLiveStats {
+    tool_calls: u32,
+    tools_used: Vec<String>,
+}
+
 /// Active 17-tool registry + Grok security review handle attached to a `SessionMode::Prong` session.
 pub(crate) struct ProngToolkit {
     session_id: acp::SessionId,
@@ -99,6 +116,7 @@ pub(crate) struct ProngToolkit {
     permissions: PermissionHandle,
     endpoint: Arc<RwLock<FreehandEndpointConfig>>,
     cached_schemas: Vec<Value>,
+    live_stats: Option<Arc<parking_lot::Mutex<ChildLiveStats>>>,
 }
 
 /// Build the `ToolServerConfig` enabling all 17 pure-local Grok tools.
@@ -201,31 +219,142 @@ impl ProngToolkit {
             }
         };
 
-        // 2. Notification stream (forwards live bash streaming chunks to ACP Minimal TUI)
+        // 2. Notification stream (forwards live bash chunks, backgrounded-task UI updates,
+        // and completed-task auto-wake triggers to Minimal TUI & the parent session wake loop).
         let (notif_tx, mut notif_rx) = mpsc::unbounded_channel::<ToolNotification>();
         let notification_handle = ToolNotificationHandle::new(notif_tx);
-        if let Some(gw) = opts.gateway.clone() {
+        {
+            let gw_opt = opts.gateway.clone();
             let sid = opts.session_id.clone();
+            let wake_tx = opts.wake_tx.clone();
             tokio::task::spawn_local(async move {
                 while let Some(notif) = notif_rx.recv().await {
-                    if let ToolNotification::BashOutputChunk(chunk) = notif {
-                        let text = chunk.base.output_lossy();
-                        if !text.is_empty() {
-                            let update = acp::ToolCallUpdate::new(
-                                acp::ToolCallId::new(chunk.base.tool_call_id),
-                                acp::ToolCallUpdateFields::new()
-                                    .status(acp::ToolCallStatus::InProgress)
-                                    .content(vec![acp::ToolCallContent::from(
-                                        acp::ContentBlock::Text(acp::TextContent::new(text)),
-                                    )]),
-                            );
-                            let _ = gw
-                                .session_notification(acp::SessionNotification::new(
-                                    sid.clone(),
-                                    acp::SessionUpdate::ToolCallUpdate(update),
-                                ))
-                                .await;
+                    match notif {
+                        ToolNotification::BashOutputChunk(chunk) => {
+                            let Some(ref gw) = gw_opt else { continue };
+                            let text = chunk.base.output_lossy();
+                            if !text.is_empty() {
+                                let update = acp::ToolCallUpdate::new(
+                                    acp::ToolCallId::new(chunk.base.tool_call_id),
+                                    acp::ToolCallUpdateFields::new()
+                                        .status(acp::ToolCallStatus::InProgress)
+                                        .content(vec![acp::ToolCallContent::from(
+                                            acp::ContentBlock::Text(acp::TextContent::new(text)),
+                                        )]),
+                                );
+                                let _ = gw
+                                    .session_notification(acp::SessionNotification::new(
+                                        sid.clone(),
+                                        acp::SessionUpdate::ToolCallUpdate(update),
+                                    ))
+                                    .await;
+                            }
                         }
+                        ToolNotification::BashExecutionBackgrounded(bg) => {
+                            if let Some(ref gw) = gw_opt {
+                                let notif = crate::extensions::notification::SessionNotification {
+                                    session_id: sid.clone(),
+                                    update: crate::extensions::notification::SessionUpdate::TaskBackgrounded {
+                                        tool_call_id: bg.base.tool_call_id.clone(),
+                                        task_id: bg.task_id.clone(),
+                                        command: bg.base.command.clone(),
+                                        cwd: bg.base.cwd.to_string_lossy().to_string(),
+                                        output_file: bg.output_file.to_string_lossy().to_string(),
+                                        monitor_description: bg.monitor_description.clone(),
+                                        description: bg.description.clone(),
+                                    },
+                                    meta: None,
+                                };
+                                if let Ok(raw) = serde_json::value::to_raw_value(&notif) {
+                                    let ext = acp::ExtNotification::new(
+                                        "x.ai/task_backgrounded",
+                                        raw.into(),
+                                    );
+                                    let _ = gw.ext_notification(ext).await;
+                                }
+                            }
+                        }
+                        ToolNotification::TaskCompleted(task_snapshot) => {
+                            let is_monitor = task_snapshot.kind
+                                == xai_grok_tools::computer::types::TaskKind::Monitor;
+                            let task_id = task_snapshot.task_id.clone();
+                            let will_wake = if task_snapshot.is_auto_wake_suppressed() {
+                                false
+                            } else if let Some(ref tx) = wake_tx {
+                                let body = if is_monitor {
+                                    xai_grok_tools::reminders::task_completion::format_monitor_completion(
+                                        &task_snapshot,
+                                        Some("get_terminal_command_output"),
+                                    )
+                                } else {
+                                    xai_grok_tools::reminders::task_completion::format_bash_completion(
+                                        &task_snapshot,
+                                        Some("get_terminal_command_output"),
+                                        Some("read_file"),
+                                    )
+                                };
+                                let message = xai_grok_tools::reminders::wrap_reminder(&body);
+                                tx.send(BackgroundWakeEvent {
+                                    prompt_id: format!("task-completed-{task_id}"),
+                                    message,
+                                })
+                                .is_ok()
+                            } else {
+                                false
+                            };
+                            if let Some(ref gw) = gw_opt {
+                                let mut notification =
+                                    crate::extensions::notification::SessionNotification {
+                                        session_id: sid.clone(),
+                                        update: crate::extensions::notification::SessionUpdate::TaskCompleted {
+                                            task_snapshot,
+                                            will_wake,
+                                        },
+                                        meta: None,
+                                    };
+                                if let Some(params) =
+                                    crate::tools::task_completed_frame::encode(&mut notification)
+                                {
+                                    let ext = acp::ExtNotification::new(
+                                        crate::tools::task_completed_frame::METHOD,
+                                        params.into_inner().into(),
+                                    );
+                                    let _ = gw.ext_notification(ext).await;
+                                }
+                            }
+                        }
+                        ToolNotification::MonitorEvent(event) => {
+                            if let Some(owner) = event.owner_session_id.as_deref()
+                                && owner != sid.0.as_ref()
+                            {
+                                continue;
+                            }
+                            if let Some(ref gw) = gw_opt {
+                                let notif = crate::extensions::notification::SessionNotification {
+                                    session_id: sid.clone(),
+                                    update: crate::extensions::notification::SessionUpdate::MonitorEvent {
+                                        task_id: event.task_id.clone(),
+                                        description: event.description.clone(),
+                                        event_text: event.raw_text.clone(),
+                                    },
+                                    meta: None,
+                                };
+                                if let Ok(raw) = serde_json::value::to_raw_value(&notif) {
+                                    let ext = acp::ExtNotification::new(
+                                        "x.ai/monitor_event",
+                                        raw.into(),
+                                    );
+                                    let _ = gw.ext_notification(ext).await;
+                                }
+                            }
+                            if let Some(ref tx) = wake_tx {
+                                let _ = tx.send(BackgroundWakeEvent {
+                                    prompt_id: format!("notifications-{}", uuid::Uuid::now_v7()),
+                                    message: event.event_text,
+                                });
+                            }
+                        }
+                        _ => {}
                     }
                 }
             });
@@ -235,6 +364,9 @@ impl ProngToolkit {
         let (sub_sender, sub_rx) = SubagentCoordinator::<ProngChildRunner>::channel();
         let sub_event_tx = sub_sender.event_sender();
         let runner = ProngChildRunner {
+            parent_session_id: opts.session_id.clone(),
+            gateway: opts.gateway.clone(),
+            wake_tx: opts.wake_tx.clone(),
             cwd: opts.cwd.clone(),
             endpoint: endpoint.clone(),
             permissions: permissions.clone(),
@@ -338,7 +470,12 @@ impl ProngToolkit {
             permissions,
             endpoint,
             cached_schemas,
+            live_stats: None,
         })
+    }
+
+    fn set_live_stats(&mut self, stats: Arc<parking_lot::Mutex<ChildLiveStats>>) {
+        self.live_stats = Some(stats);
     }
 
     /// Update the shared endpoint configuration (called after `/model` or `/effort` changes).
@@ -505,6 +642,13 @@ impl ProngToolkit {
         }
 
         // Mark in-progress before executing
+        if let Some(ref stats) = self.live_stats {
+            let mut s = stats.lock();
+            s.tool_calls = s.tool_calls.saturating_add(1);
+            if !s.tools_used.iter().any(|t| t == name) {
+                s.tools_used.push(name.to_string());
+            }
+        }
         if let Some(gw) = &self.gateway {
             let update = acp::ToolCallUpdate::new(
                 acp::ToolCallId::new(call_id),
@@ -762,7 +906,26 @@ impl ChildControl for ProngChildControl {
     }
 }
 
+async fn emit_xai_session_notification(
+    gw: &GatewaySender,
+    session_id: &acp::SessionId,
+    update: crate::extensions::notification::SessionUpdate,
+) {
+    let notif = crate::extensions::notification::SessionNotification {
+        session_id: session_id.clone(),
+        update,
+        meta: None,
+    };
+    if let Ok(raw) = serde_json::value::to_raw_value(&notif) {
+        let ext = acp::ExtNotification::new("x.ai/session_notification", raw.into());
+        let _ = gw.ext_notification(ext).await;
+    }
+}
+
 struct ProngChildRunner {
+    parent_session_id: acp::SessionId,
+    gateway: Option<GatewaySender>,
+    wake_tx: Option<mpsc::UnboundedSender<BackgroundWakeEvent>>,
     cwd: PathBuf,
     endpoint: Arc<RwLock<FreehandEndpointConfig>>,
     permissions: PermissionHandle,
@@ -779,18 +942,25 @@ impl ChildRunner for ProngChildRunner {
     type DescribeFuture = Pin<Box<dyn std::future::Future<Output = SubagentDescribeOutcome>>>;
 
     fn run(&self, req: ChildRunRequest<Self::Control>) -> Self::RunFuture {
+        let parent_sid = self.parent_session_id.clone();
+        let gateway = self.gateway.clone();
         let cwd = self.cwd.clone();
         let endpoint_arc = self.endpoint.clone();
         let permissions = self.permissions.clone();
         let next_depth = self.parent_depth.saturating_add(1);
 
         Box::pin(async move {
+            use crate::extensions::notification::SessionUpdate as XaiUpdate;
+
             let started = Instant::now();
             let ep = endpoint_arc.read().await.clone();
             let subagent_id = req.request.id.clone();
             let subagent_type = req.request.subagent_type.clone();
+            let description = req.request.description.clone();
+            let attempt_id = Some(req.attempt_id.to_string());
             let child_sid = format!("sub-{subagent_id}");
             let cancel = req.cancellation.clone();
+            let context_window_tokens = ep.context_window.unwrap_or(0);
 
             let _ = req
                 .reporter
@@ -810,6 +980,81 @@ impl ChildRunner for ProngChildRunner {
                 )
                 .await;
 
+            // Emit `SubagentSpawned` BEFORE launching the child so Minimal TUI renders
+            // the live `Subagent running: <description>` card and routes nested child tool updates.
+            if let Some(ref gw) = gateway {
+                emit_xai_session_notification(
+                    gw,
+                    &parent_sid,
+                    XaiUpdate::SubagentSpawned {
+                        subagent_id: subagent_id.clone(),
+                        attempt_id: attempt_id.clone(),
+                        parent_session_id: parent_sid.0.to_string(),
+                        parent_prompt_id: None,
+                        child_session_id: child_sid.clone(),
+                        subagent_type: subagent_type.clone(),
+                        description: description.clone(),
+                        effective_context_source: Some("new".to_string()),
+                        context_normalized: false,
+                        capability_mode: None,
+                        persona: Some(subagent_type.clone()),
+                        role: None,
+                        model: Some(ep.model.clone()),
+                        resumed_from: None,
+                        workflow_run_id: None,
+                        agent_address: req.agent_address.as_ref().map(ToString::to_string),
+                    },
+                )
+                .await;
+            }
+
+            let finish_failed = |err_msg: String, cancelled: bool| {
+                let gw = gateway.clone();
+                let parent_sid = parent_sid.clone();
+                let subagent_id = subagent_id.clone();
+                let attempt_id = attempt_id.clone();
+                let child_sid = child_sid.clone();
+                let subagent_type = subagent_type.clone();
+                async move {
+                    let duration_ms = started.elapsed().as_millis() as u64;
+                    if let Some(ref gw) = gw {
+                        emit_xai_session_notification(
+                            gw,
+                            &parent_sid,
+                            XaiUpdate::SubagentFinished {
+                                subagent_id: subagent_id.clone(),
+                                attempt_id,
+                                child_session_id: child_sid.clone(),
+                                status: if cancelled { "cancelled" } else { "failed" }.to_string(),
+                                error: Some(err_msg.clone()),
+                                tool_calls: 0,
+                                turns: 0,
+                                duration_ms,
+                                tokens_used: 0,
+                                output: None,
+                                will_wake: false,
+                            },
+                        )
+                        .await;
+                    }
+                    ChildRunOutput {
+                        result: SubagentResult {
+                            success: false,
+                            output: Arc::from(""),
+                            error: Some(err_msg),
+                            cancelled,
+                            subagent_id,
+                            child_session_id: child_sid,
+                            subagent_type,
+                            duration_ms,
+                            ..Default::default()
+                        },
+                        completion_data: (),
+                        snapshot_ref: None,
+                    }
+                }
+            };
+
             // Create ephemeral child session directory under ~/.prong/sessions/.subagents/
             let sub_root = flat_sessions_root_for(SessionMode::Prong).join(".subagents");
             let session_dir = match create_session_for_mode_in(
@@ -822,21 +1067,8 @@ impl ChildRunner for ProngChildRunner {
             ) {
                 Ok(dir) => dir,
                 Err(err) => {
-                    return ChildRunOutput {
-                        result: SubagentResult {
-                            success: false,
-                            output: Arc::from(""),
-                            error: Some(format!("failed creating subagent session: {err}")),
-                            cancelled: false,
-                            subagent_id,
-                            child_session_id: child_sid,
-                            subagent_type,
-                            duration_ms: started.elapsed().as_millis() as u64,
-                            ..Default::default()
-                        },
-                        completion_data: (),
-                        snapshot_ref: None,
-                    };
+                    return finish_failed(format!("failed creating subagent session: {err}"), false)
+                        .await;
                 }
             };
 
@@ -844,72 +1076,136 @@ impl ChildRunner for ProngChildRunner {
                 match FreehandAgent::open_with_mode(session_dir.clone(), ep.clone(), SessionMode::Prong) {
                     Ok(a) => a,
                     Err(err) => {
-                        return ChildRunOutput {
-                            result: SubagentResult {
-                                success: false,
-                                output: Arc::from(""),
-                                error: Some(format!("failed opening subagent session: {err}")),
-                                cancelled: false,
-                                subagent_id,
-                                child_session_id: child_sid,
-                                subagent_type,
-                                duration_ms: started.elapsed().as_millis() as u64,
-                                ..Default::default()
-                            },
-                            completion_data: (),
-                            snapshot_ref: None,
-                        };
+                        let _ = std::fs::remove_dir_all(&session_dir);
+                        return finish_failed(
+                            format!("failed opening subagent session: {err}"),
+                            false,
+                        )
+                        .await;
                     }
                 };
 
             child_agent.disable_snapshots("subagent");
-            let toolkit = match ProngToolkit::new(ProngToolkitOptions {
+            let live_stats = Arc::new(parking_lot::Mutex::new(ChildLiveStats::default()));
+            let mut toolkit = match ProngToolkit::new(ProngToolkitOptions {
                 session_id: acp::SessionId::new(child_sid.clone()),
                 cwd: cwd.clone(),
                 session_dir: session_dir.clone(),
                 endpoint: ep,
-                gateway: None,
+                gateway: gateway.clone(),
                 interactive: false,
                 yolo_mode: false,
                 permission_mode_hint: None,
                 cli_permission_rules: vec![],
                 inherited_permissions: Some(permissions),
                 subagent_depth: next_depth,
+                wake_tx: None,
             })
             .await
             {
                 Ok(tk) => tk,
                 Err(err) => {
                     let _ = std::fs::remove_dir_all(&session_dir);
-                    return ChildRunOutput {
-                        result: SubagentResult {
-                            success: false,
-                            output: Arc::from(""),
-                            error: Some(format!(
-                                "failed initializing subagent toolkit/security review: {err}"
-                            )),
-                            cancelled: false,
-                            subagent_id,
-                            child_session_id: child_sid,
-                            subagent_type,
-                            duration_ms: started.elapsed().as_millis() as u64,
-                            ..Default::default()
-                        },
-                        completion_data: (),
-                        snapshot_ref: None,
-                    };
+                    return finish_failed(
+                        format!("failed initializing subagent toolkit/security review: {err}"),
+                        false,
+                    )
+                    .await;
                 }
             };
+            toolkit.set_live_stats(live_stats.clone());
             child_agent.attach_prong_toolkit(toolkit);
 
+            // Periodic `SubagentProgress` publisher so elapsed time and tool-call counters tick live in Minimal TUI.
+            let progress_stop = CancellationToken::new();
+            let progress_task = gateway.clone().map(|gw| {
+                let stop = progress_stop.clone();
+                let parent_sid = parent_sid.clone();
+                let subagent_id = subagent_id.clone();
+                let attempt_id = attempt_id.clone();
+                let child_sid = child_sid.clone();
+                let stats = live_stats.clone();
+                tokio::task::spawn_local(async move {
+                    let mut interval =
+                        tokio::time::interval(std::time::Duration::from_millis(1500));
+                    interval.tick().await; // skip immediate t=0 tick
+                    loop {
+                        tokio::select! {
+                            biased;
+                            () = stop.cancelled() => break,
+                            _ = interval.tick() => {
+                                let (tool_call_count, tools_used) = {
+                                    let s = stats.lock();
+                                    (s.tool_calls, s.tools_used.clone())
+                                };
+                                emit_xai_session_notification(
+                                    &gw,
+                                    &parent_sid,
+                                    XaiUpdate::SubagentProgress {
+                                        subagent_id: subagent_id.clone(),
+                                        attempt_id: attempt_id.clone(),
+                                        parent_session_id: parent_sid.0.to_string(),
+                                        child_session_id: child_sid.clone(),
+                                        duration_ms: started.elapsed().as_millis() as u64,
+                                        turn_count: 1,
+                                        tool_call_count,
+                                        tokens_used: 0,
+                                        context_window_tokens,
+                                        context_usage_pct: 0,
+                                        tools_used,
+                                        error_count: 0,
+                                    },
+                                )
+                                .await;
+                            }
+                        }
+                    }
+                })
+            });
+
             let prompt = req.request.prompt.clone();
-            match child_agent
+            let turn_res = child_agent
                 .run_user_turn(&prompt, Some(32), cancel.clone(), |_| {})
-                .await
-            {
+                .await;
+
+            progress_stop.cancel();
+            if let Some(task) = progress_task {
+                let _ = task.await;
+            }
+            let _ = std::fs::remove_dir_all(&session_dir);
+            let duration_ms = started.elapsed().as_millis() as u64;
+
+            match turn_res {
                 Ok(outcome) => {
                     let was_cancelled = cancel.is_cancelled();
-                    let _ = std::fs::remove_dir_all(&session_dir);
+                    let tool_calls = child_agent.meta.tool_calls as u32;
+                    let turns = outcome.turns_total as u32;
+                    let total_tokens = outcome.input_tokens + outcome.output_tokens;
+                    if let Some(ref gw) = gateway {
+                        emit_xai_session_notification(
+                            gw,
+                            &parent_sid,
+                            XaiUpdate::SubagentFinished {
+                                subagent_id: subagent_id.clone(),
+                                attempt_id,
+                                child_session_id: child_sid.clone(),
+                                status: if was_cancelled {
+                                    "cancelled"
+                                } else {
+                                    "completed"
+                                }
+                                .to_string(),
+                                error: None,
+                                tool_calls,
+                                turns,
+                                duration_ms,
+                                tokens_used: total_tokens,
+                                output: Some(outcome.reply.clone()),
+                                will_wake: false,
+                            },
+                        )
+                        .await;
+                    }
                     ChildRunOutput {
                         result: SubagentResult {
                             success: !was_cancelled,
@@ -918,12 +1214,12 @@ impl ChildRunner for ProngChildRunner {
                             cancelled: was_cancelled,
                             subagent_id,
                             child_session_id: child_sid,
-                            tool_calls: child_agent.meta.tool_calls as u32,
-                            turns: outcome.turns_total as u32,
-                            duration_ms: started.elapsed().as_millis() as u64,
+                            tool_calls,
+                            turns,
+                            duration_ms,
                             tokens_used: outcome.input_tokens,
                             output_tokens_used: outcome.output_tokens,
-                            total_tokens_used: outcome.input_tokens + outcome.output_tokens,
+                            total_tokens_used: total_tokens,
                             subagent_type,
                             ..Default::default()
                         },
@@ -932,16 +1228,38 @@ impl ChildRunner for ProngChildRunner {
                     }
                 }
                 Err(err) => {
-                    let _ = std::fs::remove_dir_all(&session_dir);
+                    let was_cancelled = cancel.is_cancelled();
+                    let err_msg = err.to_string();
+                    if let Some(ref gw) = gateway {
+                        emit_xai_session_notification(
+                            gw,
+                            &parent_sid,
+                            XaiUpdate::SubagentFinished {
+                                subagent_id: subagent_id.clone(),
+                                attempt_id,
+                                child_session_id: child_sid.clone(),
+                                status: if was_cancelled { "cancelled" } else { "failed" }
+                                    .to_string(),
+                                error: Some(err_msg.clone()),
+                                tool_calls: child_agent.meta.tool_calls as u32,
+                                turns: child_agent.meta.turn as u32,
+                                duration_ms,
+                                tokens_used: child_agent.meta.total_tokens,
+                                output: None,
+                                will_wake: false,
+                            },
+                        )
+                        .await;
+                    }
                     ChildRunOutput {
                         result: SubagentResult {
                             success: false,
                             output: Arc::from(""),
-                            error: Some(err.to_string()),
-                            cancelled: cancel.is_cancelled(),
+                            error: Some(err_msg),
+                            cancelled: was_cancelled,
                             subagent_id,
                             child_session_id: child_sid,
-                            duration_ms: started.elapsed().as_millis() as u64,
+                            duration_ms,
                             subagent_type,
                             ..Default::default()
                         },
@@ -972,9 +1290,36 @@ impl ChildRunner for ProngChildRunner {
 
     fn on_completed(
         &self,
-        _completion: ChildCompletion<Self::CompletionData>,
+        completion: ChildCompletion<Self::CompletionData>,
         terminal_published: Box<dyn FnOnce() + Send>,
     ) {
+        if completion.disposition.backgrounded
+            && completion.disposition.should_surface
+            && let Some(ref tx) = self.wake_tx
+        {
+            let status = if completion.result.cancelled {
+                "cancelled"
+            } else if completion.result.success {
+                "completed"
+            } else {
+                "failed"
+            };
+            let detail = if let Some(ref err) = completion.result.error {
+                format!("Error: {err}")
+            } else {
+                truncate_utf8(&completion.result.output, 8192)
+            };
+            let body = format!(
+                "Background subagent '{}' ({}) {status} in {:.1}s.\n\nResult:\n{detail}",
+                completion.request.description,
+                completion.request.id,
+                completion.result.duration_ms as f64 / 1000.0,
+            );
+            let _ = tx.send(BackgroundWakeEvent {
+                prompt_id: format!("subagent-completed-{}", completion.request.id),
+                message: xai_grok_tools::reminders::wrap_reminder(&body),
+            });
+        }
         terminal_published();
     }
 

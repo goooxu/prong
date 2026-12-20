@@ -892,3 +892,23 @@ fn clear_title_resets_manual_pin() {
     assert_eq!(after.title, "Auto derived title from ask");
     assert!(!after.explicit_title);
 }
+
+#[test]
+fn synthetic_system_reminder_excluded_from_real_user_messages_and_rewind() {
+    use xai_grok_shell::freehand::store::{is_real_user_message, truncate_items_to_user_count};
+
+    let items = vec![
+        json!({"role": "user", "content": [{"type": "input_text", "text": "turn 1"}]}),
+        json!({"role": "assistant", "content": "started bg"}),
+        json!({"role": "user", "content": [{"type": "input_text", "text": "<system-reminder>bg task done</system-reminder>"}]}),
+        json!({"role": "assistant", "content": "bg finished"}),
+        json!({"role": "user", "content": [{"type": "input_text", "text": "turn 2"}]}),
+        json!({"role": "assistant", "content": "reply 2"}),
+    ];
+    let real_count = items.iter().filter(|it| is_real_user_message(it)).count();
+    assert_eq!(real_count, 2);
+
+    // Rewinding to keep 1 real user turn must keep turn 1 + its synthetic wake follow-up, dropping turn 2
+    let kept = truncate_items_to_user_count(&items, 1);
+    assert_eq!(kept.len(), 4);
+}
