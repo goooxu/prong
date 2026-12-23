@@ -2829,14 +2829,14 @@ pub(crate) fn resolve_model_list(
     prefetched: Option<IndexMap<String, ModelEntry>>,
 ) -> IndexMap<String, ModelEntry> {
     let mut resolved: IndexMap<String, ModelEntry> = IndexMap::new();
-    let skip_builtin_defaults = cfg.endpoints.has_custom_endpoint()
-        || (!cfg.config_models.is_empty() && !crate::agent::auth_method::has_xai_api_key_env());
+    let skip_builtin_defaults =
+        cfg.endpoints.has_custom_endpoint() || !cfg.config_models.is_empty();
     if skip_builtin_defaults {
         tracing::info!(
             models_base_url = ?cfg.endpoints.models_base_url,
             models_list_url = ?cfg.endpoints.models_list_url,
             config_model_count = cfg.config_models.len(),
-            "custom model endpoint(s) active without XAI_API_KEY; skipping built-in xAI defaults",
+            "custom model endpoint(s) active; skipping built-in defaults",
         );
     } else {
         let defaults = default_model_entries(&cfg.endpoints);
@@ -4340,12 +4340,6 @@ pub(crate) fn resolve_credentials(
             info.base_url.clone(),
             xai_chat_state::AuthType::SessionToken,
         )
-    } else if let Ok(key) = crate::agent::auth_method::read_xai_api_key_env() {
-        let url = model
-            .api_base_url
-            .clone()
-            .unwrap_or_else(|| info.base_url.clone());
-        (Some(key), url, xai_chat_state::AuthType::ApiKey)
     } else {
         if let Some(ref env_keys) = model.env_key
             && !env_keys.is_empty()
@@ -4537,7 +4531,6 @@ pub(crate) fn resolve_aux_model_sampling_config(
     }
     let xai_bearer = session_key
         .map(|s| s.to_owned())
-        .or_else(|| crate::agent::auth_method::read_xai_api_key_env().ok())
         .or_else(|| endpoints.deployment_key.clone());
     if let Some(bearer) = xai_bearer {
         let entry = ModelEntry {

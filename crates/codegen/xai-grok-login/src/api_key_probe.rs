@@ -192,15 +192,8 @@ async fn probe_xai_api_key_at_url(key: &str, url: &str, timeout: Duration) -> Ap
     last_verdict
 }
 
-/// Probes the env key when one is set; without an env key this returns false and the caller combines the result with BYOK.
-/// `api_base_url` is the caller's effective `endpoints.xai_api_base_url`, so the probe follows the same endpoint as turn traffic.
-/// In tests that is the mock server the fixtures already set via `GROK_XAI_API_BASE_URL`.
-pub async fn first_party_env_key_allows_advertise(api_base_url: &str, timeout: Duration) -> bool {
-    let Ok(key) = crate::auth_method::read_xai_api_key_env() else {
-        return false;
-    };
-    probe_xai_api_key(&key, api_base_url, timeout)
-        .await
-        .allows_advertise()
+/// First-party `XAI_API_KEY` env probing is removed in Prong; always returns `false`.
+pub async fn first_party_env_key_allows_advertise(_api_base_url: &str, _timeout: Duration) -> bool {
+    false
 }
 

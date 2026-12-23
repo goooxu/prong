@@ -14,7 +14,7 @@ pub async fn run_login_flow(
     _auth_manager: &Arc<AuthManager>,
     _channels: Option<super::super::flow::AuthChannels>,
 ) -> anyhow::Result<(GrokAuth, bool)> {
-    anyhow::bail!("Browser OIDC login is disabled in this API-key-only build. Set XAI_API_KEY instead.")
+    anyhow::bail!("Browser OIDC login is disabled in Prong. Configure an API endpoint in ~/.prong/config.toml (`prong --setup`).")
 }
 
 pub async fn run_login_flow_with_config(
@@ -22,5 +22,5 @@ pub async fn run_login_flow_with_config(
     _auth_manager: &Arc<AuthManager>,
     _channels: Option<super::super::flow::AuthChannels>,
 ) -> anyhow::Result<(GrokAuth, bool)> {
-    anyhow::bail!("Browser OIDC login is disabled in this API-key-only build. Set XAI_API_KEY instead.")
+    anyhow::bail!("Browser OIDC login is disabled in Prong. Configure an API endpoint in ~/.prong/config.toml (`prong --setup`).")
 }

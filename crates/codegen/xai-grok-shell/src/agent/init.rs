@@ -589,18 +589,12 @@ pub fn run_cli_logout(grok_com_config: &xai_grok_login::GrokComConfig) -> anyhow
     .map_err(|e| anyhow::anyhow!("Failed to clear auth: {e}"))?;
     if !result.was_logged_in {
         eprintln!("No cached session to log out of.");
-        if result.api_key_still_set {
-            eprintln!("You are authenticated via XAI_API_KEY (environment variable).");
-        }
         return Ok(());
     }
     if let Some(email) = result.email {
         eprintln!("Logged out (was signed in as {email})");
     } else {
         eprintln!("Logged out");
-    }
-    if result.api_key_still_set {
-        eprintln!("XAI_API_KEY is still set and will be used for authentication.");
     }
     Ok(())
 }

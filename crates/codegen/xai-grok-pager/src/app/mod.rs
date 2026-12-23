@@ -35,13 +35,10 @@ impl std::fmt::Display for FirstRunGuideError {
 
 impl std::error::Error for FirstRunGuideError {}
 
-/// Fast pre-terminal check: returns `true` if `XAI_API_KEY` or at least one usable
-/// `[model.*]` entry (custom endpoint, inline `api_key`, resolved `env_key`, or `auth_provider`)
-/// is configured, using the exact same policy as `MvpAgent::initialize`.
+/// Fast pre-terminal check: returns `true` if at least one usable `[model.*]` entry
+/// (custom endpoint, inline `api_key`, resolved `env_key`, or `auth_provider`) or custom
+/// `[endpoints]` base URL is configured.
 fn has_configured_credentials_fast() -> bool {
-    if xai_grok_shell::agent::auth_method::has_xai_api_key_env() {
-        return true;
-    }
     let Ok(cfg) = xai_grok_shell::config::load_agent_config_disk_only() else {
         return false;
     };
@@ -123,9 +120,6 @@ Welcome to Prong! Before starting, configure an API endpoint (OpenAI Responses A
      model = \"my-model\"
      base_url = \"https://api.example.com/v1\"
      auth_provider = \"vault\"
-
-4) Quick start with xAI directly (no config.toml required)
-   export XAI_API_KEY=\"xai-...\" && prong
 
 Session modes: default `prong` (~/.prong/sessions/, FreeHand loop + 17 local tools + Auto-review), `--grok` (~/.grok/sessions/), or `--freehand` (~/.freehand/sessions/).";
 

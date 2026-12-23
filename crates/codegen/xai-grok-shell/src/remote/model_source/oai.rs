@@ -103,14 +103,10 @@ impl ModelSource for OaiModelSource {
 }
 /// A grok login session token must not reach a custom models endpoint.
 fn list_fetch_api_key(auth: Option<&GrokAuth>) -> Result<String, BackendError> {
-    crate::agent::auth_method::read_xai_api_key_env()
-        .or_else(|_| {
-            external_provider_auth(auth)
-                .map(|provider| provider.key.clone())
-                .ok_or(std::env::VarError::NotPresent)
-        })
-        .map_err(|_| {
-            BackendError::Auth("No API key for custom models endpoint. Set XAI_API_KEY.".into())
+    external_provider_auth(auth)
+        .map(|provider| provider.key.clone())
+        .ok_or_else(|| {
+            BackendError::Auth("No API credential configured for models endpoint.".into())
         })
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -2,7 +2,6 @@
 
 use indexmap::IndexMap;
 
-use crate::agent::auth_method::read_xai_api_key_env;
 use crate::agent::config::{self, ModelEntry};
 use crate::remote::{ModelSource, active_model_source};
 use xai_grok_cloud_config::remote_settings::{CacheAuthMethod, ModelsCacheScope, scope_hash};
@@ -41,8 +40,6 @@ impl ModelFetchAuth {
             Self::Session
         } else if endpoints.deployment_key.is_some() {
             Self::Deployment
-        } else if crate::agent::auth_method::has_xai_api_key_env() {
-            Self::ApiKey
         } else {
             Self::Session
         }
@@ -71,32 +68,26 @@ pub(in crate::agent::remote_config) fn resolve_models_cache_scope(
         ModelFetchAuth::Session => auth
             .map(|a| xai_grok_cloud_config::settings_cache_identity(a, alpha))
             .unwrap_or_default(),
-        ModelFetchAuth::ApiKey => {
-            let key = read_xai_api_key_env().unwrap_or_default();
-            scope_hash(&["models-api-key", key.as_str(), alpha.unwrap_or("")])
-        }
+        ModelFetchAuth::ApiKey => scope_hash(&["models-api-key", "", alpha.unwrap_or("")]),
         ModelFetchAuth::Deployment => scope_hash(&[
             "models-deployment",
             endpoints.deployment_key.as_deref().unwrap_or(""),
             alpha.unwrap_or(""),
         ]),
-        // Custom endpoints authenticate with `XAI_API_KEY`, else an external provider token.
-        // Any other login identity never scopes this cache.
-        ModelFetchAuth::CustomEndpoint => {
-            match (read_xai_api_key_env(), external_provider_auth(auth)) {
-                (Err(_), Some(provider)) => scope_hash(&[
-                    "models-custom-endpoint-external",
-                    origin.as_str(),
-                    xai_grok_cloud_config::settings_cache_identity(provider, alpha).as_str(),
-                ]),
-                (key, _) => scope_hash(&[
-                    "models-custom-endpoint",
-                    origin.as_str(),
-                    key.unwrap_or_default().as_str(),
-                    alpha.unwrap_or(""),
-                ]),
-            }
-        }
+        // Custom endpoints authenticate with an external provider token when configured, else keyless.
+        ModelFetchAuth::CustomEndpoint => match external_provider_auth(auth) {
+            Some(provider) => scope_hash(&[
+                "models-custom-endpoint-external",
+                origin.as_str(),
+                xai_grok_cloud_config::settings_cache_identity(provider, alpha).as_str(),
+            ]),
+            None => scope_hash(&[
+                "models-custom-endpoint",
+                origin.as_str(),
+                "",
+                alpha.unwrap_or(""),
+            ]),
+        },
     };
     ModelsCacheScope {
         auth_method: fetch_auth.cache_auth_method(),

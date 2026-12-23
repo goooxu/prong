@@ -25,7 +25,7 @@ pub enum Command {
     name = "prong",
     version = xai_grok_version::full_version(),
     about = "Prong — lightweight pure-local AI coding agent",
-    after_help = "Configuration:\n  Run `prong --setup` for ~/.prong/config.toml API endpoint examples\n  (env_key, keyless base_url, [auth_provider.*], XAI_API_KEY).",
+    after_help = "Configuration:\n  Run `prong --setup` for ~/.prong/config.toml API endpoint examples\n  (env_key, keyless base_url, [endpoints] models_base_url, [auth_provider.*]).",
     disable_version_flag = true,
     disable_help_subcommand = true,
     next_display_order = None,
