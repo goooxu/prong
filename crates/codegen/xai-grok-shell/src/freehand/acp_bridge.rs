@@ -337,6 +337,7 @@ fn default_freehand_effort_options() -> Vec<xai_grok_sampling_types::ReasoningEf
         (ReasoningEffort::Medium, "Medium"),
         (ReasoningEffort::High, "High"),
         (ReasoningEffort::Xhigh, "Extra High"),
+        (ReasoningEffort::Max, "Max"),
     ]
     .into_iter()
     .map(|(value, label)| ReasoningEffortOption {

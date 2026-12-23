@@ -7,6 +7,7 @@ use crate::slash::command::ArgItem;
 /// Effort levels in the built-in fallback menu (strongest first).
 /// `none`/`minimal` are still accepted by `ReasoningEffort::from_str` for power users.
 pub(crate) const EFFORT_LEVELS: &[ReasoningEffort] = &[
+    ReasoningEffort::Max,
     ReasoningEffort::Xhigh,
     ReasoningEffort::High,
     ReasoningEffort::Medium,
