@@ -625,6 +625,13 @@ impl SessionEventBlock {
             .is_some_and(|s| !s.trim().is_empty())
     }
 
+    /// True for an empty `SessionEvent::Recap` placeholder waiting for the async recap result.
+    pub fn is_loading_recap(&self) -> bool {
+        self.event
+            .recap_summary()
+            .is_some_and(|s| s.trim().is_empty())
+    }
+
     /// Render a recap event in the tool-call visual style. While the recap is still being generated the entry is
     /// `is_running`, so only the header is shown. [`BlockLine::separator`] / [`Selectable::None`] keep drag-highlight
     /// and copy on the summary body, never the chrome label.
@@ -682,8 +689,6 @@ impl SessionEventBlock {
             }
             DisplayMode::Truncated | DisplayMode::Expanded => {
                 let mut lines: Vec<BlockLine> = vec![header_line()];
-                // Blank gap under the header is decoration, not copyable text.
-                lines.push(BlockLine::separator(Line::from("")));
 
                 let styled_lines = summary
                     .split('\n')
