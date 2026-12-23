@@ -386,11 +386,6 @@ pub(crate) fn default_palette_entries(
             command: PaletteCommand::SectionHeader("Session".into()),
         },
         PaletteEntry {
-            label: "New Session".into(),
-            shortcut: "Ctrl+N".into(),
-            command: PaletteCommand::NewSession,
-        },
-        PaletteEntry {
             label: "Fork Session".into(),
             shortcut: "/fork".into(),
             command: PaletteCommand::SlashCommand("/fork".into()),
@@ -419,11 +414,6 @@ pub(crate) fn default_palette_entries(
             label: "Copy Last Reply".into(),
             shortcut: "/copy".into(),
             command: PaletteCommand::SlashCommand("/copy".into()),
-        },
-        PaletteEntry {
-            label: "Delete This Session".into(),
-            shortcut: "/delete".into(),
-            command: PaletteCommand::SlashCommand("/delete".into()),
         },
         PaletteEntry {
             label: "Context".into(),
