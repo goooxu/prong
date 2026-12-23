@@ -622,7 +622,7 @@ fn render_config_status_line(
         );
     }
 }
-/// Idle status line: renders a mode-colored `● prong` / `● grok` / `● freehand` badge + `/help` hint (no divider rule).
+/// Idle status line: renders a mode-colored `✦ prong` / `✦ grok` / `✦ freehand` badge + `/help` hint (no divider rule).
 fn render_idle_hint(buf: &mut Buffer, area: Rect, theme: &Theme) {
     let base = theme.dim().bg(Color::Reset);
     buf.set_style(area, base);
@@ -635,7 +635,7 @@ fn render_idle_hint(buf: &mut Buffer, area: Rect, theme: &Theme) {
     let sep_style = theme.dim().bg(Color::Reset);
     let help_style = theme.muted().bg(Color::Reset);
     let spans = [
-        Span::styled(format!("\u{25cf} {mode}"), badge_style),
+        Span::styled(format!("\u{2726} {mode}"), badge_style),
         Span::styled("  \u{00b7}  ", sep_style),
         Span::styled("/help", help_style),
     ];
