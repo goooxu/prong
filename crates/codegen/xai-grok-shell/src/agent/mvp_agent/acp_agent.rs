@@ -635,7 +635,9 @@ impl acp::Agent for MvpAgent {
                     // Resolved session-recap state (remote settings / config / env; default ON)
                     // The client gates BOTH its automatic away-recap poll and the manual `/recap` on this
                     // A disabled feature produces zero `x.ai/recap` traffic
-                    "sessionRecap": self.cfg.borrow().is_session_recap_enabled(),
+                    "sessionRecap": self.active_session_mode()
+                        != crate::freehand::SessionMode::Freehand
+                        && self.cfg.borrow().is_session_recap_enabled(),
                     "feedbackTraceOffer": self.feedback_trace_offer(),
                     "voiceMode": self.cfg.borrow().is_voice_mode_enabled(),
                 })
