@@ -147,7 +147,7 @@ fn prefers_static_api_key(am: &AuthManager) -> bool {
     )
 }
 
-/// Precedence: env, then process model key, then disk. Off under kill-switch / oidc pin.
+/// Precedence: process model key, then disk. Off under kill-switch / oidc pin.
 pub(crate) fn resolve_static_api_key(am: &AuthManager) -> Option<String> {
     if am.grok_com_config().api_key_auth_disabled() {
         return None;
@@ -158,8 +158,7 @@ pub(crate) fn resolve_static_api_key(am: &AuthManager) -> Option<String> {
     ) {
         return None;
     }
-    non_empty_key(crate::auth_method::read_xai_api_key_env().ok())
-        .or_else(|| am.process_static_api_key())
+    am.process_static_api_key()
         .or_else(|| am.cached_disk_api_key())
 }
 

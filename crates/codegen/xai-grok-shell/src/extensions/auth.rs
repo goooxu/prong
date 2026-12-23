@@ -91,7 +91,7 @@ async fn handle_get_bearer_token(agent: &MvpAgent) -> ExtResult {
 }
 
 fn handle_get_api_key() -> ExtResult {
-    let key = crate::agent::auth_method::read_xai_api_key_env().ok();
+    let key = xai_grok_login::read_api_key(&crate::util::grok_home::grok_home());
     ExtMethodResult::success(serde_json::json!({ "key": key }))
         .to_ext_response()
         .map_err(|e| acp::Error::internal_error().data(e.to_string()))
@@ -105,12 +105,10 @@ fn handle_set_api_key(args: &acp::ExtRequest) -> ExtResult {
         Some(k) if !k.is_empty() => {
             xai_grok_login::store_api_key(&grok_home, k)
                 .map_err(|e| acp::Error::internal_error().data(e.to_string()))?;
-            xai_grok_login::auth_method::set_runtime_xai_api_key(k);
         }
         _ => {
             xai_grok_login::clear_api_key(&grok_home)
                 .map_err(|e| acp::Error::internal_error().data(e.to_string()))?;
-            xai_grok_login::auth_method::clear_runtime_xai_api_key();
         }
     }
     ExtMethodResult::success(serde_json::json!({ "ok": true }))

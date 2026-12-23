@@ -16,11 +16,9 @@ use crate::error::VoiceError;
 /// Why there is no bearer for `wss://api.x.ai/v1/stt`; neither variant is a cue to try another credential.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum VoiceAuthError {
-    #[error(
-        "voice needs an xAI credential for this account: sign in with an xAI login or set XAI_API_KEY"
-    )]
+    #[error("voice needs a configured API credential in ~/.prong/config.toml")]
     ForeignSession,
-    #[error("not signed in — run `grok login`, set XAI_API_KEY, or set a model api_key/env_key")]
+    #[error("not signed in — configure a model api_key/env_key in ~/.prong/config.toml")]
     NotSignedIn,
 }
 

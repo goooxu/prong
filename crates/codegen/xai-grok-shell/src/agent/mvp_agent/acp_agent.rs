@@ -338,20 +338,6 @@ impl acp::Agent for MvpAgent {
             }),
             ),
         );
-        if !self.cfg.borrow().grok_com_config.api_key_auth_disabled()
-            && auth_method::read_xai_api_key_env().is_err()
-            && let Some(api_key) = xai_grok_login::read_api_key(
-                &crate::util::grok_home::grok_home(),
-            )
-        {
-            xai_grok_login::auth_method::set_runtime_xai_api_key(&api_key);
-            tracing::info!("auth: loaded API key from auth.json (xai::api_key scope)");
-            xai_grok_telemetry::unified_log::info(
-                "auth: loaded API key from auth.json (xai::api_key scope)",
-                None,
-                None,
-            );
-        }
         let disable_api_key_auth = self
             .cfg
             .borrow()
@@ -375,26 +361,7 @@ impl acp::Agent for MvpAgent {
             }
         }
         let preferred_method_early = self.cfg.borrow().grok_com_config.preferred_method;
-        let xai_api_base_url = self.cfg.borrow().endpoints.xai_api_base_url.clone();
-        let has_byok = self
-            .models_manager
-            .models()
-            .values()
-            .any(crate::agent::config::ModelEntry::has_own_credentials);
-        let first_party_env_ok = if xai_grok_login::should_probe_first_party_env_key(
-            disable_api_key_auth,
-            has_byok,
-            auth_method::has_xai_api_key_env(),
-            preferred_method_early.is_some(),
-        ) {
-            xai_grok_login::first_party_env_key_allows_advertise(
-                    &xai_api_base_url,
-                    xai_grok_login::DEFAULT_PROBE_TIMEOUT,
-                )
-                .await
-        } else {
-            true
-        };
+        let first_party_env_ok = false;
         self.auth_manager.set_first_party_env_api_key_ok(first_party_env_ok);
         let has_external_api_key = auth_method::should_advertise_xai_api_key_with_env_ok(
             disable_api_key_auth,
@@ -687,36 +654,21 @@ impl acp::Agent for MvpAgent {
                             .data("API-key auth is disabled by your administrator."),
                     );
                 }
-                let mut sampling_config = self.sampling_config.borrow_mut();
-                if sampling_config.api_key.is_none() {
-                    if let Ok(api_key) = auth_method::read_xai_api_key_env() {
-                        sampling_config.api_key = Some(api_key.clone());
-                        if let Err(e) = xai_grok_login::store_api_key(
-                            &crate::util::grok_home::grok_home(),
-                            &api_key,
-                        ) {
-                            tracing::warn!("failed to persist API key to auth.json: {e}");
-                            xai_grok_telemetry::unified_log::warn(
-                                "failed to persist API key to auth.json",
-                                None,
-                                Some(serde_json::json!({ "error" : e.to_string() })),
-                            );
-                        }
-                    } else if !self
+                let sampling_config = self.sampling_config.borrow();
+                if sampling_config.api_key.is_none()
+                    && !self
                         .models_manager
                         .models()
                         .values()
                         .any(|m| m.has_own_credentials() || m.is_custom_endpoint())
-                    {
-                        emit_login_span(false, "api_key", None, Some("no_credentials"));
-                        return Err(
-                            acp::Error::auth_required()
-                                .data(
-                                    "Set XAI_API_KEY or add api_key/env_key to config.toml.",
-                                ),
-                        );
-                    }
+                    && !self.cfg.borrow().endpoints.has_custom_endpoint()
+                {
+                    emit_login_span(false, "api_key", None, Some("no_credentials"));
+                    return Err(acp::Error::auth_required().data(
+                        "Configure an API endpoint in ~/.prong/config.toml (run `prong --setup`).",
+                    ));
                 }
+                drop(sampling_config);
                 self.set_auth_method(arguments.method_id.clone());
                 self.sync_process_static_api_key(None);
                 self.ensure_telemetry_client();

@@ -193,7 +193,7 @@ impl FreehandEndpointConfig {
             return Some(val);
         }
         if self.auth_provider.is_none() && !self.is_custom_endpoint() {
-            for candidate in ["XAI_API_KEY", "OPENAI_API_KEY"] {
+            for candidate in ["OPENAI_API_KEY"] {
                 if let Ok(val) = std::env::var(candidate)
                     && !val.trim().is_empty()
                 {

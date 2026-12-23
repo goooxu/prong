@@ -3567,7 +3567,6 @@ pub(crate) fn execute(
         }
         Effect::ShowSessionInfo { agent_id, session_id, show_resolved_model, nonce } => {
             let is_api_key_auth = session_flags.is_api_key_auth;
-            let api_key_env_set = xai_grok_shell::agent::auth_method::has_xai_api_key_env();
             let tx = acp_tx.clone();
             tasks
                 .spawn(async move {
@@ -3580,7 +3579,7 @@ pub(crate) fn execute(
                                 title.as_deref(),
                                 show_resolved_model,
                                 is_api_key_auth,
-                                api_key_env_set,
+                                false,
                             );
                             let fields = session_info_fields(
                                 &info,
@@ -5345,18 +5344,11 @@ fn format_session_info(
 /// Auth section for `/session-info`: active login method.
 ///
 /// This reflects the process login / ACP auth method, not per-model sampling credentials (a model `api_key`/`env_key` can still own the turn).
-fn format_auth_lines(is_api_key_auth: bool, api_key_env_set: bool) -> String {
+fn format_auth_lines(is_api_key_auth: bool, _api_key_env_set: bool) -> String {
     if is_api_key_auth {
-        let method = if api_key_env_set {
-            "  Auth method: API key (XAI_API_KEY)\n"
-        } else {
-            "  Auth method: API key\n"
-        };
-        return format!(
-            "{method}  Run `grok login` to use your SuperGrok subscription instead.\n"
-        );
+        return String::from("  Auth method: Configured endpoint (~/.prong/config.toml)\n");
     }
-    String::from("  Auth method: OAuth\n")
+    String::from("  Auth method: Session\n")
 }
 /// Session replay then restyles the echo exactly like the composer highlighted it at submit time.
 /// This producer never combines them with a `displayText` override, and the tracker ignores them when one is present.

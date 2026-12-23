@@ -15,29 +15,19 @@ pub(crate) fn new_shared_auth_method_id(initial: Option<acp::AuthMethodId>) -> S
     ))
 }
 
-// The first-party env-key primitives live in the low `xai-grok-login` crate
-// (auth needs them without pulling in shell's `ModelEntry`); re-exported here so
-// `crate::agent::auth_method::{XAI_API_KEY_ENV_VAR, ..}` call sites keep resolving.
-pub use xai_grok_login::auth_method::{
-    LEGACY_XAI_API_KEY_ENV_VAR, XAI_API_KEY_ENV_VAR, has_xai_api_key_env, read_xai_api_key_env,
-};
-
 /// Whether `xai.api_key` should be advertised (and pushed FIRST) when building the `auth_methods` list at `initialize()` time.
-/// Regression: `xai.api_key` must stay first when only per-model credentials exist (no global `XAI_API_KEY`).
-/// Deferring it made BYOK users hit the login screen because the pager uses `auth_methods.first()` for startup metadata. Both inputs can change between calls, so the result is not cached. When true the method is never advertised, regardless of available credentials, so `XAI_API_KEY` can't bypass a deployment's forced IdP login. Presence-only for the first-party env key (treats it as usable).
 pub(crate) fn should_advertise_xai_api_key<'a, I>(disable_api_key_auth: bool, models: I) -> bool
 where
     I: IntoIterator<Item = &'a ModelEntry>,
 {
-    should_advertise_xai_api_key_with_env_ok(disable_api_key_auth, models, true)
+    should_advertise_xai_api_key_with_env_ok(disable_api_key_auth, models, false)
 }
 
-/// Single advertise policy for `xai.api_key`: the kill switch, BYOK, and the first-party env key.
-/// The env key is gated by `first_party_env_ok` (probe result, or `true` for presence-only); BYOK still advertises without a probe.
+/// Advertise policy for configured API-key / custom-endpoint models in `~/.prong/config.toml`.
 pub(crate) fn should_advertise_xai_api_key_with_env_ok<'a, I>(
     disable_api_key_auth: bool,
     models: I,
-    first_party_env_ok: bool,
+    _first_party_env_ok: bool,
 ) -> bool
 where
     I: IntoIterator<Item = &'a ModelEntry>,
@@ -45,10 +35,9 @@ where
     if disable_api_key_auth {
         return false;
     }
-    let has_byok = models
+    models
         .into_iter()
-        .any(|m| m.has_own_credentials() || m.is_custom_endpoint());
-    has_byok || (has_xai_api_key_env() && first_party_env_ok)
+        .any(|m| m.has_own_credentials() || m.is_custom_endpoint())
 }
 
 /// Inputs to [`build_auth_methods`]. The caller (`MvpAgent::initialize()`) computes the booleans. They depend on async side effects (token refresh) and shared mutable state (`AuthManager`).
@@ -295,7 +284,8 @@ pub(crate) fn session_token_auth_gate(
 pub const AUTH_ERROR_SESSION_EXPIRED: &str =
     "Session expired. Run `grok login` to re-authenticate.";
 
-pub const AUTH_ERROR_API_KEY: &str = "Authentication failed. Run `grok login`, set XAI_API_KEY, or add api_key to ~/.grok/config.toml.";
+pub const AUTH_ERROR_API_KEY: &str =
+    "Authentication failed. Configure an API endpoint in ~/.prong/config.toml (run `prong --setup`).";
 
 /// Next ACP method id when `cached_token` cannot proceed (missing / expired / legacy WebLogin), or `None` when fallthrough is forbidden.
 /// Unpinned: prefer non-interactive `xai.api_key` when advertiseable, else interactive `grok.com`. Pinned `oidc`: **no** fallthrough to api_key; return `None` so the caller fails auth.
@@ -315,11 +305,11 @@ pub(crate) fn method_id_after_cached_token_unavailable(
 }
 
 /// Error when `preferred_method=api_key` but no key/BYOK credentials exist.
-pub const PREFERRED_API_KEY_UNAVAILABLE: &str = "preferred_method=api_key but no API key is configured (set XAI_API_KEY or model api_key/env_key in config.toml).";
+pub const PREFERRED_API_KEY_UNAVAILABLE: &str = "preferred_method=api_key but no model api_key/env_key is configured in ~/.prong/config.toml.";
 
 /// Error when `preferred_method=oidc` but the session path cannot proceed.
 pub const PREFERRED_OIDC_UNAVAILABLE: &str =
-    "preferred_method=oidc but no session is available. Run `grok login` to authenticate.";
+    "preferred_method=oidc is unsupported in Prong. Configure ~/.prong/config.toml (`prong --setup`).";
 
 pub const XAI_API_KEY_METHOD_ID: &str = "xai.api_key";
 pub(crate) fn xai_api_key_auth_method() -> acp::AuthMethod {
@@ -328,9 +318,10 @@ pub(crate) fn xai_api_key_auth_method() -> acp::AuthMethod {
             acp::AuthMethodId::new(XAI_API_KEY_METHOD_ID),
             "xai.api_key".to_string(),
         )
-        .description(Some(format!(
-            "{XAI_API_KEY_ENV_VAR} or api_key/env_key in config.toml"
-        ))),
+        .description(Some(
+            "Configured api_key, env_key, auth_provider, or keyless base_url in ~/.prong/config.toml"
+                .to_string(),
+        )),
     )
 }
 

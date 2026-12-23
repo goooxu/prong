@@ -7,7 +7,7 @@ use crate::model::GrokAuth;
 
 #[derive(Debug, thiserror::Error)]
 pub enum DeviceCodeError {
-    #[error("Device-code login is disabled in this API-key-only build. Set XAI_API_KEY instead.")]
+    #[error("Device-code login is disabled in Prong. Configure an API endpoint in ~/.prong/config.toml (`prong --setup`).")]
     NotEnabled,
 }
 
@@ -43,7 +43,7 @@ pub async fn complete_device_code_login(
     _device_code: &DeviceCode,
     _auth_manager: &Arc<AuthManager>,
 ) -> anyhow::Result<GrokAuth> {
-    anyhow::bail!("Device-code login is disabled in this API-key-only build. Set XAI_API_KEY instead.")
+    anyhow::bail!("Device-code login is disabled in Prong. Configure an API endpoint in ~/.prong/config.toml (`prong --setup`).")
 }
 
 pub async fn run_device_code_login_channels(
@@ -53,5 +53,5 @@ pub async fn run_device_code_login_channels(
     _auth_manager: &Arc<AuthManager>,
     _channels: &mut Option<AuthChannels>,
 ) -> anyhow::Result<(GrokAuth, bool)> {
-    anyhow::bail!("Device-code login is disabled in this API-key-only build. Set XAI_API_KEY instead.")
+    anyhow::bail!("Device-code login is disabled in Prong. Configure an API endpoint in ~/.prong/config.toml (`prong --setup`).")
 }
