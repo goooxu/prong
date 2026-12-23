@@ -624,8 +624,9 @@ fn render_config_status_line(
 }
 /// Idle status line: renders a mode-colored `✦ prong` / `✦ grok` / `✦ freehand` badge + `/help` hint (no divider rule).
 fn render_idle_hint(buf: &mut Buffer, area: Rect, theme: &Theme) {
-    let base = theme.dim().bg(Color::Reset);
-    buf.set_style(area, base);
+    // Do NOT pre-fill `area` with `theme.dim()`: `Buffer::set_span` merges modifiers
+    // onto existing cells, so a dim base would leave `Modifier::DIM` stuck on the bright badge.
+    buf.set_style(area, Style::default().bg(Color::Reset));
     let mode = xai_grok_pager::minimal_api::active_session_mode_label();
     let accent = xai_grok_pager::minimal_api::brand_accent_color();
     let badge_style = Style::default()
