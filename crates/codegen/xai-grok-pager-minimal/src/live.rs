@@ -622,16 +622,33 @@ fn render_config_status_line(
         );
     }
 }
-/// Idle status line: shows `prong · /help` in default mode, `freehand · /help` in FreeHand mode, `grok · /help` in Grok mode.
+/// Idle status line: renders a mode-colored `● prong` / `● grok` / `● freehand` badge + `/help` hint (no divider rule).
 fn render_idle_hint(buf: &mut Buffer, area: Rect, theme: &Theme) {
-    let style = theme.dim().bg(Color::Reset);
-    buf.set_style(area, style);
-    let hint = match xai_grok_pager::minimal_api::active_session_mode_label() {
-        "freehand" => "freehand \u{00b7} /help",
-        "grok" => "grok \u{00b7} /help",
-        _ => "prong \u{00b7} /help",
-    };
-    buf.set_span(area.x, area.y, &Span::styled(hint, style), area.width);
+    let base = theme.dim().bg(Color::Reset);
+    buf.set_style(area, base);
+    let mode = xai_grok_pager::minimal_api::active_session_mode_label();
+    let accent = xai_grok_pager::minimal_api::brand_accent_color();
+    let badge_style = Style::default()
+        .fg(accent)
+        .bg(Color::Reset)
+        .add_modifier(ratatui::style::Modifier::BOLD);
+    let sep_style = theme.dim().bg(Color::Reset);
+    let help_style = theme.muted().bg(Color::Reset);
+    let spans = [
+        Span::styled(format!("\u{25cf} {mode}"), badge_style),
+        Span::styled("  \u{00b7}  ", sep_style),
+        Span::styled("/help", help_style),
+    ];
+    let mut x = area.x;
+    let right = area.x.saturating_add(area.width);
+    for span in &spans {
+        if x >= right {
+            break;
+        }
+        let avail = right - x;
+        let (next_x, _) = buf.set_span(x, area.y, span, avail);
+        x = next_x;
+    }
 }
 /// Without it the folded conversation has no visible way back to the full view. The mode flag keeps its accent
 /// color so the Shift+Tab cycle, otherwise invisible in minimal mode, stays visible. Drawn only when no
