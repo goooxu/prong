@@ -367,7 +367,7 @@ impl acp::Agent for MvpAgent {
             disable_api_key_auth,
             self.models_manager.models().values(),
             first_party_env_ok,
-        );
+        ) || (!disable_api_key_auth && self.cfg.borrow().endpoints.has_custom_endpoint());
         let init_token_state = self.auth_manager.cached_token_state();
         let init_has_current = matches!(init_token_state, CachedTokenState::Valid(_));
         let init_is_expired = matches!(init_token_state, CachedTokenState::Expired);
