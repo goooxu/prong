@@ -97,7 +97,6 @@ impl ViewSurface {
                 id,
                 ActionId::ModelPicker
                     | ActionId::CommandPalette
-                    | ActionId::OpenSessions
                     | ActionId::OpenSettings
                     | ActionId::OpenExtensions
                     | ActionId::SendToBackground
