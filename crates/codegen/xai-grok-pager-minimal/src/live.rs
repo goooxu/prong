@@ -637,7 +637,7 @@ fn render_idle_hint(buf: &mut Buffer, area: Rect, theme: &Theme) {
     let help_style = theme.muted().bg(Color::Reset);
     let spans = [
         Span::styled(format!("\u{2726} {mode}"), badge_style),
-        Span::styled("  \u{00b7}  ", sep_style),
+        Span::styled(" \u{00b7} ", sep_style),
         Span::styled("/help", help_style),
     ];
     let mut x = area.x;
