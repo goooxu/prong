@@ -48,6 +48,9 @@ fn has_configured_credentials_fast() -> bool {
     if cfg.grok_com_config.api_key_auth_disabled() {
         return false;
     }
+    if cfg.endpoints.has_custom_endpoint() {
+        return true;
+    }
     cfg.config_models.values().any(|m| {
         let has_inline = m.api_key.as_deref().is_some_and(|k| !k.trim().is_empty());
         let has_env = m.env_key.as_ref().is_some_and(|ek| {
@@ -84,7 +87,22 @@ Welcome to Prong! Before starting, configure an API endpoint (OpenAI Responses A
    Then export OPENAI_API_KEY=\"sk-...\" and run `prong`.
 
 2) Keyless local / self-hosted endpoint (vLLM, SGLang, Ollama, internal server)
-   Omit `env_key` in ~/.prong/config.toml:
+   a) Multi-model auto-discovery via GET /v1/models (Recommended when one URL serves multiple models):
+
+     [endpoints]
+     models_base_url = \"http://127.0.0.1:8000/v1\"
+
+     # Optional: pin a default model ID from GET /v1/models (otherwise picks the first model)
+     # [models]
+     # default = \"org/my-local-model\"
+     #
+     # Optional: override reasoning effort levels per model (default menu: low, medium, high, xhigh, max;
+     # allowed values: none, minimal, low, medium, high, xhigh, max; set supports_reasoning_effort = false to disable):
+     # [model.\"org/my-local-model\"]
+     # reasoning_efforts = [\"low\", \"medium\", \"high\", \"max\"]
+     # reasoning_effort = \"high\"
+
+   b) Single explicit model entry (omit `env_key` for keyless endpoints):
 
      [models]
      default = \"local\"

@@ -19,7 +19,9 @@ use crate::freehand::store::{
     fork_session_with_options_in, generate_session_id, list_sessions_for_mode, read_messages,
     read_transcript_items, set_title, validate_session_id,
 };
-use crate::freehand::{SessionMode, flat_sessions_root_for, resolve_endpoint_config};
+use crate::freehand::{
+    SessionMode, flat_sessions_root_for, resolve_endpoint_config_with_catalog,
+};
 use crate::session::fork::{ForkSessionRequest, ForkSessionResponse};
 use crate::session::{
     CompactConversationRequest, CompactConversationResponse, ContextInfo, ExtMethodResult,
@@ -321,10 +323,11 @@ fn resolve_agent_endpoint(
     effort_override: Option<&str>,
 ) -> crate::freehand::FreehandEndpointConfig {
     let cfg = agent.cfg.borrow();
+    let catalog = agent.models_manager.models();
     let eff_str = effort_override
         .map(str::to_owned)
         .or_else(|| cfg.reasoning_effort_override.map(|e| e.to_string()));
-    resolve_endpoint_config(&cfg, model_override, eff_str.as_deref())
+    resolve_endpoint_config_with_catalog(&cfg, &catalog, model_override, eff_str.as_deref())
 }
 
 fn default_freehand_effort_options() -> Vec<xai_grok_sampling_types::ReasoningEffortOption> {
@@ -334,6 +337,7 @@ fn default_freehand_effort_options() -> Vec<xai_grok_sampling_types::ReasoningEf
         (ReasoningEffort::Medium, "Medium"),
         (ReasoningEffort::High, "High"),
         (ReasoningEffort::Xhigh, "Extra High"),
+        (ReasoningEffort::Max, "Max"),
     ]
     .into_iter()
     .map(|(value, label)| ReasoningEffortOption {

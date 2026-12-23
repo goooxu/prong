@@ -615,6 +615,7 @@ pub(crate) fn parse_remote_model_value(
     let base_url = get_string(obj, "baseUrl")
         .or_else(|| get_string(obj, "base_url"))
         .unwrap_or_else(|| default_base_url.to_owned());
+    let is_custom_endpoint = !base_url.contains("api.x.ai") && !base_url.contains("grok.com");
     let name = get_string(obj, "name").or_else(|| Some(model.clone()));
     let listed: Vec<std::num::NonZeroU64> = get_u64_array(obj, "contextWindows")
         .or_else(|| get_u64_array(obj, "context_windows"))
@@ -738,7 +739,7 @@ pub(crate) fn parse_remote_model_value(
             .or_else(|| obj.get("supports_reasoning_effort"))
             .or_else(|| meta.and_then(|m| m.get("supportsReasoningEffort")))
             .and_then(|v| v.as_bool())
-            .unwrap_or(false),
+            .unwrap_or(is_custom_endpoint),
         reasoning_efforts,
         reasoning_effort_server_default,
         // Each entry is read on its own so one bad entry costs only its effort, never the whole list.

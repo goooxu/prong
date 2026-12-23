@@ -18,10 +18,9 @@ pub(crate) fn external_provider_auth(auth: Option<&GrokAuth>) -> Option<&GrokAut
 /// `remote_fetch = false` does not stop an external provider login from reading its own custom models endpoint.
 pub(crate) fn models_fetch_enabled(
     endpoints: &config::EndpointsConfig,
-    auth: Option<&GrokAuth>,
+    _auth: Option<&GrokAuth>,
 ) -> bool {
-    (endpoints.has_custom_endpoint() && external_provider_auth(auth).is_some())
-        || crate::util::config::resolve_remote_fetch_enabled()
+    endpoints.has_custom_endpoint() || crate::util::config::resolve_remote_fetch_enabled()
 }
 
 /// Credential for `/v1/models` fetching.

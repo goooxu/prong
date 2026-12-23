@@ -49,6 +49,9 @@ impl AuthStatus {
                 return Self::CustomEndpoint(name);
             }
         }
+        if agent_config.endpoints.has_custom_endpoint() {
+            return Self::CustomEndpoint(agent_config.endpoints.resolve_inference_base_url());
+        }
         if agent_config.endpoints.deployment_key.is_some() {
             return Self::DeploymentKey;
         }
