@@ -1944,7 +1944,6 @@ fn resolve_action(action_id: Option<ActionId>) -> Option<InputOutcome> {
         ActionId::CancelTurn
         | ActionId::Quit
         | ActionId::ExitSession
-        | ActionId::NewSession
         | ActionId::NewSessionInWorktree
         | ActionId::CommandPalette
         | ActionId::ModelPicker => return None,
@@ -1965,7 +1964,6 @@ fn resolve_action(action_id: Option<ActionId>) -> Option<InputOutcome> {
         | ActionId::ToggleTasks
         | ActionId::EditPromptExternal
         | ActionId::ToggleQueue
-        | ActionId::OpenSessions
         | ActionId::OpenExtensions
         | ActionId::SendToBackground
         | ActionId::BashMode

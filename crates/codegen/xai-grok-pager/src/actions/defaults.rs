@@ -573,21 +573,6 @@ pub(super) fn default_actions(
             ),
         },
         ActionDef {
-            id: ActionId::OpenSessions,
-            label: "sessions",
-            description: "Open sessions",
-            default_key: key!('r', CONTROL),
-            alt_keys: vec![],
-            category: Category::Session,
-            context: When::AgentScreen,
-            hint_priority: None,
-            hint_key_display: None,
-            requires_confirmation: false,
-            long_help: Some(
-                "Opens the session browser to resume or switch between past conversations.\nSelect one to reattach to its full history. `/resume` does the same.\nSeparate from the Agent Dashboard (Ctrl+\\), which manages many live agents at once.",
-            ),
-        },
-        ActionDef {
             id: ActionId::OpenExtensions,
             label: "extensions",
             description: "Open extensions",
@@ -733,21 +718,6 @@ pub(super) fn default_actions(
             ),
         },
         // ── Agent ────────────────────────────────────────────────────
-        ActionDef {
-            id: ActionId::NewSession,
-            label: "new",
-            description: "New session",
-            default_key: key!('n', CONTROL),
-            alt_keys: vec![],
-            category: Category::Session,
-            context: When::Always,
-            hint_priority: None,
-            hint_key_display: None,
-            requires_confirmation: true,
-            long_help: Some(
-                "Starts a fresh session with empty scrollback and context.\nRequires confirmation: press it twice (the first press arms, the second starts)\nso you don't discard the current conversation by accident.",
-            ),
-        },
         ActionDef {
             id: ActionId::Quit,
             label: "quit",

@@ -93,7 +93,6 @@ pub enum ActionId {
     ToggleTodos,
     ToggleTasks,
     ToggleQueue,
-    OpenSessions,
     OpenExtensions,
     SendToBackground,
 
@@ -111,7 +110,6 @@ pub enum ActionId {
 
     // App
     Quit,
-    NewSession,
     NewSessionInWorktree,
     ExitSession,
     CommandPalette,

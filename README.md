@@ -87,7 +87,7 @@ env_key = "OPENAI_API_KEY"       # omit for keyless local/internal endpoints
 
 ## Session modes (`prong` default vs. `--grok` vs. `--freehand`)
 
-Plain `prong` launches the default **Prong mode** (`~/.prong/sessions/`). Pass `--grok` or `--freehand` (or set `PRONG_SESSION_MODE` / `[session] mode` in `~/.prong/config.toml`) to switch to upstream-compatible storage and behavior. All three modes share the same Minimal TUI, `/resume` picker (fuzzy search + `d` delete), `/fork`, `/rewind`, `/rename`, `/compact`, `/model`, `/effort`, and `~/.prong/config.toml`:
+Plain `prong` launches the default **Prong mode** (`~/.prong/sessions/`). Pass `--grok` or `--freehand` (or set `PRONG_SESSION_MODE` / `[session] mode` in `~/.prong/config.toml`) to switch to upstream-compatible storage and behavior. All three modes share the same Minimal TUI, `prong -r` session picker (fuzzy search + `d` delete), `/fork`, `/rewind`, `/rename`, `/compact`, `/model`, `/effort`, and `~/.prong/config.toml`:
 
 | Capability | Default `prong` mode | `--grok` mode | `--freehand` mode |
 |---|---|---|---|
@@ -111,7 +111,7 @@ prong -p "Summarize the repository structure"
 prong --freehand -p "List all Rust crates" --output-format json
 prong --grok -p "Run tests and fix failures" --output-format streaming-json
 
-# Resume or export sessions (bare `-r` opens `/resume` picker; delete with `d`)
+# Resume or export sessions (bare `-r` opens the interactive session picker; delete with `d`)
 prong -r                              # pick from current directory sessions
 prong -c                              # continue most recent session
 prong -r <session-id>                 # resume by ID, prefix, or title

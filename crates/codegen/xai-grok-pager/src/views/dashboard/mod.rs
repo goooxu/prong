@@ -88,6 +88,6 @@ pub fn dashboard_enabled() -> bool {
 
 /// `None` when it is off: the tip would name a refused command, so callers fall back to a plain
 /// session-id banner.
-pub(crate) fn session_switch_hint_command(minimal: bool) -> Option<&'static str> {
-    if minimal { Some("/resume") } else { None }
+pub(crate) fn session_switch_hint_command(_minimal: bool) -> Option<&'static str> {
+    None
 }

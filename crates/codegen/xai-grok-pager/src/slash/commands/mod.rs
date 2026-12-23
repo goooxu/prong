@@ -7,7 +7,6 @@ pub mod context;
 pub mod context_window;
 pub mod copy;
 pub mod debug;
-pub mod delete;
 pub mod doctor;
 pub mod edit_prompt;
 pub mod effort;
@@ -20,12 +19,10 @@ pub mod help;
 pub mod history;
 pub mod model;
 pub mod multiline;
-pub mod new;
 pub mod plugin;
 pub mod queue;
 pub mod recap;
 pub mod rename;
-pub mod resume;
 pub mod rewind;
 pub mod session_info;
 pub mod settings_cmd;
@@ -43,7 +40,6 @@ pub fn builtin_commands() -> Vec<Arc<dyn SlashCommand>> {
         // Core session & workspace commands.
         Arc::new(settings_cmd::SettingsCommand),
         Arc::new(btw::BtwCommand),
-        Arc::new(new::NewCommand),
         // Per turn.
         Arc::new(effort::EffortCommand),
         Arc::new(context_window::ContextWindowCommand),
@@ -51,7 +47,6 @@ pub fn builtin_commands() -> Vec<Arc<dyn SlashCommand>> {
         Arc::new(context::ContextCommand),
         Arc::new(compact::CompactCommand),
         Arc::new(fork::ForkCommand),
-        Arc::new(resume::ResumeCommand),
         // Steering the work in front of you.
         Arc::new(recap::RecapCommand),
         Arc::new(rewind::RewindCommand),
@@ -75,7 +70,6 @@ pub fn builtin_commands() -> Vec<Arc<dyn SlashCommand>> {
         // Navigation & maintenance.
         Arc::new(cd::CdCommand),
         Arc::new(doctor::DoctorCommand),
-        Arc::new(delete::DeleteCommand),
         Arc::new(help::HelpCommand),
         Arc::new(exit::ExitCommand),
         // Debug toggles: always registered, listed only on debug binaries.

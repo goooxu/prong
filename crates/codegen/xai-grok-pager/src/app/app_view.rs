@@ -2785,14 +2785,11 @@ impl AppView {
         }
         if matches!(
             outcome,
-            InputOutcome::Action(Action::NewSession | Action::NewWorktreeSession { .. })
+            InputOutcome::Action(Action::NewWorktreeSession { .. })
         ) && matches!(self.active_view, ActiveView::Agent(_))
             && let Some(key) = key_event
         {
             let (action, action_id) = match &outcome {
-                InputOutcome::Action(Action::NewSession) => {
-                    (Action::NewSession, ActionId::NewSession)
-                }
                 InputOutcome::Action(Action::NewWorktreeSession {
                     load_session_id,
                     label,
@@ -2880,7 +2877,6 @@ impl AppView {
         };
         let action = match action_id {
             ActionId::Quit => Action::Quit,
-            ActionId::NewSession => Action::NewSession,
             ActionId::NewSessionInWorktree => Action::NewWorktreeSession {
                 load_session_id: None,
                 label: None,
@@ -2889,19 +2885,8 @@ impl AppView {
             ActionId::OpenDashboard => Action::OpenDashboard,
             _ => return InputOutcome::Unchanged,
         };
-        if def.requires_confirmation
-            && !(action_id == ActionId::NewSession
-                && matches!(self.active_view, ActiveView::Welcome))
-        {
+        if def.requires_confirmation {
             let shortcut = KeyShortcut::from(*key);
-            let action = if action_id == ActionId::NewSession
-                && matches!(self.active_view, ActiveView::Agent(_))
-                && self.new_session_worktree_mode == WorktreeMode::Ask
-            {
-                Action::ChooseNewSessionMode
-            } else {
-                action
-            };
             self.pending_action = Some(PendingAction::new(action, shortcut, def.label));
             InputOutcome::Changed
         } else {
@@ -3578,9 +3563,6 @@ fn handle_welcome_input(ev: &Event, ctx: &mut WelcomeInputCtx<'_>) -> InputOutco
             }
             if key!('w', CONTROL).matches(key) && ctx.cwd_has_git_ancestor {
                 return InputOutcome::Action(Action::OpenNewWorktreeDialog);
-            }
-            if ctx.registry.matches_id(ActionId::OpenSessions, key) {
-                return InputOutcome::Action(Action::FetchSessionList);
             }
             if ctx.registry.matches_id(ActionId::CommandPalette, key)
                 && !crate::input::key::is_text_input_key(key)

@@ -1038,13 +1038,6 @@ impl AgentView {
         }
         if let Event::Key(key) = ev
             && key.kind != KeyEventKind::Release
-            && self.surface() == ViewSurface::Root
-            && registry.matches_id(ActionId::OpenSessions, key)
-        {
-            return self.open_session_picker();
-        }
-        if let Event::Key(key) = ev
-            && key.kind != KeyEventKind::Release
             && registry.matches_id(ActionId::ToggleQueue, key)
             && (self.queue.is_visible() || !self.visible_queue_is_empty())
         {
@@ -1284,7 +1277,6 @@ impl AgentView {
                 InputOutcome::Changed
             }
             ActionId::OpenSettings => InputOutcome::Action(Action::OpenSettings),
-            ActionId::OpenSessions => self.open_session_picker(),
             ActionId::ToggleMouseCapture => {
                 crate::unified_log::info(
                     "mouse_reporting_toggle.handle_agent_action",
