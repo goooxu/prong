@@ -268,14 +268,14 @@ impl FreehandEndpointConfig {
     }
 }
 
-/// Resolve model & endpoint settings for FreeHand mode from Prong's `AgentConfig`.
-pub fn resolve_endpoint_config(
+/// Resolve model & endpoint settings for flat-session modes (`prong` default and `--freehand`)
+/// using a pre-resolved model catalog (including dynamically fetched `/v1/models` entries).
+pub fn resolve_endpoint_config_with_catalog(
     agent_config: &AgentConfig,
+    catalog: &indexmap::IndexMap<String, ModelEntry>,
     cli_model: Option<&str>,
     cli_effort: Option<&str>,
 ) -> FreehandEndpointConfig {
-    let catalog = resolve_model_list(agent_config, None);
-
     let chosen_key = cli_model
         .map(str::to_owned)
         .or_else(|| agent_config.default_model_override.clone())
@@ -357,6 +357,16 @@ pub fn resolve_endpoint_config(
         extra_headers,
         extra: BTreeMap::new(),
     }
+}
+
+/// Resolve model & endpoint settings for FreeHand mode from Prong's `AgentConfig`.
+pub fn resolve_endpoint_config(
+    agent_config: &AgentConfig,
+    cli_model: Option<&str>,
+    cli_effort: Option<&str>,
+) -> FreehandEndpointConfig {
+    let catalog = resolve_model_list(agent_config, None);
+    resolve_endpoint_config_with_catalog(agent_config, &catalog, cli_model, cli_effort)
 }
 
 /// Resolve the Grok session home directory (compatible with upstream `xai-org/grok-build`):

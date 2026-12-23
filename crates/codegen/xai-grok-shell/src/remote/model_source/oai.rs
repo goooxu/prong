@@ -33,8 +33,20 @@ impl ModelSource for OaiModelSource {
         let mut request = client.get(&self.endpoint.url);
         match self.endpoint.auth {
             EndpointAuth::ApiKey => {
-                let api_key = list_fetch_api_key(auth)?;
-                request = request.header("Authorization", format!("Bearer {}", api_key));
+                match list_fetch_api_key(auth) {
+                    Ok(api_key) => {
+                        request = request.header("Authorization", format!("Bearer {}", api_key));
+                    }
+                    Err(_) if self.endpoint.is_custom_endpoint => {
+                        // Keyless local/internal OpenAI-compatible endpoints (vLLM, SGLang, Ollama)
+                        // serve GET /v1/models without an Authorization header.
+                        tracing::debug!(
+                            url = %self.endpoint.url,
+                            "Fetching models from custom endpoint without Authorization header (keyless)"
+                        );
+                    }
+                    Err(err) => return Err(err),
+                }
             }
             EndpointAuth::Session => {
                 let auth = auth
@@ -109,6 +121,7 @@ enum EndpointAuth {
 struct ListModelsEndpoint {
     url: String,
     auth: EndpointAuth,
+    is_custom_endpoint: bool,
 }
 impl ListModelsEndpoint {
     fn from_endpoints(endpoints: &EndpointsConfig, fetch_auth: ModelFetchAuth) -> Self {
@@ -116,16 +129,19 @@ impl ListModelsEndpoint {
             Self {
                 url: endpoints.resolve_models_list_url(),
                 auth: EndpointAuth::ApiKey,
+                is_custom_endpoint: true,
             }
         } else if fetch_auth == ModelFetchAuth::ApiKey {
             Self {
                 url: format!("{}/models", endpoints.xai_api_base_url),
                 auth: EndpointAuth::ApiKey,
+                is_custom_endpoint: false,
             }
         } else {
             Self {
                 url: endpoints.resolve_models_list_url(),
                 auth: EndpointAuth::Session,
+                is_custom_endpoint: false,
             }
         }
     }
