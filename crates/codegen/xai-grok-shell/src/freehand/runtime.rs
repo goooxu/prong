@@ -1490,16 +1490,38 @@ fn parse_responses_object(val: &Value) -> ApiResponse {
     }
 }
 
-/// Non-streaming OpenAI Responses API side-query used by Prong's Auto-review LLM permission classifier.
-/// Reuses the active [`FreehandEndpointConfig`] (supporting `env_key`, `[auth_provider.*]`, keyless custom
-/// `base_url`, low-effort classification matching `--grok`, and automatic fallback if the server rejects
-/// `text.format` structured output with HTTP 400 or 422).
+/// Per-session compatibility hints learned lazily by [`call_responses_classifier_query`]
+/// so unsupported parameters (`json_schema`, `reasoning.effort`, `stream`) are only probed once
+/// per `(base_url, model)` instead of wasting a round-trip on every tool review.
+#[derive(Debug, Clone)]
+pub struct ClassifierQueryHints {
+    pub json_schema_supported: bool,
+    pub reasoning_effort_supported: bool,
+    pub streaming_supported: bool,
+}
+
+impl Default for ClassifierQueryHints {
+    fn default() -> Self {
+        Self {
+            json_schema_supported: true,
+            reasoning_effort_supported: true,
+            streaming_supported: true,
+        }
+    }
+}
+
+/// OpenAI Responses API side-query used by Prong's Auto-review LLM permission classifier.
+/// Mirrors `--grok`'s `conversation_collect`: streams SSE (`stream: true`, `Accept: text/event-stream`)
+/// with a stable `prompt_cache_key` and `low` reasoning effort for sticky fast routing and KV-cache
+/// hits, while gracefully falling back and remembering endpoint compatibility hints on HTTP 400/422.
 pub async fn call_responses_classifier_query(
     http: &reqwest::Client,
     endpoint: &FreehandEndpointConfig,
     messages: &[xai_grok_workspace::permission::ClassifierMessage],
     json_schema: &Value,
     reasoning_effort: Option<&str>,
+    prompt_cache_key: Option<&str>,
+    hints: &mut ClassifierQueryHints,
 ) -> Result<String> {
     use xai_grok_workspace::permission::ClassifierMessageRole;
 
@@ -1516,14 +1538,17 @@ pub async fn call_responses_classifier_query(
 
     let mut active_bearer = endpoint.resolve_bearer_async().await?;
 
-    let send_once = |with_schema: bool, with_effort: bool, token: Option<&str>| {
+    let send_once = |with_schema: bool, with_effort: bool, want_stream: bool, token: Option<&str>| {
         let mut body = json!({
             "model": endpoint.model,
             "instructions": instructions,
             "input": input_items,
-            "stream": false,
+            "stream": want_stream,
             "store": false,
         });
+        if let Some(key) = prompt_cache_key.map(str::trim).filter(|s| !s.is_empty()) {
+            body["prompt_cache_key"] = json!(key);
+        }
         if with_effort
             && let Some(eff) = reasoning_effort.map(str::trim).filter(|s| !s.is_empty())
         {
@@ -1551,6 +1576,9 @@ pub async fn call_responses_classifier_query(
                 ),
             )
             .json(&body);
+        if want_stream {
+            req = req.header(reqwest::header::ACCEPT, "text/event-stream");
+        }
         if let Some(tok) = token {
             req = req.bearer_auth(tok);
         }
@@ -1560,28 +1588,105 @@ pub async fn call_responses_classifier_query(
         req
     };
 
-    let mut resp = send_once(true, true, active_bearer.as_deref()).send().await?;
+    let mut use_schema = hints.json_schema_supported;
+    let mut use_effort = hints.reasoning_effort_supported && reasoning_effort.is_some();
+    let mut use_stream = hints.streaming_supported;
+
+    let mut resp = send_once(use_schema, use_effort, use_stream, active_bearer.as_deref())
+        .send()
+        .await?;
     if resp.status().as_u16() == 401 && endpoint.auth_provider.is_some() {
         let rejected = active_bearer.as_deref().unwrap_or("");
         if let Some(fresh) = endpoint.recover_rejected_bearer(rejected).await {
             active_bearer = Some(fresh);
-            resp = send_once(true, true, active_bearer.as_deref()).send().await?;
+            resp = send_once(use_schema, use_effort, use_stream, active_bearer.as_deref())
+                .send()
+                .await?;
         }
     }
-    if matches!(resp.status().as_u16(), 400 | 422) {
-        // Some custom Responses backends reject `text.format` json_schema; retry without it
-        resp = send_once(false, true, active_bearer.as_deref()).send().await?;
+    if matches!(resp.status().as_u16(), 400 | 422) && use_schema {
+        // Backend rejected `text.format` json_schema; remember for the rest of this session
+        use_schema = false;
+        hints.json_schema_supported = false;
+        resp = send_once(use_schema, use_effort, use_stream, active_bearer.as_deref())
+            .send()
+            .await?;
     }
-    if matches!(resp.status().as_u16(), 400 | 422) && reasoning_effort.is_some() {
-        // Non-reasoning models may also reject `reasoning.effort`; retry bare
-        resp = send_once(false, false, active_bearer.as_deref()).send().await?;
+    if matches!(resp.status().as_u16(), 400 | 422) && use_effort {
+        // Non-reasoning model rejected `reasoning.effort`; remember for the rest of this session
+        use_effort = false;
+        hints.reasoning_effort_supported = false;
+        resp = send_once(use_schema, use_effort, use_stream, active_bearer.as_deref())
+            .send()
+            .await?;
+    }
+    if matches!(resp.status().as_u16(), 400 | 422) && use_stream {
+        // Backend rejected SSE streaming; fall back to non-streaming and remember
+        use_stream = false;
+        hints.streaming_supported = false;
+        resp = send_once(use_schema, use_effort, use_stream, active_bearer.as_deref())
+            .send()
+            .await?;
     }
 
     let status = resp.status();
-    let text = resp.text().await.unwrap_or_default();
     if !status.is_success() {
+        let text = resp.text().await.unwrap_or_default();
         bail!("classifier Responses API HTTP {}: {}", status.as_u16(), text);
     }
+
+    let content_type = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    if use_stream && content_type.contains("text/event-stream") {
+        let stream_start_ms = Utc::now().timestamp_millis();
+        let mut byte_stream = resp.bytes_stream();
+        let mut buf: Vec<u8> = Vec::new();
+        let mut streamed_text = String::new();
+        let mut fallback_items: Vec<Value> = Vec::new();
+        let mut completed_response: Option<Value> = None;
+        let mut noop = |_ev: FreehandEvent| {};
+        while let Some(chunk) = byte_stream.next().await {
+            let bytes = chunk.map_err(|e| anyhow::anyhow!("classifier SSE read failed: {e}"))?;
+            buf.extend_from_slice(&bytes);
+            while let Some(idx) = buf.iter().position(|&b| b == b'\n') {
+                let line_bytes: Vec<u8> = buf.drain(..=idx).collect();
+                process_sse_line(
+                    &line_bytes,
+                    stream_start_ms,
+                    &mut streamed_text,
+                    &mut fallback_items,
+                    &mut completed_response,
+                    &mut noop,
+                )
+                .map_err(ApiCallError::into_anyhow)?;
+            }
+        }
+        if !buf.is_empty() {
+            process_sse_line(
+                &buf,
+                stream_start_ms,
+                &mut streamed_text,
+                &mut fallback_items,
+                &mut completed_response,
+                &mut noop,
+            )
+            .map_err(ApiCallError::into_anyhow)?;
+        }
+        if let Some(final_obj) = completed_response {
+            let parsed = parse_responses_object(&final_obj);
+            if !parsed.assistant_text.is_empty() {
+                return Ok(parsed.assistant_text);
+            }
+        }
+        return Ok(streamed_text);
+    }
+
+    let text = resp.text().await.unwrap_or_default();
     let val: Value = serde_json::from_str(&text)
         .with_context(|| "classifier returned invalid JSON from Responses API")?;
     Ok(parse_responses_object(&val).assistant_text)

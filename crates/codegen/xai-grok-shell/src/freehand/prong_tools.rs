@@ -10,7 +10,9 @@
 //! - Interactive `ask_user_question` and `todo_write` ACP notifications
 
 use crate::freehand::FreehandEndpointConfig;
-use crate::freehand::runtime::{FreehandAgent, call_responses_classifier_query};
+use crate::freehand::runtime::{
+    ClassifierQueryHints, FreehandAgent, call_responses_classifier_query,
+};
 use crate::freehand::store::{create_session_for_mode_in, extract_item_text};
 use crate::freehand::{SessionMode, flat_sessions_root_for};
 use crate::session::acp_conversion::{acp_plan_update, acp_tool_update};
@@ -892,7 +894,7 @@ async fn spawn_prong_permissions(
 
     if !yolo_mode {
         permissions.set_auto_mode(true);
-        wire_responses_auto_classifier(&permissions, endpoint);
+        wire_responses_auto_classifier(session_id, &permissions, endpoint);
     }
 
     permissions
@@ -900,6 +902,7 @@ async fn spawn_prong_permissions(
 
 /// Wire Grok's Auto-review LLM classifier onto the active OpenAI Responses API endpoint.
 fn wire_responses_auto_classifier(
+    session_id: &acp::SessionId,
     permissions: &PermissionHandle,
     endpoint: Arc<RwLock<FreehandEndpointConfig>>,
 ) {
@@ -909,6 +912,7 @@ fn wire_responses_auto_classifier(
     let classifier_effort_str: Option<String> =
         classifier_effort.map(|e| <&'static str>::from(e).to_string());
     let classify_timeout = crate::util::config::auto_mode_classify_timeout(&auto_cfg);
+    let cache_key = format!("prong-classifier-{}", session_id.0);
 
     let (tx, mut rx) = mpsc::unbounded_channel::<(
         Vec<ClassifierMessage>,
@@ -931,14 +935,23 @@ fn wire_responses_auto_classifier(
 
     tokio::task::spawn_local(async move {
         let json_schema = xai_grok_workspace::permission::classifier_output_json_schema();
+        let mut hints = ClassifierQueryHints::default();
+        let mut hints_target: Option<(String, String)> = None;
         while let Some((messages, respond_to)) = rx.recv().await {
             let ep = endpoint.read().await.clone();
+            let target = (ep.base_url.clone(), ep.model.clone());
+            if hints_target.as_ref() != Some(&target) {
+                hints = ClassifierQueryHints::default();
+                hints_target = Some(target);
+            }
             let fut = call_responses_classifier_query(
                 &http,
                 &ep,
                 &messages,
                 &json_schema,
                 classifier_effort_str.as_deref(),
+                Some(cache_key.as_str()),
+                &mut hints,
             );
             let res = match tokio::time::timeout(classify_timeout, fut).await {
                 Ok(Ok(text)) => Ok(text),
