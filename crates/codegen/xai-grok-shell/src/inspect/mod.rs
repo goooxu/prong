@@ -684,13 +684,8 @@ async fn list_permissions(cwd: &Path, project_trusted: bool) -> PermissionsRepor
         })
         .collect();
 
-    // Independent of the rule resolver: a managed-settings.json containing only
-    // e.g. disableBypassPermissionsMode still surfaces its path and effects.
-    let managed_settings_path =
-        crate::config::claude_managed_settings_probe_path().map(|p| p.display().to_string());
-    let managed_settings_exists =
-        crate::config::claude_managed_settings_probe_path().is_some_and(|p| p.exists());
-    // `source_path` is set only when the file was read and parsed successfully, so it signals "actually loaded" rather than merely present
+    let managed_settings_path: Option<String> = None;
+    let managed_settings_exists = false;
     let managed_settings_active = ms.features.source_path.is_some();
 
     // The resolution carries the always-approve pin it applied, even when nothing resolves, so the enforced row and the resolved rules can't disagree about the pin. This covers only the pin: `ms.features` rows come from a separate `managed_settings()` read.

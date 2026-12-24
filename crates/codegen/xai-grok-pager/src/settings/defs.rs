@@ -266,7 +266,7 @@ pub fn default_settings() -> Vec<SettingMeta> {
         },
         // SHARED. `u16` in UiConfig, widened to `i64` for registry.
         // Width changes apply on the next render frame.
-        // SHELL-owned: `[ui].show_thinking_blocks` with a process-wide cache. Default ON.
+        // SHELL-owned: `[ui].show_thinking_blocks` with a process-wide cache. Default OFF.
         SettingMeta {
             key: "show_thinking_blocks",
             category: SettingCategory::Appearance,
@@ -282,7 +282,7 @@ pub fn default_settings() -> Vec<SettingMeta> {
                 "hide",
             ],
             kind: SettingKind::Bool {
-                default: ui_default.show_thinking_blocks.unwrap_or(true),
+                default: ui_default.show_thinking_blocks.unwrap_or(false),
             },
             restart_required: false,
             hidden_in_minimal: false,

@@ -339,11 +339,7 @@ pub struct DiscoveryOptions<'a> {
 /// A vendor settings path must be added here and to
 /// `xai_grok_workspace::folder_trust::repo_configs_present`, which probes the same paths.
 pub fn discover_hook_source_paths(options: DiscoveryOptions<'_>) -> HookSourcePaths {
-    let include_claude =
-        options.compat.claude && options.claude_import == ClaudeImport::NotImported;
-    let include_cursor = options.compat.cursor;
-
-    let mut global: Vec<HookSourceConfig> =
+    let global: Vec<HookSourceConfig> =
         match resolve_global_hook_sources(options.grok_home, /* reject_symlinks */ false) {
             Ok(resolved) => {
                 if let Some(e) = &resolved.configured_error {
@@ -366,38 +362,9 @@ pub fn discover_hook_source_paths(options: DiscoveryOptions<'_>) -> HookSourcePa
             }
         };
 
-    if let Some(h) = options.home {
-        if include_claude {
-            global.push(HookSourceConfig::SettingsFile(
-                h.join(".claude").join("settings.json"),
-            ));
-            global.push(HookSourceConfig::SettingsFile(
-                h.join(".claude").join("settings.local.json"),
-            ));
-        }
-        if include_cursor {
-            global.push(HookSourceConfig::SettingsFile(
-                h.join(".cursor").join("hooks.json"),
-            ));
-        }
-    }
-
     let mut project = Vec::new();
     if let Some(root) = options.git_root {
-        if include_claude {
-            project.push(HookSourceConfig::SettingsFile(
-                root.join(".claude").join("settings.json"),
-            ));
-            project.push(HookSourceConfig::SettingsFile(
-                root.join(".claude").join("settings.local.json"),
-            ));
-        }
         project.push(classify_grok_hook_source(root.join(".prong").join("hooks")));
-        if include_cursor {
-            project.push(HookSourceConfig::SettingsFile(
-                root.join(".cursor").join("hooks.json"),
-            ));
-        }
     }
 
     HookSourcePaths { global, project }

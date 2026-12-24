@@ -903,7 +903,26 @@ pub(crate) async fn handle_prompt(
     arguments: acp::PromptRequest,
 ) -> Result<acp::PromptResponse, acp::Error> {
     let sid = arguments.session_id.clone();
+    let prompt_id = extract_meta_str(arguments.meta.as_ref(), "promptId")
+        .or_else(|| extract_meta_str(arguments.meta.as_ref(), "prompt_id"))
+        .map(str::to_owned);
     let mode = agent.active_session_mode();
+
+    // Immediately acknowledge acceptance of `promptId` so the pager / headless `PromptAckWatch`
+    // (10s soft notice / 120s hard cancel deadline) disarms at t=0ms instead of cancelling
+    // long-running multi-tool turns at 120s. An empty `UserMessageChunk` triggers
+    // `ack_prompt_from_update` / `headless_ack_signal` and is otherwise a no-op in both UIs.
+    if let Some(ref pid) = prompt_id {
+        let ack_notif = acp::SessionNotification::new(
+            sid.clone(),
+            acp::SessionUpdate::UserMessageChunk(acp::ContentChunk::new(acp::ContentBlock::Text(
+                acp::TextContent::new(String::new()),
+            ))),
+        )
+        .meta(json!({ "promptId": pid }).as_object().cloned());
+        let _ = agent.gateway.session_notification(ack_notif).await;
+    }
+
     let mut prompt_parts = Vec::new();
     for block in &arguments.prompt {
         if let acp::ContentBlock::Text(t) = block {
@@ -954,15 +973,23 @@ pub(crate) async fn handle_prompt(
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<FreehandEvent>();
     let gw = agent.gateway.clone();
     let sid_for_stream = sid.clone();
+    let pid_for_stream = prompt_id.clone();
 
     let pump_task = tokio::task::spawn_local(async move {
+        let attach_pid = |mut obj: serde_json::Map<String, Value>| {
+            if let Some(ref pid) = pid_for_stream {
+                obj.insert("promptId".to_string(), json!(pid));
+            }
+            if obj.is_empty() { None } else { Some(obj) }
+        };
         while let Some(ev) = ev_rx.recv().await {
             match ev {
                 FreehandEvent::TextDelta(delta) => {
                     let update = acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new(
                         acp::ContentBlock::Text(acp::TextContent::new(delta)),
                     ));
-                    let notif = acp::SessionNotification::new(sid_for_stream.clone(), update);
+                    let notif = acp::SessionNotification::new(sid_for_stream.clone(), update)
+                        .meta(attach_pid(serde_json::Map::new()));
                     let _ = gw.session_notification(notif).await;
                 }
                 FreehandEvent::ReasoningDelta {
@@ -972,15 +999,14 @@ pub(crate) async fn handle_prompt(
                     let update = acp::SessionUpdate::AgentThoughtChunk(acp::ContentChunk::new(
                         acp::ContentBlock::Text(acp::TextContent::new(delta)),
                     ));
-                    let notif =
-                        acp::SessionNotification::new(sid_for_stream.clone(), update).meta(
-                            json!({
-                                "streamStartMs": stream_start_ms,
-                                "agentTimestampMs": chrono::Utc::now().timestamp_millis(),
-                            })
-                            .as_object()
-                            .cloned(),
-                        );
+                    let mut meta = serde_json::Map::new();
+                    meta.insert("streamStartMs".to_string(), json!(stream_start_ms));
+                    meta.insert(
+                        "agentTimestampMs".to_string(),
+                        json!(chrono::Utc::now().timestamp_millis()),
+                    );
+                    let notif = acp::SessionNotification::new(sid_for_stream.clone(), update)
+                        .meta(attach_pid(meta));
                     let _ = gw.session_notification(notif).await;
                 }
                 FreehandEvent::TextComplete(_) => {}
@@ -996,7 +1022,8 @@ pub(crate) async fn handle_prompt(
                     let notif = acp::SessionNotification::new(
                         sid_for_stream.clone(),
                         acp::SessionUpdate::ToolCall(tc),
-                    );
+                    )
+                    .meta(attach_pid(serde_json::Map::new()));
                     let _ = gw.session_notification(notif).await;
                 }
                 FreehandEvent::ToolResult {
@@ -1027,7 +1054,8 @@ pub(crate) async fn handle_prompt(
                         acp::ToolCallId::new(call_id),
                         fields,
                     ));
-                    let notif = acp::SessionNotification::new(sid_for_stream.clone(), update);
+                    let notif = acp::SessionNotification::new(sid_for_stream.clone(), update)
+                        .meta(attach_pid(serde_json::Map::new()));
                     let _ = gw.session_notification(notif).await;
                 }
                 FreehandEvent::HarnessNote(note) | FreehandEvent::Meter(note) => {

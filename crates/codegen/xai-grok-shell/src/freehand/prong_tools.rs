@@ -904,8 +904,10 @@ fn wire_responses_auto_classifier(
     endpoint: Arc<RwLock<FreehandEndpointConfig>>,
 ) {
     let auto_cfg = crate::util::config::resolve_auto_mode_config_from_disk();
-    let (prompt_type, _classifier_effort) =
-        crate::util::config::auto_mode_classifier_defaults(&auto_cfg, false);
+    let (prompt_type, classifier_effort) =
+        crate::util::config::auto_mode_classifier_defaults(&auto_cfg, true);
+    let classifier_effort_str: Option<String> =
+        classifier_effort.map(|e| <&'static str>::from(e).to_string());
     let classify_timeout = crate::util::config::auto_mode_classify_timeout(&auto_cfg);
 
     let (tx, mut rx) = mpsc::unbounded_channel::<(
@@ -916,8 +918,14 @@ fn wire_responses_auto_classifier(
     )>();
 
     let http = reqwest::Client::builder()
+        .pool_max_idle_per_host(2)
+        .pool_idle_timeout(std::time::Duration::from_secs(90))
         .connect_timeout(std::time::Duration::from_secs(15))
         .timeout(classify_timeout)
+        .tcp_nodelay(true)
+        .http2_keep_alive_interval(std::time::Duration::from_secs(15))
+        .http2_keep_alive_timeout(std::time::Duration::from_secs(5))
+        .http2_keep_alive_while_idle(true)
         .build()
         .unwrap_or_default();
 
@@ -925,15 +933,35 @@ fn wire_responses_auto_classifier(
         let json_schema = xai_grok_workspace::permission::classifier_output_json_schema();
         while let Some((messages, respond_to)) = rx.recv().await {
             let ep = endpoint.read().await.clone();
-            let fut = call_responses_classifier_query(&http, &ep, &messages, &json_schema);
+            let fut = call_responses_classifier_query(
+                &http,
+                &ep,
+                &messages,
+                &json_schema,
+                classifier_effort_str.as_deref(),
+            );
             let res = match tokio::time::timeout(classify_timeout, fut).await {
                 Ok(Ok(text)) => Ok(text),
-                Ok(Err(e)) => Err(
-                    xai_grok_workspace::permission::ClassifierFailure::TransportError(
-                        e.to_string(),
-                    ),
-                ),
-                Err(_) => Err(xai_grok_workspace::permission::ClassifierFailure::Timeout),
+                Ok(Err(e)) => {
+                    tracing::warn!(
+                        model = %ep.model,
+                        error = %e,
+                        "prong auto-mode classifier side-query failed"
+                    );
+                    Err(
+                        xai_grok_workspace::permission::ClassifierFailure::TransportError(
+                            e.to_string(),
+                        ),
+                    )
+                }
+                Err(_) => {
+                    tracing::warn!(
+                        model = %ep.model,
+                        timeout_ms = classify_timeout.as_millis() as u64,
+                        "prong auto-mode classifier side-query timed out"
+                    );
+                    Err(xai_grok_workspace::permission::ClassifierFailure::Timeout)
+                }
             };
             let _ = respond_to.send(res);
         }
@@ -941,6 +969,12 @@ fn wire_responses_auto_classifier(
 
     let clf = LlmPermissionClassifier::with_channel(tx, prompt_type);
     permissions.set_classifier_with_side_query(clf, true);
+    tracing::info!(
+        prompt_type = ?prompt_type,
+        reasoning_effort = ?classifier_effort,
+        timeout_ms = classify_timeout.as_millis() as u64,
+        "Wired live LLM permission auto-mode classifier (Prong Responses side-query)"
+    );
 }
 
 // ---------------------------------------------------------------------------

@@ -12,8 +12,8 @@ use crate::config::{AgentDefinition, AgentScope, BuiltinAgentName};
 use crate::error::AgentBuildError;
 use crate::prompt::context::TemplateOverride;
 
-/// Project-level agent directories to scan (`.grok/agents/` plus `.claude/agents/` for compat).
-const PROJECT_AGENT_SUBDIRS: &[&str] = &[".prong/agents", ".claude/agents"];
+/// Project-level agent directories to scan (`.prong/agents/`).
+const PROJECT_AGENT_SUBDIRS: &[&str] = &[".prong/agents"];
 
 /// Existing project-level agent dirs (`.grok/agents` / `.claude/agents`), walked from `cwd` up to the git worktree root (inclusive).
 /// Returns `(existing dirs, git_root)`.
@@ -185,9 +185,6 @@ pub(crate) fn user_agent_dirs(
     }
     if let Some(l) = &legacy_grok {
         dirs.push((l.join("agents"), AgentScope::User));
-    }
-    if let Some(h) = home {
-        dirs.push((h.join(".claude").join("agents"), AgentScope::User));
     }
     if let Some(g) = grok_home {
         dirs.push((g.join("bundled").join("agents"), AgentScope::Bundled));
