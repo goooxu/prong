@@ -362,24 +362,6 @@ fn apply_policy_source(
     }
 }
 
-#[cfg(test)]
-fn read_managed_settings_json(path: &Path) -> Option<serde_json::Value> {
-    let content = match std::fs::read_to_string(path) {
-        Ok(c) => c,
-        Err(e) => {
-            warn!(path = %path.display(), error = %e, "Failed to read managed-settings.json");
-            return None;
-        }
-    };
-    match serde_json::from_str(&content) {
-        Ok(v) => Some(v),
-        Err(e) => {
-            warn!(path = %path.display(), error = %e, "Failed to parse managed-settings.json");
-            None
-        }
-    }
-}
-
 #[derive(Debug, Default)]
 pub struct ManagedSettingsFeatures {
     pub disable_telemetry: Option<bool>,

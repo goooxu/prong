@@ -2570,11 +2570,6 @@ impl SyncBoolFlag {
             return enabled;
         }
         if let Some(name) = self.disable_env
-            && managed_settings_env_flag(name) == Some(true)
-        {
-            return false;
-        }
-        if let Some(name) = self.disable_env
             && env_bool(name) == Some(true)
         {
             return false;
@@ -2791,14 +2786,6 @@ pub fn apply_remote_settings_side_effects(
     apply_external_otel_remote_policy(settings);
     crate::session::normalize_cache::NormalizeCache::global()
         .set_enabled(s.image_normalize_cache_enabled.unwrap_or(false));
-}
-/// Read `env.<key>` from Claude-compat `managed_settings.json`.
-/// `Some(true)` indicates a force-off signal from a Mac-MDM-style admin policy.
-fn managed_settings_env_flag(key: &str) -> Option<bool> {
-    let path = xai_grok_config::claude_managed_settings_path()?;
-    let content = std::fs::read_to_string(&path).ok()?;
-    let json: serde_json::Value = serde_json::from_str(&content).ok()?;
-    xai_grok_workspace::permission::resolution::json_env_flag(json.get("env"), key)
 }
 /// External auth with a custom models endpoint takes every model from that endpoint.
 /// `[model.*]` tables then never reach the catalog, inference routing, or credential choice.

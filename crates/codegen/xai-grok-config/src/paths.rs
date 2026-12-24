@@ -26,16 +26,6 @@ pub fn system_config_dir() -> Option<PathBuf> {
     }
 }
 
-/// Claude Code managed-settings compatibility is removed; Prong only reads `/etc/prong/`.
-pub fn claude_managed_settings_path() -> Option<PathBuf> {
-    None
-}
-
-/// Claude Code managed-settings compatibility is removed; Prong only reads `/etc/prong/`.
-pub fn claude_managed_settings_probe_path() -> Option<PathBuf> {
-    None
-}
-
 /// Max bytes for a single directory name component (macOS APFS, Linux ext4, NTFS all enforce 255 bytes).
 const MAX_DIRNAME_BYTES: usize = 255;
 
