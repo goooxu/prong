@@ -973,7 +973,13 @@ async fn reasoning_sse_deltas_stream_and_usage_details_accumulate() {
     let cancel = CancellationToken::new();
     let outcome = agent
         .run_user_turn("hello", None, cancel, |ev| match ev {
-            FreehandEvent::ReasoningDelta(d) => reasoning_deltas.push(d),
+            FreehandEvent::ReasoningDelta {
+                delta,
+                stream_start_ms,
+            } => {
+                assert!(stream_start_ms > 0);
+                reasoning_deltas.push(delta);
+            }
             FreehandEvent::TextDelta(d) => text_deltas.push(d),
             _ => {}
         })

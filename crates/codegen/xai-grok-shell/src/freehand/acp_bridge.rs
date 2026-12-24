@@ -51,6 +51,23 @@ struct PendingFreehandSession {
     permission_mode_hint: Option<String>,
 }
 
+async fn send_harness_note_ext(
+    gw: &impl acp::Client,
+    session_id: &acp::SessionId,
+    text: String,
+    is_replay: bool,
+) {
+    let notif = crate::extensions::notification::SessionNotification {
+        session_id: session_id.clone(),
+        update: crate::extensions::notification::SessionUpdate::HarnessNote { text },
+        meta: Some(json!({ "isReplay": is_replay })),
+    };
+    if let Ok(raw) = serde_json::value::to_raw_value(&notif) {
+        let ext = acp::ExtNotification::new("x.ai/session/update", raw.into());
+        let _ = gw.ext_notification(ext).await;
+    }
+}
+
 /// Resident flat sessions owned by `MvpAgent` for `Prong` default and `--freehand` modes.
 #[derive(Default)]
 pub(crate) struct FreehandSessionHost {
@@ -207,33 +224,43 @@ impl FreehandSessionHost {
 
                 let pump_task = tokio::task::spawn_local(async move {
                     while let Some(ev) = ev_rx.recv().await {
-                        let update = match ev {
-                            FreehandEvent::TextDelta(delta) => acp::SessionUpdate::AgentMessageChunk(
-                                acp::ContentChunk::new(acp::ContentBlock::Text(
-                                    acp::TextContent::new(delta),
-                                )),
-                            ),
-                            FreehandEvent::ReasoningDelta(delta) => {
-                                acp::SessionUpdate::AgentThoughtChunk(acp::ContentChunk::new(
-                                    acp::ContentBlock::Text(acp::TextContent::new(delta)),
-                                ))
+                        match ev {
+                            FreehandEvent::TextDelta(delta) => {
+                                let update = acp::SessionUpdate::AgentMessageChunk(
+                                    acp::ContentChunk::new(acp::ContentBlock::Text(
+                                        acp::TextContent::new(delta),
+                                    )),
+                                );
+                                let meta = json!({ "promptId": pid_pump });
+                                let notif = acp::SessionNotification::new(sid_pump.clone(), update)
+                                    .meta(meta.as_object().cloned());
+                                let _ = gw_pump.session_notification(notif).await;
                             }
-                            FreehandEvent::TextComplete(_) => continue,
-                            FreehandEvent::ToolCall { .. } | FreehandEvent::ToolResult { .. } => {
-                                continue
+                            FreehandEvent::ReasoningDelta {
+                                delta,
+                                stream_start_ms,
+                            } => {
+                                let update = acp::SessionUpdate::AgentThoughtChunk(
+                                    acp::ContentChunk::new(acp::ContentBlock::Text(
+                                        acp::TextContent::new(delta),
+                                    )),
+                                );
+                                let meta = json!({
+                                    "promptId": pid_pump,
+                                    "streamStartMs": stream_start_ms,
+                                    "agentTimestampMs": chrono::Utc::now().timestamp_millis(),
+                                });
+                                let notif = acp::SessionNotification::new(sid_pump.clone(), update)
+                                    .meta(meta.as_object().cloned());
+                                let _ = gw_pump.session_notification(notif).await;
                             }
+                            FreehandEvent::TextComplete(_)
+                            | FreehandEvent::ToolCall { .. }
+                            | FreehandEvent::ToolResult { .. } => {}
                             FreehandEvent::HarnessNote(note) | FreehandEvent::Meter(note) => {
-                                acp::SessionUpdate::AgentThoughtChunk(acp::ContentChunk::new(
-                                    acp::ContentBlock::Text(acp::TextContent::new(format!(
-                                        "{note}\n"
-                                    ))),
-                                ))
+                                send_harness_note_ext(&gw_pump, &sid_pump, note, false).await;
                             }
-                        };
-                        let meta = json!({ "promptId": pid_pump });
-                        let notif = acp::SessionNotification::new(sid_pump.clone(), update)
-                            .meta(meta.as_object().cloned());
-                        let _ = gw_pump.session_notification(notif).await;
+                        }
                     }
                 });
 
@@ -607,13 +634,7 @@ async fn replay_transcript_to_client(
             }
             let trimmed = text.trim_start();
             if trimmed.starts_with("[harness]") || trimmed.starts_with("<system-reminder>") {
-                let notif = acp::SessionNotification::new(
-                    session_id.clone(),
-                    acp::SessionUpdate::AgentThoughtChunk(acp::ContentChunk::new(
-                        acp::ContentBlock::Text(acp::TextContent::new(format!("{text}\n"))),
-                    )),
-                );
-                let _ = agent.gateway.session_notification(notif).await;
+                send_harness_note_ext(&agent.gateway, session_id, text, true).await;
             } else {
                 let clean = text.rsplit("</context>").next().unwrap_or(&text).trim();
                 let notif = acp::SessionNotification::new(
@@ -936,14 +957,33 @@ pub(crate) async fn handle_prompt(
 
     let pump_task = tokio::task::spawn_local(async move {
         while let Some(ev) = ev_rx.recv().await {
-            let update = match ev {
-                FreehandEvent::TextDelta(delta) => acp::SessionUpdate::AgentMessageChunk(
-                    acp::ContentChunk::new(acp::ContentBlock::Text(acp::TextContent::new(delta))),
-                ),
-                FreehandEvent::ReasoningDelta(delta) => acp::SessionUpdate::AgentThoughtChunk(
-                    acp::ContentChunk::new(acp::ContentBlock::Text(acp::TextContent::new(delta))),
-                ),
-                FreehandEvent::TextComplete(_) => continue,
+            match ev {
+                FreehandEvent::TextDelta(delta) => {
+                    let update = acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new(
+                        acp::ContentBlock::Text(acp::TextContent::new(delta)),
+                    ));
+                    let notif = acp::SessionNotification::new(sid_for_stream.clone(), update);
+                    let _ = gw.session_notification(notif).await;
+                }
+                FreehandEvent::ReasoningDelta {
+                    delta,
+                    stream_start_ms,
+                } => {
+                    let update = acp::SessionUpdate::AgentThoughtChunk(acp::ContentChunk::new(
+                        acp::ContentBlock::Text(acp::TextContent::new(delta)),
+                    ));
+                    let notif =
+                        acp::SessionNotification::new(sid_for_stream.clone(), update).meta(
+                            json!({
+                                "streamStartMs": stream_start_ms,
+                                "agentTimestampMs": chrono::Utc::now().timestamp_millis(),
+                            })
+                            .as_object()
+                            .cloned(),
+                        );
+                    let _ = gw.session_notification(notif).await;
+                }
+                FreehandEvent::TextComplete(_) => {}
                 FreehandEvent::ToolCall { call_id, command } => {
                     let short: String = command.chars().take(60).collect();
                     let tc = acp::ToolCall::new(
@@ -953,7 +993,11 @@ pub(crate) async fn handle_prompt(
                     .kind(acp::ToolKind::Execute)
                     .status(acp::ToolCallStatus::InProgress)
                     .raw_input(json!({ "command": command }));
-                    acp::SessionUpdate::ToolCall(tc)
+                    let notif = acp::SessionNotification::new(
+                        sid_for_stream.clone(),
+                        acp::SessionUpdate::ToolCall(tc),
+                    );
+                    let _ = gw.session_notification(notif).await;
                 }
                 FreehandEvent::ToolResult {
                     call_id,
@@ -979,19 +1023,17 @@ pub(crate) async fn handle_prompt(
                             "exit_code": exit_code,
                             "output": output_preview,
                         }));
-                    acp::SessionUpdate::ToolCallUpdate(acp::ToolCallUpdate::new(
+                    let update = acp::SessionUpdate::ToolCallUpdate(acp::ToolCallUpdate::new(
                         acp::ToolCallId::new(call_id),
                         fields,
-                    ))
+                    ));
+                    let notif = acp::SessionNotification::new(sid_for_stream.clone(), update);
+                    let _ = gw.session_notification(notif).await;
                 }
                 FreehandEvent::HarnessNote(note) | FreehandEvent::Meter(note) => {
-                    acp::SessionUpdate::AgentThoughtChunk(acp::ContentChunk::new(
-                        acp::ContentBlock::Text(acp::TextContent::new(format!("{note}\n"))),
-                    ))
+                    send_harness_note_ext(&gw, &sid_for_stream, note, false).await;
                 }
-            };
-            let notif = acp::SessionNotification::new(sid_for_stream.clone(), update);
-            let _ = gw.session_notification(notif).await;
+            }
         }
     });
 

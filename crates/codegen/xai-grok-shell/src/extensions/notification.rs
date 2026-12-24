@@ -963,6 +963,10 @@ pub enum SessionUpdate {
     /// Prompt images dropped before send (integrity failure or the upscale cap).
     /// The model is told via a system-reminder; this notification shows the drops to the UI.
     ImageDropped { notes: Vec<String> },
+    /// Informational harness note or meter line from the FreeHand / Prong runtime
+    /// (e.g. `[harness] turn 1 | context ...`). Rendered as a muted system message
+    /// rather than a collapsible `Thinking` block.
+    HarnessNote { text: String },
     /// Memory file listing for the pager's /memory modal.
     MemoryFiles {
         files: Vec<MemoryFileInfo>,

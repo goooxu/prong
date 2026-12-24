@@ -37,7 +37,10 @@ const DEFAULT_MAX_TOOL_ROUNDS_PER_TURN: usize = 64;
 #[derive(Debug, Clone)]
 pub enum FreehandEvent {
     TextDelta(String),
-    ReasoningDelta(String),
+    ReasoningDelta {
+        delta: String,
+        stream_start_ms: i64,
+    },
     TextComplete(String),
     ToolCall {
         call_id: String,
@@ -992,6 +995,7 @@ impl FreehandAgent {
             req = req.header(k.as_str(), v.as_str());
         }
 
+        let stream_start_ms = Utc::now().timestamp_millis();
         let resp = tokio::select! {
             _ = cancel.cancelled() => {
                 return Err(ApiCallError::Transport(anyhow::anyhow!("cancelled by user")));
@@ -1045,6 +1049,7 @@ impl FreehandAgent {
                 let line_bytes: Vec<u8> = buf.drain(..=idx).collect();
                 process_sse_line(
                     &line_bytes,
+                    stream_start_ms,
                     &mut streamed_text,
                     &mut fallback_items,
                     &mut completed_response,
@@ -1056,6 +1061,7 @@ impl FreehandAgent {
         if !buf.is_empty() {
             process_sse_line(
                 &buf,
+                stream_start_ms,
                 &mut streamed_text,
                 &mut fallback_items,
                 &mut completed_response,
@@ -1179,6 +1185,7 @@ impl FreehandAgent {
 
 fn process_sse_line(
     line_bytes: &[u8],
+    stream_start_ms: i64,
     streamed_text: &mut String,
     fallback_items: &mut Vec<Value>,
     completed_response: &mut Option<Value>,
@@ -1210,7 +1217,10 @@ fn process_sse_line(
             if let Some(delta) = ev.get("delta").and_then(Value::as_str)
                 && !delta.is_empty()
             {
-                on_event(FreehandEvent::ReasoningDelta(delta.to_string()));
+                on_event(FreehandEvent::ReasoningDelta {
+                    delta: delta.to_string(),
+                    stream_start_ms,
+                });
             }
         }
         "response.output_item.done" => {
