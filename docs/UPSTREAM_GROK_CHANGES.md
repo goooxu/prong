@@ -117,7 +117,7 @@ Internal `xai-grok-*` crate names are intentionally kept unchanged to minimize u
 | System config dir | `/etc/grok/` | `/etc/prong/` | `xai-grok-config/src/paths.rs` |
 | `--grok` session dir | `~/.grok/sessions/` | `$GROK_HOME/sessions/` (default `~/.grok/sessions/`, or `$PRONG_HOME/grok/sessions/` when only `PRONG_HOME` set) | `xai-grok-shell/src/freehand/mod.rs` (`grok_session_home`), `session/{persistence.rs,fork.rs,usage_file.rs,storage/jsonl/mod.rs,storage/search.rs}`, `extensions/{repair.rs,prompt_history.rs,suggest/history_provider.rs}` |
 | Terminal logo & title | Grok ring (`logo05.txt`/`logo07.txt`), title `grok` | Pronghorn Antelope braille art + `assets/icon.svg`, title `prong` | `xai-grok-pager/assets/logo/logo0{5,7}.txt`, `notifications/title.rs`, `app/mod.rs` |
-| Package version | `1.0.45` | `0.1.6` | `Cargo.toml` in `xai-grok-version`, `xai-grok-shell`, `xai-grok-pager`, `xai-grok-pager-bin` |
+| Package version | `1.0.45` | `0.1.7` | `Cargo.toml` in `xai-grok-version`, `xai-grok-shell`, `xai-grok-pager`, `xai-grok-pager-bin` |
 | Attribution | `LICENSE` only | `LICENSE` + `THIRD_PARTY_NOTICES.md` | repo root |
 
 ---

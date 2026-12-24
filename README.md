@@ -23,7 +23,7 @@ Install the single 100% static binary (zero glibc dependency — works on Rocky/
 curl -fsSL https://raw.githubusercontent.com/goooxu/prong/main/install.sh | sh
 ```
 
-Optional overrides: `PRONG_VERSION=v0.1.6` (default `latest`), `PRONG_INSTALL_DIR=/usr/local/bin` (default `~/.local/bin`).
+Optional overrides: `PRONG_VERSION=v0.1.7` (default `latest`), `PRONG_INSTALL_DIR=/usr/local/bin` (default `~/.local/bin`).
 
 Or download the archive directly from [GitHub Releases](https://github.com/goooxu/prong/releases):
 
