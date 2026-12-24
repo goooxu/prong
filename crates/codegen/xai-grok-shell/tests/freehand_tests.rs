@@ -1219,3 +1219,114 @@ fn compact_harness_meter_formats_tokens_and_elapsed() {
     assert_eq!(format_compact_elapsed(139.4), "2m19s");
     assert_eq!(format_compact_elapsed(3725.0), "1h2m5s");
 }
+
+#[tokio::test]
+async fn unbounded_tool_rounds_exceed_64_and_explicit_limit_emits_harness_notice() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio_util::sync::CancellationToken;
+
+    async fn read_one_http_request(sock: &mut tokio::net::TcpStream) {
+        let mut raw = Vec::new();
+        let mut tmp = [0u8; 4096];
+        loop {
+            let n = sock.read(&mut tmp).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            raw.extend_from_slice(&tmp[..n]);
+            let text = String::from_utf8_lossy(&raw);
+            if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                let cl: usize = head
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().ok())?
+                    })
+                    .unwrap_or(0);
+                if body.len() >= cl {
+                    break;
+                }
+            }
+        }
+    }
+
+    // 1. Unbounded (`max_rounds = None`): run 66 tool rounds (> old 64 cap) + final reply
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        for round in 0..67 {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            read_one_http_request(&mut sock).await;
+            let sse_body = if round < 66 {
+                format!(
+                    "data: {{\"type\":\"response.completed\",\"response\":{{\"output\":[{{\"type\":\"function_call\",\"call_id\":\"c_{round}\",\"name\":\"bash\",\"arguments\":\"{{\\\"command\\\":\\\"true\\\"}}\"}}],\"usage\":{{\"input_tokens\":10,\"output_tokens\":2,\"total_tokens\":12}}}}}}\n\ndata: [DONE]\n\n"
+                )
+            } else {
+                "data: {\"type\":\"response.output_text.delta\",\"delta\":\"DONE_ROUND_67\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"DONE_ROUND_67\"}]}],\"usage\":{\"input_tokens\":10,\"output_tokens\":2,\"total_tokens\":12}}}\n\ndata: [DONE]\n\n".to_string()
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                sse_body.len(),
+                sse_body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path().join("repo");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let mut ep = sample_endpoint();
+    ep.base_url = format!("http://{addr}/v1");
+    ep.api_key = None;
+    let sdir = create_session_in(tmp.path(), &cwd, &ep, true, Some("test-unbounded")).unwrap();
+    let mut agent = FreehandAgent::open(sdir, ep.clone()).unwrap();
+    let outcome = agent
+        .run_user_turn("run 66 tool calls", None, CancellationToken::new(), |_| {})
+        .await
+        .unwrap();
+    server.await.unwrap();
+    assert!(!outcome.hit_max_rounds);
+    assert_eq!(outcome.reply, "DONE_ROUND_67");
+    assert_eq!(outcome.turns_total, 67);
+
+    // 2. Explicit `max_rounds = Some(2)`: stops cleanly with `hit_max_rounds = true` + HarnessNote
+    let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr2 = listener2.local_addr().unwrap();
+    let server2 = tokio::spawn(async move {
+        for round in 0..2 {
+            let (mut sock, _) = listener2.accept().await.unwrap();
+            read_one_http_request(&mut sock).await;
+            let sse_body = format!(
+                "data: {{\"type\":\"response.completed\",\"response\":{{\"output\":[{{\"type\":\"function_call\",\"call_id\":\"lim_{round}\",\"name\":\"bash\",\"arguments\":\"{{\\\"command\\\":\\\"true\\\"}}\"}}],\"usage\":{{\"input_tokens\":10,\"output_tokens\":2,\"total_tokens\":12}}}}}}\n\ndata: [DONE]\n\n"
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                sse_body.len(),
+                sse_body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        }
+    });
+
+    ep.base_url = format!("http://{addr2}/v1");
+    let sdir2 = create_session_in(tmp.path(), &cwd, &ep, true, Some("test-bounded")).unwrap();
+    let mut agent2 = FreehandAgent::open(sdir2, ep).unwrap();
+    let mut notes = Vec::new();
+    let outcome2 = agent2
+        .run_user_turn("stop at 2", Some(2), CancellationToken::new(), |ev| {
+            if let FreehandEvent::HarnessNote(n) = ev {
+                notes.push(n);
+            }
+        })
+        .await
+        .unwrap();
+    server2.await.unwrap();
+    assert!(outcome2.hit_max_rounds);
+    assert!(
+        notes.iter().any(|n| n.contains("reached max tool rounds (2)")),
+        "expected max-rounds harness notice, got: {notes:?}"
+    );
+}

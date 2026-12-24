@@ -279,6 +279,8 @@ impl FreehandSessionHost {
                         let u = Some(build_prompt_usage(&fh_guard));
                         let reason = if turn_cancel.is_cancelled() {
                             "cancelled"
+                        } else if outcome.hit_max_rounds {
+                            "max_turn_requests"
                         } else {
                             "end_turn"
                         };
@@ -1092,6 +1094,8 @@ pub(crate) async fn handle_prompt(
         Ok(outcome) => {
             let stop = if cancel.is_cancelled() {
                 acp::StopReason::Cancelled
+            } else if outcome.hit_max_rounds {
+                acp::StopReason::MaxTurnRequests
             } else {
                 acp::StopReason::EndTurn
             };
