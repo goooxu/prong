@@ -40,6 +40,14 @@ pub fn is_committable(state: &ScrollbackState, i: usize, turn_running: bool) -> 
     if entry.is_pending_user_input {
         return false;
     }
+    // An in-flight `/recap` loading placeholder is pushed while the turn is idle and updated in
+    // place once `SessionRecap` arrives; committing it early would freeze an empty `Recap` block
+    // into scrollback and force a duplicate second `Recap` when the real summary lands.
+    if entry.is_running
+        && matches!(&entry.block, RenderBlock::SessionEvent(b) if b.is_loading_recap())
+    {
+        return false;
+    }
     if !turn_running {
         return true;
     }
