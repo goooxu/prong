@@ -309,16 +309,6 @@ pub enum Action {
     PageUp,
     /// Full page down.
     PageDown,
-    /// Collapse selected entry (no-op if already collapsed or not foldable).
-    Collapse,
-    /// Expand selected entry (no-op if already expanded or not foldable).
-    Expand,
-    /// Toggle fold on selected entry.
-    ToggleFold,
-    /// Smart expand/collapse all: expand all if any collapsed, else collapse all.
-    ToggleExpandAll,
-    /// Expand all thinking blocks (toggle: expand if any collapsed, else collapse all).
-    ExpandAllThinking,
     /// Toggle raw markdown on selected entry.
     ToggleRaw,
     /// Toggle terminal mouse reporting (mouse capture).

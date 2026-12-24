@@ -594,42 +594,6 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
             navigate_clearing_selection(app, |s| s.page_down());
             vec![]
         }
-        Action::Collapse => {
-            with_scrollback(app, |s| {
-                let at_minimum = s
-                    .selected()
-                    .and_then(|i| s.entry(i))
-                    .is_some_and(|e| e.display_mode == DisplayMode::Collapsed);
-                if !at_minimum || !s.collapse_group_if_expanded() {
-                    s.collapse_selected();
-                }
-            });
-            vec![]
-        }
-        Action::Expand => {
-            with_scrollback(app, |s| {
-                if !s.toggle_group_expansion() {
-                    s.expand_selected();
-                }
-            });
-            vec![]
-        }
-        Action::ToggleFold => {
-            with_scrollback(app, |s| {
-                if !s.toggle_group_expansion() {
-                    s.toggle_fold_selected();
-                }
-            });
-            vec![]
-        }
-        Action::ToggleExpandAll => {
-            with_scrollback(app, |s| s.toggle_expand_all());
-            vec![]
-        }
-        Action::ExpandAllThinking => {
-            with_scrollback(app, |s| s.expand_all_thinking());
-            vec![]
-        }
         Action::ToggleRaw => {
             with_scrollback(app, |s| s.toggle_raw_selected());
             vec![]

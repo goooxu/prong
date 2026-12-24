@@ -63,11 +63,6 @@ pub enum ActionId {
     PrevResponse,
 
     // View
-    Collapse,
-    Expand,
-    ToggleFold,
-    ToggleExpandAll,
-    ExpandAllThinking,
     ToggleRaw,
     ToggleMouseCapture,
 

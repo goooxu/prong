@@ -33,11 +33,6 @@ pub(crate) fn gate_child_action(action: &Action) -> ChildActionGate {
         | Action::PrevTurn
         | Action::NextResponse
         | Action::PrevResponse
-        | Action::Collapse
-        | Action::Expand
-        | Action::ToggleFold
-        | Action::ToggleExpandAll
-        | Action::ExpandAllThinking
         | Action::ToggleRaw
         | Action::FocusScrollback
         | Action::FocusPrompt
