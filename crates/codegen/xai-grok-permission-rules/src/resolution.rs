@@ -13,15 +13,6 @@ use crate::types::{
     PatternMode, PermissionConfig, PermissionRule, PromptPolicy, RuleAction, ToolFilter,
 };
 
-/// Whether user/project/local files should apply their own `defaultMode`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum UserDefaultModeLoad {
-    /// Apply most-specific user/project/local `defaultMode`.
-    Apply,
-    /// Managed-settings already owns the mode; load allow/deny/ask only.
-    SkipManagedOwns,
-}
-
 /// Synthetic rules and skip records for `acceptEdits` / `bypassPermissions`.
 ///
 /// Shared by managed and user-tier application so pin handling cannot drift.
@@ -372,17 +363,6 @@ pub struct SkippedPermission {
     pub reason: String,
 }
 
-fn tag_with_source(
-    target: &mut Vec<Sourced<PermissionRule>>,
-    rules: Vec<PermissionRule>,
-    source: RequirementSource,
-) {
-    target.extend(rules.into_iter().map(|rule| Sourced {
-        value: rule,
-        source: source.clone(),
-    }));
-}
-
 /// Whether an Allow rule is a blanket `--yolo` substitute the pin must drop.
 /// That means a catch-all on `Any` or on a freeform authority dimension (Bash/MCP/WebFetch/AgentMessage); Read/Edit/Grep catch-alls survive.
 pub fn is_catchall_allow(rule: &PermissionRule) -> bool {
@@ -498,22 +478,7 @@ async fn resolve_permissions_with_provenance_inner(
     let policy_block = yolo_lock.as_ref().map(|lock| lock.reason.message());
     let config_toml_rules = load_config_toml_permissions(cwd, project_trusted);
 
-    // Managed defaultMode wins; skip user-tier defaultMode application so a project acceptEdits cannot loosen a managed dontAsk/auto/default
     let managed_mode = managed.default_mode;
-    let user_mode_load = if managed_mode.is_some() {
-        UserDefaultModeLoad::SkipManagedOwns
-    } else {
-        UserDefaultModeLoad::Apply
-    };
-
-    // Phase 2 cutoff: skip the .claude/ fallback once the user has imported.
-    // Native config-derived permissions still apply.
-    let skip_claude = is_claude_import_marked_with_log("resolve_permissions_with_provenance");
-    let settings_json = if skip_claude {
-        None
-    } else {
-        resolve_claude_settings_inner(cwd, project_trusted, policy_block, user_mode_load)
-    };
 
     let mut all_rules: Vec<Sourced<PermissionRule>> = Vec::new();
     all_rules.extend(load_requirements_permissions());
@@ -545,19 +510,6 @@ async fn resolve_permissions_with_provenance_inner(
 
     all_rules.extend(managed_config_rules);
     all_rules.extend(config_toml_rules);
-    if let Some((config, skipped_rules, path)) = settings_json {
-        skipped.extend(skipped_rules);
-        // User-tier prompt_policy only when managed did not set defaultMode.
-        if managed_mode.is_none() {
-            prompt_policy = config.prompt_policy;
-            default_mode_configured = config.default_mode_configured;
-        }
-        tag_with_source(
-            &mut all_rules,
-            config.rules,
-            RequirementSource::Settings { path },
-        );
-    }
 
     // Must run while provenance is in scope (discarded by the unzip below)
     // CLI `--allow '*'` is filtered at its own merge site (acp_session)
@@ -588,135 +540,6 @@ async fn resolve_permissions_with_provenance_inner(
         skipped,
         yolo_lock,
     })
-}
-
-/// Merge Claude allow/deny/ask across scopes so global grants survive a project file. `defaultMode` is most-specific-wins; an unrecognized value still claims the slot.
-/// `bypassPermissions` is catch-all allow unless the yolo pin skips it; `acceptEdits`/`dontAsk`/`auto` map to synthetic allow, deny, and classifier. Synthetics are fallbacks.
-/// Untrusted folders load only global `~/.claude`; project rules and `defaultMode` are dropped.
-fn resolve_claude_settings_inner(
-    cwd: &Path,
-    project_trusted: bool,
-    policy_block: Option<&'static str>,
-    user_mode_load: UserDefaultModeLoad,
-) -> Option<(PermissionConfig, Vec<SkippedPermission>, PathBuf)> {
-    let mut all_rules = Vec::new();
-    let mut all_skipped = Vec::new();
-    let mut primary_source_path: Option<PathBuf> = None;
-    // Track defaultMode from the most specific file (paths are most-specific-first).
-    // Also track its source path so synthetic rules have provenance even when no explicit permissions block exists
-    let mut default_mode_source: Option<PathBuf> = None;
-    let mut applied_mode: Option<DefaultPermissionMode> = None;
-    let mut prompt_policy = PromptPolicy::default();
-    let mut files_with_rules: u32 = 0;
-
-    // Same path set as env injection ([`claude_settings_paths_for_trust`]).
-    for path in claude_settings_paths_for_trust(cwd, project_trusted) {
-        let Some(settings) = load_claude_settings(&path) else {
-            continue;
-        };
-
-        if let Some(dirs) = &settings.additional_directories {
-            info!(
-                path = %path.display(),
-                count = dirs.len(),
-                "Claude settings: additionalDirectories parsed but not supported"
-            );
-        }
-
-        // defaultMode: most-specific file that *sets* the key wins, including typos (treated as default)
-        // Skipped when managed-settings owns mode
-        if user_mode_load == UserDefaultModeLoad::Apply
-            && default_mode_source.is_none()
-            && let Some(raw) = &settings.default_mode
-        {
-            default_mode_source = Some(path.clone());
-            let mode = parse_default_mode_claiming_scope(raw, &path, &mut all_skipped);
-            applied_mode = Some(mode);
-            prompt_policy = mode.effects().prompt_policy;
-        }
-
-        if let Some(perms) = settings.permissions {
-            let (cfg, warnings) = perms.into_permission_config();
-            for w in &warnings {
-                warn!(path = %path.display(), "{}", w);
-            }
-            // Rules *or* skip-only parse failures still own provenance for `grok inspect`
-            // All-invalid allow/deny/ask must not leave primary_source_path unset and panic below
-            if (!cfg.rules.is_empty() || !warnings.is_empty()) && primary_source_path.is_none() {
-                primary_source_path = Some(path.clone());
-            }
-            if !cfg.rules.is_empty() {
-                files_with_rules += 1;
-                debug!(
-                    path = %path.display(),
-                    rules = cfg.rules.len(),
-                    "Claude settings: loaded permission rules"
-                );
-            }
-            all_rules.extend(cfg.rules);
-            all_skipped.extend(warnings.into_iter().map(|w| {
-                let (rule, reason) = w
-                    .split_once(" \u{2014} ")
-                    .or_else(|| w.split_once(" -- "))
-                    .map_or((w.as_str(), ""), |(r, d)| (r, d));
-                SkippedPermission {
-                    rule: rule.to_string(),
-                    reason: reason.to_string(),
-                }
-            }));
-        }
-    }
-
-    let mut bypass_blocked = false;
-    if let Some(mode) = applied_mode {
-        let (syn_rules, syn_skipped, blocked) =
-            synthetic_rules_for_default_mode(mode, policy_block);
-        bypass_blocked = blocked;
-        all_skipped.extend(syn_skipped);
-        all_rules.extend(syn_rules);
-    }
-
-    // A blocked bypass, a claimed defaultMode (incl. a typo treated as default), or skip records still resolve (possibly zero rules).
-    // Provenance then reaches `grok inspect` via the outer resolver
-    if all_rules.is_empty()
-        && prompt_policy == PromptPolicy::Ask
-        && !bypass_blocked
-        && default_mode_source.is_none()
-        && all_skipped.is_empty()
-    {
-        return None;
-    }
-
-    if files_with_rules > 1 {
-        info!(
-            files = files_with_rules,
-            total_rules = all_rules.len(),
-            "Claude settings: merged permission rules from multiple files"
-        );
-    }
-
-    // Prefer the first file with explicit permission rules or skip-only parse failures; fall back to the file that provided defaultMode
-    // Never panic: a skip-only / mode-only resolution must always surface.
-    let source_path = primary_source_path
-        .or(default_mode_source)
-        .unwrap_or_else(|| {
-            warn!(
-                cwd = %cwd.display(),
-                skipped = all_skipped.len(),
-                "Claude settings resolution has no settings file provenance; using cwd"
-            );
-            cwd.to_path_buf()
-        });
-
-    Some((
-        PermissionConfig {
-            rules: all_rules,
-            prompt_policy,
-            default_mode_configured: applied_mode.is_some(),
-        },
-        all_skipped,
-        source_path,
-    ))
 }
 
 // ═════════════════════════════════════════════════════════════════════════════

@@ -37,7 +37,7 @@ pub fn resolve_show_thinking_blocks(
     resolve_ui_bool(
         ENV_SHOW_THINKING_BLOCKS,
         "show_thinking_blocks",
-        true,
+        false,
         requirements,
         user,
         managed,
