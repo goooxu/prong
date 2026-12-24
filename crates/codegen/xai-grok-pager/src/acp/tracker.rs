@@ -364,6 +364,9 @@ pub struct AcpUpdateTracker {
     /// Entry currently receiving AgentThoughtChunk deltas.
     /// None when agent isn't thinking.
     current_thinking: Option<EntryId>,
+    /// True while streaming reasoning chunks arrive with `show_thinking_blocks` disabled:
+    /// keeps the status row showing `Thinking…` without inserting a thinking block into scrollback.
+    hidden_thinking_active: bool,
     /// Tool calls in flight, keyed by ACP tool call ID string.
     /// Stores the base ToolCall for field merging with ToolCallUpdate.
     pending_tools: HashMap<String, PendingTool>,
@@ -537,7 +540,7 @@ impl AcpUpdateTracker {
         if let Some(writing) = self.fresh_writing_tool_call() {
             return Some(TurnActivity::WritingToolCall(writing.clone()));
         }
-        if self.current_thinking.is_some() {
+        if self.current_thinking.is_some() || self.hidden_thinking_active {
             return Some(TurnActivity::Thinking);
         }
         if let Some(tool) = self.pending_tools.values().next() {
@@ -1076,6 +1079,7 @@ impl AcpUpdateTracker {
     /// Empty thinking blocks (pre-created but never received content) are removed from scrollback; they'd show a misleading "Thought for 0.0s".
     /// Only blocks that received actual thinking tokens are kept.
     fn finish_thinking(&mut self, scrollback: &mut ScrollbackState) {
+        self.hidden_thinking_active = false;
         if let Some(thinking_id) = self.current_thinking.take() {
             let is_empty = scrollback.get_by_id(thinking_id).is_some_and(
                 |e| matches!(&e.block, RenderBlock::Thinking(t) if t.text().is_empty()),
@@ -1163,14 +1167,18 @@ impl AcpUpdateTracker {
         meta: &NotificationMeta,
         scrollback: &mut ScrollbackState,
     ) -> bool {
-        if !crate::appearance::cache::load_show_thinking_blocks() {
-            return false;
-        }
         let text = match &thought.content {
             acp::ContentBlock::Text(t) => &t.text,
             _ => return false,
         };
         if text.is_empty() {
+            return false;
+        }
+        if !crate::appearance::cache::load_show_thinking_blocks() {
+            if !meta.is_replay && !self.hidden_thinking_active {
+                self.hidden_thinking_active = true;
+                return true;
+            }
             return false;
         }
         let is_replay = meta.is_replay;
