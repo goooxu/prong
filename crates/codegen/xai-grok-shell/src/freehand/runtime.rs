@@ -186,8 +186,14 @@ impl FreehandAgent {
         let saved_len = items.len();
 
         let http = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(30))
+            .pool_max_idle_per_host(2)
+            .pool_idle_timeout(Duration::from_secs(90))
+            .connect_timeout(Duration::from_secs(15))
             .timeout(Duration::from_secs(600))
+            .tcp_nodelay(true)
+            .http2_keep_alive_interval(Duration::from_secs(15))
+            .http2_keep_alive_timeout(Duration::from_secs(5))
+            .http2_keep_alive_while_idle(true)
             .build()
             .context("failed constructing HTTP client")?;
 
@@ -973,6 +979,7 @@ impl FreehandAgent {
             "input": items,
             "stream": stream,
             "store": false,
+            "prompt_cache_key": self.session_id,
         });
         if include_bash_tool {
             body["tools"] = if let Some(ref tk) = self.toolkit {
@@ -984,10 +991,23 @@ impl FreehandAgent {
         if let Some(ref effort) = self.endpoint.reasoning_effort
             && !effort.trim().is_empty()
         {
-            body["reasoning"] = json!({ "effort": effort });
+            body["reasoning"] = json!({
+                "effort": effort,
+                "summary": "concise",
+            });
         }
 
-        let mut req = self.http.post(&url).json(&body);
+        let mut req = self
+            .http
+            .post(&url)
+            .header(
+                reqwest::header::USER_AGENT,
+                format!("prong/{} ({}; {})", env!("CARGO_PKG_VERSION"), std::env::consts::OS, std::env::consts::ARCH),
+            )
+            .json(&body);
+        if stream {
+            req = req.header(reqwest::header::ACCEPT, "text/event-stream");
+        }
         if let Some(token) = bearer {
             req = req.bearer_auth(token);
         }
