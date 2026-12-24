@@ -5,7 +5,7 @@
 #   curl -fsSL https://raw.githubusercontent.com/goooxu/prong/main/install.sh | sh
 #
 # Optional environment variables:
-#   PRONG_VERSION      Release tag to install (default: latest, e.g. v0.1.5)
+#   PRONG_VERSION      Release tag to install (default: latest, e.g. v0.1.6)
 #   PRONG_INSTALL_DIR  Destination directory (default: $HOME/.local/bin)
 #   PRONG_REPO         GitHub repo slug (default: goooxu/prong)
 
