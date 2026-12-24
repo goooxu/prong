@@ -1091,7 +1091,6 @@ async fn reasoning_effort_none_omits_summary_while_high_sets_concise_and_sse_hea
     assert_eq!(json_none["reasoning"], json!({"effort": "none"}));
 }
 
-
 #[tokio::test]
 async fn classifier_query_sends_low_effort_and_falls_back_on_http_422() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1181,6 +1180,7 @@ async fn classifier_query_sends_low_effort_and_falls_back_on_http_422() {
     assert_eq!(b1["reasoning"], json!({"effort": "low"}));
     assert!(out.contains("\"shouldBlock\":false"));
 }
+
 #[test]
 fn compact_harness_meter_formats_tokens_and_elapsed() {
     use xai_grok_shell::freehand::runtime::{format_compact_elapsed, format_compact_tokens};
