@@ -350,10 +350,56 @@ fn default_freehand_effort_options() -> Vec<xai_grok_sampling_types::ReasoningEf
     .collect()
 }
 
+fn catalog_entry_for_model<'a>(
+    catalog: &'a indexmap::IndexMap<String, crate::agent::config::ModelEntry>,
+    model_id: &str,
+) -> Option<&'a crate::agent::config::ModelEntry> {
+    catalog
+        .get(model_id)
+        .or_else(|| catalog.values().find(|e| e.info.model == model_id))
+}
+
+fn catalog_supports_context_window(
+    agent: &MvpAgent,
+    model_id: &str,
+    window: std::num::NonZeroU64,
+) -> bool {
+    let catalog = agent.models_manager.models();
+    catalog_entry_for_model(&catalog, model_id)
+        .is_some_and(|e| e.info.supports_context_window(window))
+}
+
+/// Parse & validate `_meta.contextWindow` on `set_session_model` in `prong` / `--freehand` modes.
+/// Mirrors `--grok`'s `resolve_switch_window`: rejects malformed or unsupported values.
+fn resolve_freehand_switch_window(
+    agent: &MvpAgent,
+    model_id: &str,
+    meta: Option<&acp::Meta>,
+) -> Result<Option<u64>, acp::Error> {
+    let Some(raw) = meta.and_then(|m| m.get(xai_grok_sampling_types::CONTEXT_WINDOW_META_KEY)) else {
+        return Ok(None);
+    };
+    let catalog = agent.models_manager.models();
+    let window = raw
+        .as_u64()
+        .and_then(std::num::NonZeroU64::new)
+        .filter(|w| {
+            catalog_entry_for_model(&catalog, model_id)
+                .is_some_and(|e| e.info.supports_context_window(*w))
+        })
+        .ok_or_else(|| {
+            acp::Error::invalid_params().data(format!(
+                "model '{model_id}' does not support context window {raw}"
+            ))
+        })?;
+    Ok(Some(window.get()))
+}
+
 fn build_session_model_state(
     agent: &MvpAgent,
     active_model: &str,
     active_effort: Option<&str>,
+    active_context_window: Option<u64>,
 ) -> (acp::SessionModelState, Vec<acp::SessionConfigOption>) {
     let mut models = agent.model_state(None);
     let catalog = agent.models_manager.models();
@@ -420,8 +466,8 @@ fn build_session_model_state(
             }
         });
 
-    // Stamp active reasoning effort & capability onto the active model's ACP meta so
-    // Minimal TUI's status bar and `/effort` immediately reflect the session's current effort.
+    // Stamp active reasoning effort, capability & context window onto the active model's ACP meta so
+    // Minimal TUI's status bar, `/effort`, `/context`, and `/context-window` stay in sync.
     if let Some(active_info) = models
         .available_models
         .iter_mut()
@@ -433,6 +479,12 @@ fn build_session_model_state(
             meta.insert("reasoningEffort".into(), json!(eff.as_ref()));
         } else {
             meta.remove("reasoningEffort");
+        }
+        if let Some(cw) = active_context_window.filter(|&w| w > 0) {
+            meta.insert(
+                xai_grok_sampling_types::CONTEXT_WINDOW_META_KEY.into(),
+                json!(cw),
+            );
         }
         active_info.meta = Some(meta);
     }
@@ -519,6 +571,7 @@ pub(crate) async fn handle_new_session(
         agent,
         &endpoint.model,
         endpoint.reasoning_effort.as_deref(),
+        endpoint.context_window,
     );
     let meta = json!({
         "sessionMode": mode.as_str(),
@@ -648,11 +701,12 @@ async fn attach_freehand_session(
 
     let mode = agent.active_session_mode();
     let existing = agent.freehand_host.get_session(session_id);
-    let (model_name, effort_opt, replay_items) = if let Some(handle) = existing {
+    let (model_name, effort_opt, cw_opt, replay_items) = if let Some(handle) = existing {
         let guard = handle.lock().await;
         (
             guard.endpoint.model.clone(),
             guard.endpoint.reasoning_effort.clone(),
+            guard.endpoint.context_window,
             guard.items.clone(),
         )
     } else {
@@ -660,7 +714,7 @@ async fn attach_freehand_session(
             acp::Error::resource_not_found(Some(format!("session not found: {e}")))
         })?;
         let mut endpoint = resolve_agent_endpoint(agent, model_override, effort_override);
-        // Honor the session's persisted model & effort if caller did not explicitly override
+        // Honor the session's persisted model, effort & context window if caller did not override
         if let Ok(raw_cfg) = std::fs::read_to_string(dir.join("config.json"))
             && let Ok(saved_cfg) =
                 serde_json::from_str::<crate::freehand::FreehandEndpointConfig>(&raw_cfg)
@@ -668,6 +722,13 @@ async fn attach_freehand_session(
             let eff = effort_override.or(saved_cfg.reasoning_effort.as_deref());
             if model_override.is_none() && !saved_cfg.model.is_empty() {
                 endpoint = resolve_agent_endpoint(agent, Some(&saved_cfg.model), eff);
+                if let Some(saved_cw) = saved_cfg
+                    .context_window
+                    .and_then(std::num::NonZeroU64::new)
+                    && catalog_supports_context_window(agent, &saved_cfg.model, saved_cw)
+                {
+                    endpoint.context_window = Some(saved_cw.get());
+                }
             } else if effort_override.is_none() && saved_cfg.reasoning_effort.is_some() {
                 endpoint.reasoning_effort = saved_cfg.reasoning_effort;
             }
@@ -727,7 +788,12 @@ async fn attach_freehand_session(
                 .freehand_host
                 .insert_alias(session_id.0.to_string(), handle);
         }
-        (endpoint.model, endpoint.reasoning_effort, items)
+        (
+            endpoint.model,
+            endpoint.reasoning_effort,
+            endpoint.context_window,
+            items,
+        )
     };
 
     if replay && !replay_items.is_empty() {
@@ -738,6 +804,7 @@ async fn attach_freehand_session(
         agent,
         &model_name,
         effort_opt.as_deref(),
+        cw_opt,
     ))
 }
 
@@ -965,16 +1032,30 @@ pub(crate) async fn handle_prompt(
     }
 }
 
-/// Handle `set_session_model` in FreeHand mode (updates active session's model & `config.json`).
+/// Handle `set_session_model` in FreeHand / Prong mode (updates active session's model,
+/// optional `_meta.contextWindow` selection & `config.json`).
 pub(crate) async fn handle_set_model(
     agent: &MvpAgent,
     args: acp::SetSessionModelRequest,
 ) -> Result<acp::SetSessionModelResponse, acp::Error> {
+    let requested_cw =
+        resolve_freehand_switch_window(agent, args.model_id.0.as_ref(), args.meta.as_ref())?;
+
     if let Some(handle) = agent.freehand_host.get_session(&args.session_id) {
         let mut fh = handle.lock().await;
         let effort = fh.endpoint.reasoning_effort.clone();
-        let new_ep =
+        let prev_model = fh.endpoint.model.clone();
+        let prev_cw = fh.endpoint.context_window;
+        let mut new_ep =
             resolve_agent_endpoint(agent, Some(args.model_id.0.as_ref()), effort.as_deref());
+        if let Some(cw) = requested_cw {
+            new_ep.context_window = Some(cw);
+        } else if new_ep.model == prev_model
+            && let Some(cw) = prev_cw.and_then(std::num::NonZeroU64::new)
+            && catalog_supports_context_window(agent, &new_ep.model, cw)
+        {
+            new_ep.context_window = Some(cw.get());
+        }
         fh.endpoint = new_ep.clone();
         fh.sync_toolkit_endpoint().await;
         let _ = atomic_write_json(
@@ -987,8 +1068,19 @@ pub(crate) async fn handle_set_model(
         .freehand_host
         .update_pending(&args.session_id, |p| {
             let effort = p.endpoint.reasoning_effort.clone();
-            p.endpoint =
+            let prev_model = p.endpoint.model.clone();
+            let prev_cw = p.endpoint.context_window;
+            let mut new_ep =
                 resolve_agent_endpoint(agent, Some(args.model_id.0.as_ref()), effort.as_deref());
+            if let Some(cw) = requested_cw {
+                new_ep.context_window = Some(cw);
+            } else if new_ep.model == prev_model
+                && let Some(cw) = prev_cw.and_then(std::num::NonZeroU64::new)
+                && catalog_supports_context_window(agent, &new_ep.model, cw)
+            {
+                new_ep.context_window = Some(cw.get());
+            }
+            p.endpoint = new_ep;
         })
         .is_some()
     {
@@ -1029,6 +1121,7 @@ pub(crate) async fn handle_set_config_option(
             agent,
             &fh.endpoint.model,
             fh.endpoint.reasoning_effort.as_deref(),
+            fh.endpoint.context_window,
         );
         let notif = acp::SessionNotification::new(
             args.session_id.clone(),
@@ -1055,6 +1148,7 @@ pub(crate) async fn handle_set_config_option(
             agent,
             &updated.endpoint.model,
             updated.endpoint.reasoning_effort.as_deref(),
+            updated.endpoint.context_window,
         );
         let notif = acp::SessionNotification::new(
             args.session_id.clone(),
