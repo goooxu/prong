@@ -37,6 +37,7 @@ const DEFAULT_MAX_TOOL_ROUNDS_PER_TURN: usize = 64;
 #[derive(Debug, Clone)]
 pub enum FreehandEvent {
     TextDelta(String),
+    ReasoningDelta(String),
     TextComplete(String),
     ToolCall {
         call_id: String,
@@ -67,7 +68,9 @@ struct ApiResponse {
     output_items: Vec<Value>,
     assistant_text: String,
     input_tokens: u64,
+    cached_tokens: u64,
     output_tokens: u64,
+    reasoning_tokens: u64,
     total_tokens: u64,
     incomplete_details: Option<Value>,
 }
@@ -488,7 +491,9 @@ impl FreehandAgent {
             self.meta.turn += 1;
             self.meta.model_calls += 1;
             self.meta.input_tokens += resp.input_tokens;
+            self.meta.cached_tokens += resp.cached_tokens;
             self.meta.output_tokens += resp.output_tokens;
+            self.meta.reasoning_tokens += resp.reasoning_tokens;
             self.meta.total_tokens += resp.total_tokens;
             if resp.input_tokens > 0 {
                 self.meta.last_context_tokens = resp.input_tokens + resp.output_tokens;
@@ -1075,7 +1080,9 @@ impl FreehandAgent {
                 output_items: fallback_items,
                 assistant_text: streamed_text,
                 input_tokens: 0,
+                cached_tokens: 0,
                 output_tokens: 0,
+                reasoning_tokens: 0,
                 total_tokens: 0,
                 incomplete_details: None,
             })
@@ -1195,6 +1202,15 @@ fn process_sse_line(
             if let Some(delta) = ev.get("delta").and_then(Value::as_str) {
                 streamed_text.push_str(delta);
                 on_event(FreehandEvent::TextDelta(delta.to_string()));
+            }
+        }
+        "response.reasoning_text.delta"
+        | "response.reasoning_summary_text.delta"
+        | "response.reasoning.delta" => {
+            if let Some(delta) = ev.get("delta").and_then(Value::as_str)
+                && !delta.is_empty()
+            {
+                on_event(FreehandEvent::ReasoningDelta(delta.to_string()));
             }
         }
         "response.output_item.done" => {
@@ -1354,8 +1370,24 @@ fn parse_responses_object(val: &Value) -> ApiResponse {
         .and_then(|u| u.get("input_tokens"))
         .and_then(Value::as_u64)
         .unwrap_or(0);
+    let cached_tokens = usage
+        .and_then(|u| {
+            u.get("input_tokens_details")
+                .or_else(|| u.get("prompt_tokens_details"))
+        })
+        .and_then(|d| d.get("cached_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
     let output_tokens = usage
         .and_then(|u| u.get("output_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let reasoning_tokens = usage
+        .and_then(|u| {
+            u.get("output_tokens_details")
+                .or_else(|| u.get("completion_tokens_details"))
+        })
+        .and_then(|d| d.get("reasoning_tokens"))
         .and_then(Value::as_u64)
         .unwrap_or(0);
     let total_tokens = usage
@@ -1371,7 +1403,9 @@ fn parse_responses_object(val: &Value) -> ApiResponse {
         output_items: clean_items,
         assistant_text,
         input_tokens,
+        cached_tokens,
         output_tokens,
+        reasoning_tokens,
         total_tokens,
         incomplete_details,
     }

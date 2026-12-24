@@ -213,6 +213,11 @@ impl FreehandSessionHost {
                                     acp::TextContent::new(delta),
                                 )),
                             ),
+                            FreehandEvent::ReasoningDelta(delta) => {
+                                acp::SessionUpdate::AgentThoughtChunk(acp::ContentChunk::new(
+                                    acp::ContentBlock::Text(acp::TextContent::new(delta)),
+                                ))
+                            }
                             FreehandEvent::TextComplete(_) => continue,
                             FreehandEvent::ToolCall { .. } | FreehandEvent::ToolResult { .. } => {
                                 continue
@@ -933,6 +938,9 @@ pub(crate) async fn handle_prompt(
         while let Some(ev) = ev_rx.recv().await {
             let update = match ev {
                 FreehandEvent::TextDelta(delta) => acp::SessionUpdate::AgentMessageChunk(
+                    acp::ContentChunk::new(acp::ContentBlock::Text(acp::TextContent::new(delta))),
+                ),
+                FreehandEvent::ReasoningDelta(delta) => acp::SessionUpdate::AgentThoughtChunk(
                     acp::ContentChunk::new(acp::ContentBlock::Text(acp::TextContent::new(delta))),
                 ),
                 FreehandEvent::TextComplete(_) => continue,
