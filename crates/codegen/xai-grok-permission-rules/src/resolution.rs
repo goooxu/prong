@@ -506,14 +506,10 @@ async fn resolve_permissions_with_provenance_inner(
         UserDefaultModeLoad::Apply
     };
 
-    // Phase 2 cutoff: skip the .claude/ fallback once the user has imported.
-    // Native config-derived permissions still apply.
-    let skip_claude = is_claude_import_marked_with_log("resolve_permissions_with_provenance");
-    let settings_json = if skip_claude {
-        None
-    } else {
-        resolve_claude_settings_inner(cwd, project_trusted, policy_block, user_mode_load)
-    };
+    // Claude Code `.claude/settings*.json` compatibility is removed; Prong reads native
+    // `/etc/prong/`, `~/.prong/`, and `.prong/` permission layers only.
+    let _ = (policy_block, user_mode_load);
+    let settings_json: Option<(PermissionConfig, Vec<SkippedPermission>, PathBuf)> = None;
 
     let mut all_rules: Vec<Sourced<PermissionRule>> = Vec::new();
     all_rules.extend(load_requirements_permissions());
@@ -593,6 +589,7 @@ async fn resolve_permissions_with_provenance_inner(
 /// Merge Claude allow/deny/ask across scopes so global grants survive a project file. `defaultMode` is most-specific-wins; an unrecognized value still claims the slot.
 /// `bypassPermissions` is catch-all allow unless the yolo pin skips it; `acceptEdits`/`dontAsk`/`auto` map to synthetic allow, deny, and classifier. Synthetics are fallbacks.
 /// Untrusted folders load only global `~/.claude`; project rules and `defaultMode` are dropped.
+#[cfg(test)]
 fn resolve_claude_settings_inner(
     cwd: &Path,
     project_trusted: bool,

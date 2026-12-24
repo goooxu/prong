@@ -297,22 +297,19 @@ impl VendorCompat {
 impl Default for VendorCompat {
     fn default() -> Self {
         Self {
-            skills: true,
-            rules: true,
-            agents: true,
-            mcps: true,
-            hooks: true,
-            sessions: true,
+            skills: false,
+            rules: false,
+            agents: false,
+            mcps: false,
+            hooks: false,
+            sessions: false,
         }
     }
 }
 
-/// Bare file names, no path separators: read_file matches them against `Path::file_name()`; `agent_filenames()` prepends them to the vendor-gated `.claude/` paths.
+/// Bare file names, no path separators: read_file matches them against `Path::file_name()`.
 pub const INSTRUCTION_FILENAMES: &[&str] = &[
     "Agents.md",
-    "Claude.md",
-    "CLAUDE.md",
-    "CLAUDE.local.md",
     "AGENT.md",
     "AGENTS.md",
 ];
@@ -400,54 +397,24 @@ impl CompatConfig {
         }
     }
 
-    /// Config directories that may contain `skills/` subdirectories, in priority order. `.grok` and `.agents` are always included; `.claude` and
-    /// `.cursor` are gated on their respective `skills` cell.
+    /// Config directories that may contain `skills/` subdirectories, in priority order.
     pub fn skill_config_dirs(&self) -> Vec<&'static str> {
-        let mut dirs = vec![".prong", ".agents"];
-        if self.claude.skills {
-            dirs.push(".claude");
-        }
-        if self.cursor.skills {
-            dirs.push(".cursor");
-        }
-        dirs
+        vec![".prong", ".agents"]
     }
 
-    /// Subdirectories scanned for `*.md` rules files. `.prong/rules` is always included;
-    /// `.claude/rules` and `.cursor/rules` are gated on their respective `rules` cell.
+    /// Subdirectories scanned for `*.md` rules files.
     pub fn rules_dirs(&self) -> Vec<&'static str> {
-        let mut dirs = vec![".prong/rules"];
-        if self.claude.rules {
-            dirs.push(".claude/rules");
-        }
-        if self.cursor.rules {
-            dirs.push(".cursor/rules");
-        }
-        dirs
+        vec![".prong/rules"]
     }
 
-    /// Filenames (and relative paths) recognized as project-instruction files. The generic names are always included; the
-    /// `.claude/`-prefixed entries are gated on `claude.agents`.
+    /// Filenames recognized as project-instruction files.
     pub fn agent_filenames(&self) -> Vec<&'static str> {
-        let mut names = INSTRUCTION_FILENAMES.to_vec();
-        if self.claude.agents {
-            names.push(".claude/CLAUDE.md");
-            names.push(".claude/CLAUDE.local.md");
-        }
-        names
+        INSTRUCTION_FILENAMES.to_vec()
     }
 
-    /// Home-level vendor directories scanned for AGENTS.md / rules files (e.g. `~/.claude`, `~/.cursor`). `.claude` is
-    /// gated on `claude.agents` and `.cursor` on `cursor.agents`.
+    /// Home-level vendor directories scanned for AGENTS.md / rules files (third-party vendor compat removed).
     pub fn agents_home_dirs(&self) -> Vec<&'static str> {
-        let mut dirs = Vec::new();
-        if self.claude.agents {
-            dirs.push(".claude");
-        }
-        if self.cursor.agents {
-            dirs.push(".cursor");
-        }
-        dirs
+        Vec::new()
     }
 }
 

@@ -2,12 +2,6 @@ use std::path::PathBuf;
 
 pub use xai_dirs::{default_grok_home, grok_home, user_grok_home};
 
-#[cfg(target_os = "macos")]
-const CLAUDE_MANAGED_SETTINGS_PATH: &str =
-    "/Library/Application Support/ClaudeCode/managed-settings.json";
-#[cfg(target_os = "linux")]
-const CLAUDE_MANAGED_SETTINGS_PATH: &str = "/etc/claude-code/managed-settings.json";
-
 /// Canonical grok application path: `$GROK_HOME/bin/grok` (Unix) or `grok.exe` (Windows).
 pub fn grok_application() -> PathBuf {
     grok_application_in(&grok_home())
@@ -32,26 +26,12 @@ pub fn system_config_dir() -> Option<PathBuf> {
     }
 }
 
-/// System path for the managed-settings.json used for settings compat, if it exists.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-pub fn claude_managed_settings_path() -> Option<PathBuf> {
-    let path = PathBuf::from(CLAUDE_MANAGED_SETTINGS_PATH);
-    path.exists().then_some(path)
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+/// Claude Code managed-settings compatibility is removed; Prong only reads `/etc/prong/`.
 pub fn claude_managed_settings_path() -> Option<PathBuf> {
     None
 }
 
-/// The platform path where managed-settings.json would live for settings compat, whether or not it exists.
-/// `None` on unsupported platforms.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-pub fn claude_managed_settings_probe_path() -> Option<PathBuf> {
-    Some(PathBuf::from(CLAUDE_MANAGED_SETTINGS_PATH))
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+/// Claude Code managed-settings compatibility is removed; Prong only reads `/etc/prong/`.
 pub fn claude_managed_settings_probe_path() -> Option<PathBuf> {
     None
 }

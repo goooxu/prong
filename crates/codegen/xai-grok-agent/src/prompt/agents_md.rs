@@ -243,32 +243,6 @@ async fn read_agents_config_with_roots(
 
     let mut home_roots = Vec::new();
     add_discovery_root(&mut home_roots, grok_home, true, HOME_RULES_DIRS);
-    if let Some(home) = &home_dir {
-        if compat.claude.agents || compat.claude.rules {
-            add_discovery_root(
-                &mut home_roots,
-                home.join(".claude"),
-                compat.claude.agents,
-                if compat.claude.rules {
-                    HOME_RULES_DIRS
-                } else {
-                    &[]
-                },
-            );
-        }
-        if compat.cursor.agents || compat.cursor.rules {
-            add_discovery_root(
-                &mut home_roots,
-                home.join(".cursor"),
-                compat.cursor.agents,
-                if compat.cursor.rules {
-                    HOME_RULES_DIRS
-                } else {
-                    &[]
-                },
-            );
-        }
-    }
     // Overlap with a built-in rules dir is resolved per file by `add_discovered_candidate`
     let mut configured_roots: Vec<DiscoveryRoot> = Vec::new();
     for dir in paths.rule_dirs(home_dir.as_deref()) {
@@ -406,7 +380,7 @@ fn render_agents_md(configs: &[AgentConfigFile]) -> Option<String> {
         section.push('\n');
     }
 
-    section.push_str("\nFollow these instructions exactly. When working in subdirectories not listed above, check for additional project instruction files (AGENTS.md, Claude.md, etc.).");
+    section.push_str("\nFollow these instructions exactly. When working in subdirectories not listed above, check for additional project instruction files (AGENTS.md, etc.).");
     section.push_str("\n</system-reminder>");
 
     Some(section)

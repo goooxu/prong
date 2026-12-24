@@ -115,13 +115,11 @@ pub fn managed_settings() -> &'static ManagedSettings {
 /// Reads the managed settings from disk now, for a long-lived process that must see a changed
 /// policy rather than the one [`managed_settings`] kept.
 pub fn load_managed_settings() -> ManagedSettings {
-    let claude = xai_grok_config::claude_managed_settings_path()
-        .and_then(|path| read_managed_settings_json(&path).map(|json| (json, path)));
     let toml_layers = managed_toml_policy_layers(
         xai_grok_config::managed_config_layers(),
         xai_grok_config::requirements_layers(),
     );
-    resolve_managed_settings(claude, toml_layers)
+    resolve_managed_settings(None, toml_layers)
 }
 
 /// Tier-tag the on-disk TOML layers. Split from [`load_managed_settings`] so a
@@ -364,6 +362,7 @@ fn apply_policy_source(
     }
 }
 
+#[cfg(test)]
 fn read_managed_settings_json(path: &Path) -> Option<serde_json::Value> {
     let content = match std::fs::read_to_string(path) {
         Ok(c) => c,
