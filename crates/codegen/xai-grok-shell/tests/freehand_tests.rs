@@ -1106,6 +1106,7 @@ fn compact_harness_meter_formats_tokens_and_elapsed() {
 
     assert_eq!(format_compact_elapsed(1.8), "1.8s");
     assert_eq!(format_compact_elapsed(59.4), "59.4s");
+    assert_eq!(format_compact_elapsed(59.96), "1m0s");
     assert_eq!(format_compact_elapsed(139.4), "2m19s");
     assert_eq!(format_compact_elapsed(3725.0), "1h2m5s");
 }

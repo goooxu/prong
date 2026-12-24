@@ -1226,7 +1226,7 @@ pub fn format_compact_tokens(n: u64) -> String {
 /// Format elapsed seconds compactly for the `[harness]` meter (`1.8s`, `2m19s`, `1h2m5s`).
 pub fn format_compact_elapsed(secs: f64) -> String {
     let clamped = secs.max(0.0);
-    if clamped < 60.0 {
+    if clamped < 59.95 {
         return format!("{clamped:.1}s");
     }
     let total = clamped.round() as u64;
