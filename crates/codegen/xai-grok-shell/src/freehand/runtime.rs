@@ -230,6 +230,17 @@ impl FreehandAgent {
         self.toolkit = Some(toolkit);
     }
 
+    /// System instructions sent to the model: base `prompt.md` plus any discovered `AGENTS.md` /
+    /// `.prong/rules/*.md` project instructions when running in default `prong` mode.
+    fn effective_instructions(&self) -> String {
+        match self.toolkit.as_ref().and_then(|tk| tk.project_instructions()) {
+            Some(extra) if !extra.trim().is_empty() => {
+                format!("{}\n\n{}", self.prompt.trim_end(), extra.trim_start())
+            }
+            _ => self.prompt.clone(),
+        }
+    }
+
     /// Disable per-turn git workspace snapshots (used by child subagents).
     pub(crate) fn disable_snapshots(&mut self, reason: impl Into<String>) {
         self.snapshots = WorkspaceSnapshots::disabled(&self.session_dir, &self.cwd, reason);
@@ -849,8 +860,9 @@ impl FreehandAgent {
         cancel: &CancellationToken,
         on_event: &mut impl FnMut(FreehandEvent),
     ) -> Result<ApiResponse> {
+        let instructions = self.effective_instructions();
         match self
-            .send_responses_request(&self.prompt.clone(), &self.items.clone(), true, cancel, on_event)
+            .send_responses_request(&instructions, &self.items.clone(), true, cancel, on_event)
             .await
         {
             Ok(resp) => Ok(resp),
@@ -866,7 +878,7 @@ impl FreehandAgent {
                 self.edited_pending = false;
                 on_event(FreehandEvent::HarnessNote(note));
                 self.save_transcript(true)?;
-                self.send_responses_request(&self.prompt.clone(), &self.items.clone(), true, cancel, on_event)
+                self.send_responses_request(&instructions, &self.items.clone(), true, cancel, on_event)
                     .await
                     .map_err(ApiCallError::into_anyhow)
             }

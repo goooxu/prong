@@ -119,6 +119,7 @@ pub(crate) struct ProngToolkit {
     permissions: PermissionHandle,
     endpoint: Arc<RwLock<FreehandEndpointConfig>>,
     cached_schemas: Vec<Value>,
+    project_instructions: Option<String>,
     live_stats: Option<Arc<parking_lot::Mutex<ChildLiveStats>>>,
 }
 
@@ -163,6 +164,27 @@ pub(crate) fn tool_definitions_to_responses_schemas(defs: &[ToolDefinition]) -> 
         .collect()
 }
 
+/// Discover `AGENTS.md` and `.prong/rules/*.md` instructions for default `prong` mode.
+pub async fn discover_prong_agents_md(cwd: &std::path::Path) -> Option<String> {
+    let configs = xai_grok_agent::prompt::agents_md::read_agents_config_with_paths(
+        &cwd.to_string_lossy(),
+        xai_grok_config::compat::CompatConfig::default(),
+        &Default::default(),
+        true,
+    )
+    .await;
+    xai_grok_agent::prompt::agents_md::format_agents_md_section(&configs)
+}
+
+fn strip_system_reminder_tags(section: &str) -> String {
+    section
+        .trim()
+        .trim_start_matches("<system-reminder>")
+        .trim_end_matches("</system-reminder>")
+        .trim()
+        .to_string()
+}
+
 /// Standalone helper used by unit tests to verify all 17 Grok tool schemas build cleanly.
 pub async fn build_default_prong_tool_schemas(cwd: PathBuf, session_dir: PathBuf) -> Result<Vec<Value>> {
     let (notif_tx, _notif_rx) = mpsc::unbounded_channel();
@@ -205,6 +227,7 @@ impl ProngToolkit {
         let endpoint = Arc::new(RwLock::new(opts.endpoint.clone()));
 
         // 1. Permission manager (full Grok security review + Auto-review LLM classifier)
+        let owns_permissions = opts.inherited_permissions.is_none();
         let permissions = match opts.inherited_permissions {
             Some(existing) => existing,
             None => {
@@ -221,6 +244,18 @@ impl ProngToolkit {
                 .await
             }
         };
+
+        // 1b. Discover project AGENTS.md & `.prong/rules/*.md` instructions and inject them
+        // into both the model's system prompt and Auto-review's `project_instructions` slot.
+        let project_instructions = discover_prong_agents_md(&opts.cwd).await;
+        if owns_permissions
+            && let Some(ref section) = project_instructions
+        {
+            let body = strip_system_reminder_tags(section);
+            if !body.is_empty() {
+                permissions.set_project_instructions(Some(body));
+            }
+        }
 
         // 2. Notification stream (forwards live bash chunks, backgrounded-task UI updates,
         // and completed-task auto-wake triggers to Minimal TUI & the parent session wake loop).
@@ -486,8 +521,14 @@ impl ProngToolkit {
             permissions,
             endpoint,
             cached_schemas,
+            project_instructions,
             live_stats: None,
         })
+    }
+
+    /// Formatted `AGENTS.md` / `.prong/rules/*.md` project instructions section, if any.
+    pub(crate) fn project_instructions(&self) -> Option<&str> {
+        self.project_instructions.as_deref()
     }
 
     fn set_live_stats(&mut self, stats: Arc<parking_lot::Mutex<ChildLiveStats>>) {

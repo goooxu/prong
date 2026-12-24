@@ -1090,3 +1090,22 @@ async fn reasoning_effort_none_omits_summary_while_high_sets_concise_and_sse_hea
     let json_none: Value = serde_json::from_str(body_none).unwrap();
     assert_eq!(json_none["reasoning"], json!({"effort": "none"}));
 }
+
+#[tokio::test]
+async fn prong_mode_discovers_project_agents_md_instructions() {
+    use xai_grok_shell::freehand::prong_tools::discover_prong_agents_md;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("workspace");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::write(
+        repo.join("AGENTS.md"),
+        "# Project Rules\nNEVER access files outside this workspace.\n",
+    )
+    .unwrap();
+
+    let section = discover_prong_agents_md(&repo)
+        .await
+        .expect("AGENTS.md must be discovered in default prong mode");
+    assert!(section.contains("NEVER access files outside this workspace."));
+}
