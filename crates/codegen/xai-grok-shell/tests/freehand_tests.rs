@@ -1091,25 +1091,6 @@ async fn reasoning_effort_none_omits_summary_while_high_sets_concise_and_sse_hea
     assert_eq!(json_none["reasoning"], json!({"effort": "none"}));
 }
 
-#[test]
-fn compact_harness_meter_formats_tokens_and_elapsed() {
-    use xai_grok_shell::freehand::runtime::{format_compact_elapsed, format_compact_tokens};
-
-    assert_eq!(format_compact_tokens(59), "59");
-    assert_eq!(format_compact_tokens(999), "999");
-    assert_eq!(format_compact_tokens(6_564), "6.6k");
-    assert_eq!(format_compact_tokens(69_472), "69.5k");
-    assert_eq!(format_compact_tokens(256_000), "256k");
-    assert_eq!(format_compact_tokens(954_245), "954.2k");
-    assert_eq!(format_compact_tokens(1_000_000), "1M");
-    assert_eq!(format_compact_tokens(1_048_576), "1.05M");
-
-    assert_eq!(format_compact_elapsed(1.8), "1.8s");
-    assert_eq!(format_compact_elapsed(59.4), "59.4s");
-    assert_eq!(format_compact_elapsed(59.96), "1m0s");
-    assert_eq!(format_compact_elapsed(139.4), "2m19s");
-    assert_eq!(format_compact_elapsed(3725.0), "1h2m5s");
-}
 
 #[tokio::test]
 async fn classifier_query_sends_low_effort_and_falls_back_on_http_422() {
@@ -1199,4 +1180,23 @@ async fn classifier_query_sends_low_effort_and_falls_back_on_http_422() {
     assert!(b1.get("text").is_none(), "422 fallback should omit json_schema");
     assert_eq!(b1["reasoning"], json!({"effort": "low"}));
     assert!(out.contains("\"shouldBlock\":false"));
+}
+#[test]
+fn compact_harness_meter_formats_tokens_and_elapsed() {
+    use xai_grok_shell::freehand::runtime::{format_compact_elapsed, format_compact_tokens};
+
+    assert_eq!(format_compact_tokens(59), "59");
+    assert_eq!(format_compact_tokens(999), "999");
+    assert_eq!(format_compact_tokens(6_564), "6.6k");
+    assert_eq!(format_compact_tokens(69_472), "69.5k");
+    assert_eq!(format_compact_tokens(256_000), "256k");
+    assert_eq!(format_compact_tokens(954_245), "954.2k");
+    assert_eq!(format_compact_tokens(1_000_000), "1M");
+    assert_eq!(format_compact_tokens(1_048_576), "1.05M");
+
+    assert_eq!(format_compact_elapsed(1.8), "1.8s");
+    assert_eq!(format_compact_elapsed(59.4), "59.4s");
+    assert_eq!(format_compact_elapsed(59.96), "1m0s");
+    assert_eq!(format_compact_elapsed(139.4), "2m19s");
+    assert_eq!(format_compact_elapsed(3725.0), "1h2m5s");
 }
