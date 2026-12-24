@@ -13,15 +13,6 @@ use crate::types::{
     PatternMode, PermissionConfig, PermissionRule, PromptPolicy, RuleAction, ToolFilter,
 };
 
-/// Whether user/project/local files should apply their own `defaultMode`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum UserDefaultModeLoad {
-    /// Apply most-specific user/project/local `defaultMode`.
-    Apply,
-    /// Managed-settings already owns the mode; load allow/deny/ask only.
-    SkipManagedOwns,
-}
-
 /// Synthetic rules and skip records for `acceptEdits` / `bypassPermissions`.
 ///
 /// Shared by managed and user-tier application so pin handling cannot drift.
@@ -370,17 +361,6 @@ pub struct ResolvedPermissions {
 pub struct SkippedPermission {
     pub rule: String,
     pub reason: String,
-}
-
-fn tag_with_source(
-    target: &mut Vec<Sourced<PermissionRule>>,
-    rules: Vec<PermissionRule>,
-    source: RequirementSource,
-) {
-    target.extend(rules.into_iter().map(|rule| Sourced {
-        value: rule,
-        source: source.clone(),
-    }));
 }
 
 /// Whether an Allow rule is a blanket `--yolo` substitute the pin must drop.
