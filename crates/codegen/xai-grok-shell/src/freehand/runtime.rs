@@ -379,19 +379,18 @@ impl FreehandAgent {
         let window_part = match self.endpoint.context_window {
             Some(w) if w > 0 => {
                 let pct = (used as f64 / w as f64 * 100.0).min(999.9);
-                format!("/{w} ({pct:.0}%)")
+                format!("/{} ({pct:.0}%)", format_compact_tokens(w))
             }
             _ => String::new(),
         };
-        let elapsed = self.elapsed_secs();
         format!(
-            "[harness] turn {} | context {}{} tokens | total in {} out {} | elapsed {:.1}s",
+            "[harness] turn {} | context {}{} | total in {} out {} | elapsed {}",
             self.meta.turn,
-            used,
+            format_compact_tokens(used),
             window_part,
-            self.meta.input_tokens,
-            self.meta.output_tokens,
-            elapsed
+            format_compact_tokens(self.meta.input_tokens),
+            format_compact_tokens(self.meta.output_tokens),
+            format_compact_elapsed(self.elapsed_secs())
         )
     }
 
@@ -1205,6 +1204,39 @@ impl FreehandAgent {
             format!("{combined}\n[exit code: {exit_code}]")
         };
         (exit_code, formatted)
+    }
+}
+
+/// Format token counts compactly for the `[harness]` meter (`59`, `6.6k`, `256k`, `1.05M`).
+pub fn format_compact_tokens(n: u64) -> String {
+    if n < 1_000 {
+        return n.to_string();
+    }
+    if n < 999_950 {
+        let k = n as f64 / 1_000.0;
+        let s = format!("{k:.1}");
+        return format!("{}k", s.strip_suffix(".0").unwrap_or(&s));
+    }
+    let m = n as f64 / 1_000_000.0;
+    let s = format!("{m:.2}");
+    let trimmed = s.trim_end_matches('0').trim_end_matches('.');
+    format!("{trimmed}M")
+}
+
+/// Format elapsed seconds compactly for the `[harness]` meter (`1.8s`, `2m19s`, `1h2m5s`).
+pub fn format_compact_elapsed(secs: f64) -> String {
+    let clamped = secs.max(0.0);
+    if clamped < 60.0 {
+        return format!("{clamped:.1}s");
+    }
+    let total = clamped.round() as u64;
+    let h = total / 3600;
+    let m = (total % 3600) / 60;
+    let s = total % 60;
+    if h > 0 {
+        format!("{h}h{m}m{s}s")
+    } else {
+        format!("{m}m{s}s")
     }
 }
 

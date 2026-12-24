@@ -1090,3 +1090,22 @@ async fn reasoning_effort_none_omits_summary_while_high_sets_concise_and_sse_hea
     let json_none: Value = serde_json::from_str(body_none).unwrap();
     assert_eq!(json_none["reasoning"], json!({"effort": "none"}));
 }
+
+#[test]
+fn compact_harness_meter_formats_tokens_and_elapsed() {
+    use xai_grok_shell::freehand::runtime::{format_compact_elapsed, format_compact_tokens};
+
+    assert_eq!(format_compact_tokens(59), "59");
+    assert_eq!(format_compact_tokens(999), "999");
+    assert_eq!(format_compact_tokens(6_564), "6.6k");
+    assert_eq!(format_compact_tokens(69_472), "69.5k");
+    assert_eq!(format_compact_tokens(256_000), "256k");
+    assert_eq!(format_compact_tokens(954_245), "954.2k");
+    assert_eq!(format_compact_tokens(1_000_000), "1M");
+    assert_eq!(format_compact_tokens(1_048_576), "1.05M");
+
+    assert_eq!(format_compact_elapsed(1.8), "1.8s");
+    assert_eq!(format_compact_elapsed(59.4), "59.4s");
+    assert_eq!(format_compact_elapsed(139.4), "2m19s");
+    assert_eq!(format_compact_elapsed(3725.0), "1h2m5s");
+}
