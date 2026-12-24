@@ -1777,6 +1777,7 @@ pub(super) fn apply_session_event(
             true
         }
         XaiSessionUpdate::HarnessNote { text } => {
+            session.tracker.finish_streaming_blocks(scrollback);
             scrollback.push_block(RenderBlock::system(text.clone()));
             true
         }

@@ -991,10 +991,15 @@ impl FreehandAgent {
         if let Some(ref effort) = self.endpoint.reasoning_effort
             && !effort.trim().is_empty()
         {
-            body["reasoning"] = json!({
-                "effort": effort,
-                "summary": "concise",
-            });
+            let trimmed = effort.trim();
+            if trimmed.eq_ignore_ascii_case("none") {
+                body["reasoning"] = json!({ "effort": trimmed });
+            } else {
+                body["reasoning"] = json!({
+                    "effort": trimmed,
+                    "summary": "concise",
+                });
+            }
         }
 
         let mut req = self
