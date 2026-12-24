@@ -92,12 +92,6 @@ Welcome to Prong! Before starting, configure an API endpoint (OpenAI Responses A
      # Optional: pin a default model ID from GET /v1/models (otherwise picks the first model)
      # [models]
      # default = \"org/my-local-model\"
-     #
-     # Optional: override reasoning effort levels per model (default menu: low, medium, high, xhigh, max;
-     # allowed values: none, minimal, low, medium, high, xhigh, max; set supports_reasoning_effort = false to disable):
-     # [model.\"org/my-local-model\"]
-     # reasoning_efforts = [\"low\", \"medium\", \"high\", \"max\"]
-     # reasoning_effort = \"high\"
 
    b) Single explicit model entry (omit `env_key` for keyless endpoints):
 
@@ -120,6 +114,18 @@ Welcome to Prong! Before starting, configure an API endpoint (OpenAI Responses A
      model = \"my-model\"
      base_url = \"https://api.example.com/v1\"
      auth_provider = \"vault\"
+
+4) Optional per-model overrides (applies to any [model.*] entry in 1–3 above, including models discovered via models_base_url):
+
+     [model.\"org/my-local-model\"]
+     # Context window in tokens (defaults to 256000 when omitted)
+     context_window = 131072
+     # Optional selectable window sizes for runtime `/context-window` switching (all 3 modes)
+     # context_windows = [131072, 262144]
+     # Reasoning effort menu (default: low, medium, high, xhigh, max; allowed: none, minimal, low, medium, high, xhigh, max)
+     # Set `supports_reasoning_effort = false` to disable `/effort` for non-reasoning models
+     # reasoning_efforts = [\"low\", \"medium\", \"high\", \"max\"]
+     # reasoning_effort = \"high\"
 
 Session modes: default `prong` (~/.prong/sessions/, FreeHand loop + 17 local tools + Auto-review), `--grok` (~/.grok/sessions/), or `--freehand` (~/.freehand/sessions/).";
 
