@@ -37,6 +37,10 @@ const DEFAULT_MAX_TOOL_ROUNDS_PER_TURN: usize = 64;
 #[derive(Debug, Clone)]
 pub enum FreehandEvent {
     TextDelta(String),
+    ReasoningDelta {
+        delta: String,
+        stream_start_ms: i64,
+    },
     TextComplete(String),
     ToolCall {
         call_id: String,
@@ -67,7 +71,9 @@ struct ApiResponse {
     output_items: Vec<Value>,
     assistant_text: String,
     input_tokens: u64,
+    cached_tokens: u64,
     output_tokens: u64,
+    reasoning_tokens: u64,
     total_tokens: u64,
     incomplete_details: Option<Value>,
 }
@@ -180,8 +186,14 @@ impl FreehandAgent {
         let saved_len = items.len();
 
         let http = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(30))
+            .pool_max_idle_per_host(2)
+            .pool_idle_timeout(Duration::from_secs(90))
+            .connect_timeout(Duration::from_secs(15))
             .timeout(Duration::from_secs(600))
+            .tcp_nodelay(true)
+            .http2_keep_alive_interval(Duration::from_secs(15))
+            .http2_keep_alive_timeout(Duration::from_secs(5))
+            .http2_keep_alive_while_idle(true)
             .build()
             .context("failed constructing HTTP client")?;
 
@@ -488,7 +500,9 @@ impl FreehandAgent {
             self.meta.turn += 1;
             self.meta.model_calls += 1;
             self.meta.input_tokens += resp.input_tokens;
+            self.meta.cached_tokens += resp.cached_tokens;
             self.meta.output_tokens += resp.output_tokens;
+            self.meta.reasoning_tokens += resp.reasoning_tokens;
             self.meta.total_tokens += resp.total_tokens;
             if resp.input_tokens > 0 {
                 self.meta.last_context_tokens = resp.input_tokens + resp.output_tokens;
@@ -965,6 +979,7 @@ impl FreehandAgent {
             "input": items,
             "stream": stream,
             "store": false,
+            "prompt_cache_key": self.session_id,
         });
         if include_bash_tool {
             body["tools"] = if let Some(ref tk) = self.toolkit {
@@ -976,10 +991,28 @@ impl FreehandAgent {
         if let Some(ref effort) = self.endpoint.reasoning_effort
             && !effort.trim().is_empty()
         {
-            body["reasoning"] = json!({ "effort": effort });
+            let trimmed = effort.trim();
+            if trimmed.eq_ignore_ascii_case("none") {
+                body["reasoning"] = json!({ "effort": trimmed });
+            } else {
+                body["reasoning"] = json!({
+                    "effort": trimmed,
+                    "summary": "concise",
+                });
+            }
         }
 
-        let mut req = self.http.post(&url).json(&body);
+        let mut req = self
+            .http
+            .post(&url)
+            .header(
+                reqwest::header::USER_AGENT,
+                format!("prong/{} ({}; {})", env!("CARGO_PKG_VERSION"), std::env::consts::OS, std::env::consts::ARCH),
+            )
+            .json(&body);
+        if stream {
+            req = req.header(reqwest::header::ACCEPT, "text/event-stream");
+        }
         if let Some(token) = bearer {
             req = req.bearer_auth(token);
         }
@@ -987,6 +1020,7 @@ impl FreehandAgent {
             req = req.header(k.as_str(), v.as_str());
         }
 
+        let stream_start_ms = Utc::now().timestamp_millis();
         let resp = tokio::select! {
             _ = cancel.cancelled() => {
                 return Err(ApiCallError::Transport(anyhow::anyhow!("cancelled by user")));
@@ -1040,6 +1074,7 @@ impl FreehandAgent {
                 let line_bytes: Vec<u8> = buf.drain(..=idx).collect();
                 process_sse_line(
                     &line_bytes,
+                    stream_start_ms,
                     &mut streamed_text,
                     &mut fallback_items,
                     &mut completed_response,
@@ -1051,6 +1086,7 @@ impl FreehandAgent {
         if !buf.is_empty() {
             process_sse_line(
                 &buf,
+                stream_start_ms,
                 &mut streamed_text,
                 &mut fallback_items,
                 &mut completed_response,
@@ -1075,7 +1111,9 @@ impl FreehandAgent {
                 output_items: fallback_items,
                 assistant_text: streamed_text,
                 input_tokens: 0,
+                cached_tokens: 0,
                 output_tokens: 0,
+                reasoning_tokens: 0,
                 total_tokens: 0,
                 incomplete_details: None,
             })
@@ -1172,6 +1210,7 @@ impl FreehandAgent {
 
 fn process_sse_line(
     line_bytes: &[u8],
+    stream_start_ms: i64,
     streamed_text: &mut String,
     fallback_items: &mut Vec<Value>,
     completed_response: &mut Option<Value>,
@@ -1195,6 +1234,18 @@ fn process_sse_line(
             if let Some(delta) = ev.get("delta").and_then(Value::as_str) {
                 streamed_text.push_str(delta);
                 on_event(FreehandEvent::TextDelta(delta.to_string()));
+            }
+        }
+        "response.reasoning_text.delta"
+        | "response.reasoning_summary_text.delta"
+        | "response.reasoning.delta" => {
+            if let Some(delta) = ev.get("delta").and_then(Value::as_str)
+                && !delta.is_empty()
+            {
+                on_event(FreehandEvent::ReasoningDelta {
+                    delta: delta.to_string(),
+                    stream_start_ms,
+                });
             }
         }
         "response.output_item.done" => {
@@ -1354,8 +1405,24 @@ fn parse_responses_object(val: &Value) -> ApiResponse {
         .and_then(|u| u.get("input_tokens"))
         .and_then(Value::as_u64)
         .unwrap_or(0);
+    let cached_tokens = usage
+        .and_then(|u| {
+            u.get("input_tokens_details")
+                .or_else(|| u.get("prompt_tokens_details"))
+        })
+        .and_then(|d| d.get("cached_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
     let output_tokens = usage
         .and_then(|u| u.get("output_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let reasoning_tokens = usage
+        .and_then(|u| {
+            u.get("output_tokens_details")
+                .or_else(|| u.get("completion_tokens_details"))
+        })
+        .and_then(|d| d.get("reasoning_tokens"))
         .and_then(Value::as_u64)
         .unwrap_or(0);
     let total_tokens = usage
@@ -1371,7 +1438,9 @@ fn parse_responses_object(val: &Value) -> ApiResponse {
         output_items: clean_items,
         assistant_text,
         input_tokens,
+        cached_tokens,
         output_tokens,
+        reasoning_tokens,
         total_tokens,
         incomplete_details,
     }

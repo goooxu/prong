@@ -1064,6 +1064,14 @@ impl AcpUpdateTracker {
         self.orphan_updates.clear();
         self.skip_next_skill_body = false;
     }
+    /// Finish any active streaming thinking / assistant-message block without clearing
+    /// turn-level state (used before inserting an inline system note such as `[harness]`).
+    pub fn finish_streaming_blocks(&mut self, scrollback: &mut ScrollbackState) {
+        self.finish_thinking(scrollback);
+        if let Some(agent_id) = self.current_agent_msg.take() {
+            scrollback.finish_running(agent_id);
+        }
+    }
     /// Finish the current thinking block, passing elapsed time to the entry.
     /// Empty thinking blocks (pre-created but never received content) are removed from scrollback; they'd show a misleading "Thought for 0.0s".
     /// Only blocks that received actual thinking tokens are kept.

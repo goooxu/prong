@@ -299,6 +299,7 @@ pub(super) fn handle_session_notification_with_origin(
         | XaiSessionUpdate::AutoCompactCancelled { .. }
         | XaiSessionUpdate::RetryState(_)
         | XaiSessionUpdate::ImageDropped { .. }
+        | XaiSessionUpdate::HarnessNote { .. }
         | XaiSessionUpdate::MemoryFlushCompleted { .. }
         | XaiSessionUpdate::MemoryCaptureActivity { .. }
         | XaiSessionUpdate::MemoryDreamCompleted { .. }
@@ -1773,6 +1774,11 @@ pub(super) fn apply_session_event(
             let message = notes.join("\n");
             tracing::info!("Image dropped: {message}");
             scrollback.push_block(RenderBlock::system(message));
+            true
+        }
+        XaiSessionUpdate::HarnessNote { text } => {
+            session.tracker.finish_streaming_blocks(scrollback);
+            scrollback.push_block(RenderBlock::system(text.clone()));
             true
         }
         XaiSessionUpdate::MemoryCaptureActivity {

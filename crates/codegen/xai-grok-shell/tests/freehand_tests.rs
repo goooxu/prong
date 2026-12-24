@@ -912,3 +912,181 @@ fn synthetic_system_reminder_excluded_from_real_user_messages_and_rewind() {
     let kept = truncate_items_to_user_count(&items, 1);
     assert_eq!(kept.len(), 4);
 }
+
+#[tokio::test]
+async fn reasoning_sse_deltas_stream_and_usage_details_accumulate() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio_util::sync::CancellationToken;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut req_buf = [0u8; 4096];
+        let _ = sock.read(&mut req_buf).await;
+
+        let sse_body = concat!(
+            "data: {\"type\":\"response.reasoning_text.delta\",\"delta\":\"step 1; \"}\n\n",
+            "data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"summary 2; \"}\n\n",
+            "data: {\"type\":\"response.reasoning.delta\",\"delta\":\"step 3\"}\n\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"final answer\"}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{",
+            "\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"final answer\"}]}],",
+            "\"usage\":{\"input_tokens\":1000,\"input_tokens_details\":{\"cached_tokens\":320},",
+            "\"output_tokens\":500,\"output_tokens_details\":{\"reasoning_tokens\":450},\"total_tokens\":1500}",
+            "}}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            sse_body.len(),
+            sse_body
+        );
+        sock.write_all(resp.as_bytes()).await.unwrap();
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path().join("repo");
+    std::fs::create_dir_all(&cwd).unwrap();
+
+    let mut ep = sample_endpoint();
+    ep.base_url = format!("http://{addr}/v1");
+    ep.model = "test-reasoning-model".to_string();
+    ep.api_key = None;
+    ep.reasoning_effort = Some("high".to_string());
+    ep.context_window = Some(128_000);
+
+    let sdir = create_session_in(
+        tmp.path(),
+        &cwd,
+        &ep,
+        true,
+        Some("test-reasoning-sse"),
+    )
+    .unwrap();
+    let mut agent = FreehandAgent::open(sdir, ep).unwrap();
+
+    let mut reasoning_deltas = Vec::new();
+    let mut text_deltas = Vec::new();
+    let cancel = CancellationToken::new();
+    let outcome = agent
+        .run_user_turn("hello", None, cancel, |ev| match ev {
+            FreehandEvent::ReasoningDelta {
+                delta,
+                stream_start_ms,
+            } => {
+                assert!(stream_start_ms > 0);
+                reasoning_deltas.push(delta);
+            }
+            FreehandEvent::TextDelta(d) => text_deltas.push(d),
+            _ => {}
+        })
+        .await
+        .unwrap();
+
+    server.await.unwrap();
+
+    assert_eq!(reasoning_deltas.concat(), "step 1; summary 2; step 3");
+    assert_eq!(text_deltas.concat(), "final answer");
+    assert_eq!(outcome.reply, "final answer");
+    assert_eq!(agent.meta.input_tokens, 1000);
+    assert_eq!(agent.meta.cached_tokens, 320);
+    assert_eq!(agent.meta.output_tokens, 500);
+    assert_eq!(agent.meta.reasoning_tokens, 450);
+}
+
+#[tokio::test]
+async fn reasoning_effort_none_omits_summary_while_high_sets_concise_and_sse_headers() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio_util::sync::CancellationToken;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        let mut requests = Vec::new();
+        for _ in 0..2 {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut raw = Vec::new();
+            let mut tmp = [0u8; 4096];
+            loop {
+                let n = sock.read(&mut tmp).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&tmp[..n]);
+                let text = String::from_utf8_lossy(&raw);
+                if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                    let cl: usize = head
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())?
+                        })
+                        .unwrap_or(0);
+                    if body.len() >= cl {
+                        requests.push((head.to_string(), body[..cl].to_string()));
+                        break;
+                    }
+                }
+            }
+            let sse_body = concat!(
+                "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\n",
+                "data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}],\"usage\":{\"input_tokens\":10,\"output_tokens\":2,\"total_tokens\":12}}}\n\n",
+                "data: [DONE]\n\n"
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                sse_body.len(),
+                sse_body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        }
+        requests
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path().join("repo");
+    std::fs::create_dir_all(&cwd).unwrap();
+
+    let mut ep = sample_endpoint();
+    ep.base_url = format!("http://{addr}/v1");
+    ep.api_key = None;
+    ep.reasoning_effort = Some("high".to_string());
+
+    let sdir = create_session_in(tmp.path(), &cwd, &ep, true, Some("test-effort-wire")).unwrap();
+    let mut agent = FreehandAgent::open(sdir, ep).unwrap();
+    agent
+        .run_user_turn("turn high", None, CancellationToken::new(), |_| {})
+        .await
+        .unwrap();
+
+    agent.endpoint.reasoning_effort = Some("none".to_string());
+    agent
+        .run_user_turn("turn none", None, CancellationToken::new(), |_| {})
+        .await
+        .unwrap();
+
+    let requests = server.await.unwrap();
+    assert_eq!(requests.len(), 2);
+
+    let (head_high, body_high) = &requests[0];
+    assert!(
+        head_high.to_ascii_lowercase().contains("accept: text/event-stream"),
+        "expected Accept: text/event-stream header, got:\n{head_high}"
+    );
+    let json_high: Value = serde_json::from_str(body_high).unwrap();
+    assert_eq!(
+        json_high["reasoning"],
+        json!({"effort": "high", "summary": "concise"})
+    );
+    assert!(json_high["prompt_cache_key"].as_str().is_some_and(|s| !s.is_empty()));
+
+    let (_, body_none) = &requests[1];
+    let json_none: Value = serde_json::from_str(body_none).unwrap();
+    assert_eq!(json_none["reasoning"], json!({"effort": "none"}));
+}
