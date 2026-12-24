@@ -1448,12 +1448,14 @@ fn parse_responses_object(val: &Value) -> ApiResponse {
 
 /// Non-streaming OpenAI Responses API side-query used by Prong's Auto-review LLM permission classifier.
 /// Reuses the active [`FreehandEndpointConfig`] (supporting `env_key`, `[auth_provider.*]`, keyless custom
-/// `base_url`, and automatic fallback if the server rejects `text.format` structured output).
-pub(crate) async fn call_responses_classifier_query(
+/// `base_url`, low-effort classification matching `--grok`, and automatic fallback if the server rejects
+/// `text.format` structured output with HTTP 400 or 422).
+pub async fn call_responses_classifier_query(
     http: &reqwest::Client,
     endpoint: &FreehandEndpointConfig,
     messages: &[xai_grok_workspace::permission::ClassifierMessage],
     json_schema: &Value,
+    reasoning_effort: Option<&str>,
 ) -> Result<String> {
     use xai_grok_workspace::permission::ClassifierMessageRole;
 
@@ -1468,9 +1470,9 @@ pub(crate) async fn call_responses_classifier_query(
     let instructions = sys_parts.join("\n\n");
     let url = format!("{}/responses", endpoint.base_url.trim_end_matches('/'));
 
-    let bearer = endpoint.resolve_bearer_async().await?;
+    let mut active_bearer = endpoint.resolve_bearer_async().await?;
 
-    let send_once = |with_schema: bool, token: Option<&str>| {
+    let send_once = |with_schema: bool, with_effort: bool, token: Option<&str>| {
         let mut body = json!({
             "model": endpoint.model,
             "instructions": instructions,
@@ -1478,6 +1480,11 @@ pub(crate) async fn call_responses_classifier_query(
             "stream": false,
             "store": false,
         });
+        if with_effort
+            && let Some(eff) = reasoning_effort.map(str::trim).filter(|s| !s.is_empty())
+        {
+            body["reasoning"] = json!({ "effort": eff });
+        }
         if with_schema {
             body["text"] = json!({
                 "format": {
@@ -1488,7 +1495,18 @@ pub(crate) async fn call_responses_classifier_query(
                 }
             });
         }
-        let mut req = http.post(&url).json(&body);
+        let mut req = http
+            .post(&url)
+            .header(
+                reqwest::header::USER_AGENT,
+                format!(
+                    "prong/{} ({}; {})",
+                    env!("CARGO_PKG_VERSION"),
+                    std::env::consts::OS,
+                    std::env::consts::ARCH
+                ),
+            )
+            .json(&body);
         if let Some(tok) = token {
             req = req.bearer_auth(tok);
         }
@@ -1498,16 +1516,21 @@ pub(crate) async fn call_responses_classifier_query(
         req
     };
 
-    let mut resp = send_once(true, bearer.as_deref()).send().await?;
+    let mut resp = send_once(true, true, active_bearer.as_deref()).send().await?;
     if resp.status().as_u16() == 401 && endpoint.auth_provider.is_some() {
-        let rejected = bearer.as_deref().unwrap_or("");
+        let rejected = active_bearer.as_deref().unwrap_or("");
         if let Some(fresh) = endpoint.recover_rejected_bearer(rejected).await {
-            resp = send_once(true, Some(fresh.as_str())).send().await?;
+            active_bearer = Some(fresh);
+            resp = send_once(true, true, active_bearer.as_deref()).send().await?;
         }
     }
-    if resp.status().as_u16() == 400 {
+    if matches!(resp.status().as_u16(), 400 | 422) {
         // Some custom Responses backends reject `text.format` json_schema; retry without it
-        resp = send_once(false, bearer.as_deref()).send().await?;
+        resp = send_once(false, true, active_bearer.as_deref()).send().await?;
+    }
+    if matches!(resp.status().as_u16(), 400 | 422) && reasoning_effort.is_some() {
+        // Non-reasoning models may also reject `reasoning.effort`; retry bare
+        resp = send_once(false, false, active_bearer.as_deref()).send().await?;
     }
 
     let status = resp.status();

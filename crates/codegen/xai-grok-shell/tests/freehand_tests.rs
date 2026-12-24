@@ -1090,3 +1090,93 @@ async fn reasoning_effort_none_omits_summary_while_high_sets_concise_and_sse_hea
     let json_none: Value = serde_json::from_str(body_none).unwrap();
     assert_eq!(json_none["reasoning"], json!({"effort": "none"}));
 }
+
+#[tokio::test]
+async fn classifier_query_sends_low_effort_and_falls_back_on_http_422() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use xai_grok_shell::freehand::runtime::call_responses_classifier_query;
+    use xai_grok_workspace::permission::{ClassifierMessage, ClassifierMessageRole};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        let mut bodies = Vec::new();
+        for attempt in 0..2 {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut raw = Vec::new();
+            let mut tmp = [0u8; 4096];
+            loop {
+                let n = sock.read(&mut tmp).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&tmp[..n]);
+                let text = String::from_utf8_lossy(&raw);
+                if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                    let cl: usize = head
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())?
+                        })
+                        .unwrap_or(0);
+                    if body.len() >= cl {
+                        bodies.push(body[..cl].to_string());
+                        break;
+                    }
+                }
+            }
+            if attempt == 0 {
+                let err = r#"{"error":"json_schema unsupported"}"#;
+                let resp = format!(
+                    "HTTP/1.1 422 Unprocessable Entity\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    err.len(),
+                    err
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            } else {
+                let ok = r#"{"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"{\"shouldBlock\":false,\"reason\":\"safe\"}"}]}]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    ok.len(),
+                    ok
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        }
+        bodies
+    });
+
+    let mut ep = sample_endpoint();
+    ep.base_url = format!("http://{addr}/v1");
+    ep.api_key = None;
+
+    let http = reqwest::Client::new();
+    let msgs = vec![
+        ClassifierMessage {
+            role: ClassifierMessageRole::System,
+            text: "classify".into(),
+        },
+        ClassifierMessage {
+            role: ClassifierMessageRole::User,
+            text: "ls -la".into(),
+        },
+    ];
+    let schema = json!({"type": "object"});
+    let out = call_responses_classifier_query(&http, &ep, &msgs, &schema, Some("low"))
+        .await
+        .unwrap();
+
+    let bodies = server.await.unwrap();
+    assert_eq!(bodies.len(), 2);
+    let b0: Value = serde_json::from_str(&bodies[0]).unwrap();
+    let b1: Value = serde_json::from_str(&bodies[1]).unwrap();
+    assert_eq!(b0["reasoning"], json!({"effort": "low"}));
+    assert!(b0.get("text").is_some(), "first attempt should include json_schema");
+    assert!(b1.get("text").is_none(), "422 fallback should omit json_schema");
+    assert_eq!(b1["reasoning"], json!({"effort": "low"}));
+    assert!(out.contains("\"shouldBlock\":false"));
+}
