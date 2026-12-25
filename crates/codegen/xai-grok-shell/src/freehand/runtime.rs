@@ -1605,25 +1605,22 @@ pub async fn call_responses_classifier_query(
         }
     }
     if matches!(resp.status().as_u16(), 400 | 422) && use_schema {
-        // Backend rejected `text.format` json_schema; remember for the rest of this session
+        // Backend may reject `text.format` json_schema; retry without it
         use_schema = false;
-        hints.json_schema_supported = false;
         resp = send_once(use_schema, use_effort, use_stream, active_bearer.as_deref())
             .send()
             .await?;
     }
     if matches!(resp.status().as_u16(), 400 | 422) && use_effort {
-        // Non-reasoning model rejected `reasoning.effort`; remember for the rest of this session
+        // Non-reasoning model may reject `reasoning.effort`; retry without it
         use_effort = false;
-        hints.reasoning_effort_supported = false;
         resp = send_once(use_schema, use_effort, use_stream, active_bearer.as_deref())
             .send()
             .await?;
     }
     if matches!(resp.status().as_u16(), 400 | 422) && use_stream {
-        // Backend rejected SSE streaming; fall back to non-streaming and remember
+        // Backend may reject SSE streaming; fall back to non-streaming
         use_stream = false;
-        hints.streaming_supported = false;
         resp = send_once(use_schema, use_effort, use_stream, active_bearer.as_deref())
             .send()
             .await?;
@@ -1634,6 +1631,14 @@ pub async fn call_responses_classifier_query(
         let text = resp.text().await.unwrap_or_default();
         bail!("classifier Responses API HTTP {}: {}", status.as_u16(), text);
     }
+
+    // Only commit fallback hints after a 2xx response so a transient 400 error never poisons
+    // streaming/json_schema support for the rest of the session.
+    hints.json_schema_supported = use_schema;
+    if reasoning_effort.is_some() {
+        hints.reasoning_effort_supported = use_effort;
+    }
+    hints.streaming_supported = use_stream;
 
     let content_type = resp
         .headers()
