@@ -10,9 +10,9 @@
 
 ## Design
 
-- **Single display mode**: Scrollback-native Minimal terminal UI (inline startup, never clears prior terminal output) + headless mode (`-p` with `plain` / `json` / `streaming-json`)
-- **Default Prong mode + two upstream-compatible modes**: Plain `prong` (`~/.prong/sessions/`) combines FreeHand's transparent Bitter-Lesson runtime with Grok's 17 pure-local tools and full security review (`--allow`/`--deny` + Auto-review); `--grok` (`~/.grok/sessions/`) and `--freehand` (`~/.freehand/sessions/`) remain upstream-compatible — all sharing one binary, one Minimal TUI, one `~/.prong/config.toml`, and one native compaction engine (`xai-grok-compaction`)
-- **Single inference protocol**: OpenAI Responses API (`/v1/responses`), supporting `env_key`, dynamic `[auth_provider.<name>]` command credentials, and keyless custom `base_url` endpoints with SSE streaming and automatic non-streaming fallback
+- **Single display mode**: Scrollback-native Minimal terminal UI (inline startup, never clears prior terminal output; thinking blocks hidden by default with live `Thinking…` status, opt-in via `/config`) + headless mode (`-p` with `plain` / `json` / `streaming-json`)
+- **Default Prong mode + two upstream-compatible modes**: Plain `prong` (`~/.prong/sessions/`) combines FreeHand's transparent Bitter-Lesson runtime with Grok's 17 pure-local tools, `AGENTS.md` / `.prong/rules/*.md` loading, and full security review (`--allow`/`--deny` + Auto-review); `--grok` (`~/.grok/sessions/`) and `--freehand` (`~/.freehand/sessions/`) remain upstream-compatible — all sharing one binary, one Minimal TUI, one `~/.prong/config.toml`, and one native compaction engine (`xai-grok-compaction`)
+- **Single inference protocol**: OpenAI Responses API (`/v1/responses`), supporting `env_key`, dynamic `[auth_provider.<name>]` command credentials, keyless custom `base_url` endpoints, and keyless `GET /v1/models` multi-model auto-discovery (`[endpoints] models_base_url`) with SSE streaming and automatic non-streaming fallback
 - **Zero external service lock-in**: No telemetry/OTEL/Sentry, no OAuth/cloud sync, no SQLite/MCP/LSP/Worktree/GUI or compile-time Git library (`git2`/`gix`) dependencies, and no `protoc` required to build *(default `prong` and `--freehand` optionally shell out to system `git` for `/rewind` snapshots)*
 
 ## Quick install (Linux x86_64)
@@ -87,7 +87,7 @@ env_key = "OPENAI_API_KEY"       # omit for keyless local/internal endpoints
 
 ## Session modes (`prong` default vs. `--grok` vs. `--freehand`)
 
-Plain `prong` launches the default **Prong mode** (`~/.prong/sessions/`). Pass `--grok` or `--freehand` (or set `PRONG_SESSION_MODE` / `[session] mode` in `~/.prong/config.toml`) to switch to upstream-compatible storage and behavior. All three modes share the same Minimal TUI, `prong -r` session picker (fuzzy search + `d` delete), `/fork`, `/rewind`, `/rename`, `/compact`, `/model`, `/effort`, and `~/.prong/config.toml`:
+Plain `prong` launches the default **Prong mode** (`~/.prong/sessions/`). Pass `--grok` or `--freehand` (or set `PRONG_SESSION_MODE` / `[session] mode` in `~/.prong/config.toml`) to switch to upstream-compatible storage and behavior. All three modes share the same Minimal TUI, `prong -r` session picker (fuzzy search + `d` delete), `/fork`, `/rewind`, `/rename`, `/compact`, `/model`, `/effort`, `/context-window`, and `~/.prong/config.toml`:
 
 | Capability | Default `prong` mode | `--grok` mode | `--freehand` mode |
 |---|---|---|---|
@@ -96,7 +96,7 @@ Plain `prong` launches the default **Prong mode** (`~/.prong/sessions/`). Pass `
 | **Context management** | Model-editable `transcript.json` with SHA-256 detection, `.state/transcript.last_good.json` rollback, per-turn meter, manual `/compact` only (`xai-grok-compaction`) | Harness-managed JSONL (`chat_history.jsonl`) + automatic compaction (`xai-grok-compaction`) | Model-editable `transcript.json` with SHA-256 detection, `.state/transcript.last_good.json` rollback, per-turn meter, manual `/compact` only (`xai-grok-compaction`) |
 | **File `/rewind`** | External `git` CLI private snapshots (`$PRONG_HOME/snapshots/`) supporting `All`, `ConversationOnly`, `FilesOnly` | Built-in `rewind_points.jsonl` (zero Git) | External `git` CLI private snapshots (`$FREEHAND_HOME/snapshots/`) supporting `All`, `ConversationOnly`, `FilesOnly` |
 | **Logo & title accent** | Sky → Teal → Emerald (`#0EA5E9 → #14B8A6 → #10B981`) | Amber → Orange → Coral (`#F59E0B → #F97316 → #F43F5E`) | Violet → Indigo → Orchid (`#A855F7 → #6366F1 → #D946EF`) |
-| **Permissions & safety** | Full Grok security review (Auto-review LLM classifier + `GatePreflight` + `--allow`/`--deny` + interactive TUI approval) + `.state/session.lock` | Full Grok security review + local Hooks, Skills, Subagents | Direct `bash` execution + `.state/session.lock` |
+| **Permissions & safety** | Full Grok security review (Auto-review LLM classifier + `GatePreflight` + `--allow`/`--deny` + interactive TUI approval) + `AGENTS.md` / `.prong/rules/*.md` + `.state/session.lock` | Full Grok security review + `AGENTS.md` + local Hooks, Skills, Subagents | Direct `bash` execution + `.state/session.lock` |
 
 ## Usage
 
