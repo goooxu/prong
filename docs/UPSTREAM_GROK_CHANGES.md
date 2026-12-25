@@ -9,11 +9,11 @@ This document tracks every structural, behavioral, and file-level divergence bet
 - **Upstream repository:** `https://github.com/xai-org/grok-build` (`origin`)
 - **Base commit:** `2bdd1d6a6369` (`Synced from monorepo`)
 - **Prong branch snapshot:** `main` @ `06bc734` (PRs #1–#52 merged)
-- **Overall delta (`origin/main..main`):** ~1,780 files changed, +22.8k / -634.4k lines; workspace crates reduced from 103 → 86; `xai-grok-pager-bin` dependency graph reduced from >1,450+ to ~498 crates (zero `protoc`, zero C Git/SQLite/GUI/OTEL libraries).
+- **Overall delta (`origin/main..main`):** ~1,780 files changed, +22.8k / -634.4k lines; workspace members reduced from 107 → 86 (21 removed); `xai-grok-pager-bin` dependency graph reduced from >1,450+ to ~498 crates (zero `protoc`, zero C Git/SQLite/GUI/OTEL libraries).
 
 ---
 
-## 2. Physically Deleted Workspace Crates (17 members removed from `Cargo.toml`)
+## 2. Physically Deleted Workspace Members (21 removed from `Cargo.toml`)
 
 All removed from root `Cargo.toml` and deleted from disk; drop any upstream changes touching these paths during sync:
 
@@ -33,6 +33,7 @@ All removed from root `Cargo.toml` and deleted from disk; drop any upstream chan
 - `crates/codegen/xai-sqlite-journal`
 - `crates/codegen/xai-workflow`
 - `crates/common/xai-computer-hub-mcp-adapter`
+- `third_party/dagre_rust`, `third_party/graphlib_rust`, `third_party/mermaid-to-svg`, `third_party/ordered_hashmap` (Mermaid SVG rendering stack)
 
 *(Several additional auxiliary crates/tests were removed or emptied in PR #1; always resolve upstream deletions in favor of Prong's trimmed workspace.)*
 
@@ -87,8 +88,8 @@ When merging upstream commits, always preserve these Prong invariants:
   - Idle start + exit (even hard `SIGKILL`) across all 3 modes creates zero session files/dirs and zero `active_sessions.{json,lock}`.
   - `--grok` sessions materialize lazily on disk only on the first real user prompt.
   - Bare `prong -r` opens the cwd-scoped interactive session picker directly without allocating a `session_id` or touching disk; delete uses `d` (NFS-safe tombstone rename, `Ctrl+D` removed) and `Esc` exits cleanly.
-  - In-session `/resume`, `/new`, `/delete`, `Ctrl+N`, and `Ctrl+R` were physically deleted.
-- `crates/codegen/xai-grok-pager/src/views/modal.rs`: Pruned deleted features from `/help` (`default_palette_entries`) and added `/fork`, `/rewind`, `/effort`, `/context-window`, `/export`, `/copy`, `/history`, `/recap`, `/goal`.
+  - In-session `/resume`, `/new`, `/delete`, `Ctrl+N`, and session-picker `Ctrl+R` were physically deleted *(scrollback-only opt-in mouse-reporting toggle `Ctrl+R` / `/toggle-mouse-reporting` remains when configured)*.
+- `crates/codegen/xai-grok-pager/src/views/modal.rs`: Pruned deleted features from `/help` (`default_palette_entries`) and retained `/fork`, `/rewind`, `/rename`, `/session-info`, `/export`, `/copy`, `/compact`, `/context`, `/history`, `/recap`, `/model`, `/effort`, `/multiline` (plus `--grok`-only `/hooks`, `/skills`, `/config-agents`); `/context-window` and `/goal` are available as slash commands.
 
 ### 4.2 Single Permission Mode (Auto-Review) & Security Fixes
 - Locked to `PermissionMode::Auto` (fast-path rules + LLM safety classifier); `--allow` / `--deny` rules active in both default `prong` and `--grok`. Physically deleted `always-approve` / YOLO options, `/always-approve`, and shortcuts.
@@ -146,7 +147,7 @@ Default `prong` and `--freehand` live almost entirely in self-contained `crates/
 2. `crates/codegen/xai-grok-shell/src/agent/config.rs`: `SessionConfig.mode: Option<SessionMode>` (defaults to `SessionMode::Prong`)
 3. `crates/codegen/xai-grok-shell/src/agent/mvp_agent/{mod.rs,agent_ops.rs,acp_agent.rs}`: `freehand_host: FreehandSessionHost`, `is_freehand_mode()` (covers `Prong` and `Freehand`), early-return dispatches in `acp::Agent` methods, and `cancel_all()` in `flush_all_sessions()`
 4. `crates/codegen/xai-grok-pager/src/app/{cli.rs,mod.rs,session_startup.rs}`: bare `prong` default mode + `--grok` / `--freehand` switches, `-c` / `-r` session resolution & picker, exit resume hint
-5. `crates/codegen/xai-grok-pager/src/minimal/api.rs`: `session_mode()` / `is_freehand_session_mode()`
+5. `crates/codegen/xai-grok-pager/src/minimal/api.rs`: `active_session_mode_label()` / `is_freehand_session_mode()`
 6. `crates/codegen/xai-grok-pager-bin/src/main.rs`: `set_cli_session_mode(...)` and `Command::Export` dispatch
 
 ---
@@ -161,7 +162,7 @@ Default `prong` and `--freehand` live almost entirely in self-contained `crates/
 2. **Safe-to-cherry-pick subsystems** (minimal divergence from upstream):
    - `crates/codegen/xai-grok-hooks/` (preserve `.prong` path and no Claude/Cursor discovery)
    - `crates/codegen/xai-grok-permission-rules/` (preserve `.prong`, no Claude/Cursor policy, zero `git2`, and `script_cwd_change()`)
-   - `crates/codegen/xai-grok-compaction/` & `crates/common/xai-grok-compaction/`
+   - `crates/common/xai-grok-compaction/`
    - `crates/codegen/xai-grok-subagent-resolution/`
    - `crates/codegen/xai-grok-tools/src/implementations/` (local file/grep/bash/todo/monitor tools)
    - `crates/codegen/xai-grok-pager-minimal/` & `crates/codegen/xai-grok-pager-render/` (preserve no-clear 3-mode welcome, bright `✦ <mode> · /help` idle badge, `/recap` live-tail dedup, `-r` picker `d` delete footer)
