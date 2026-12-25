@@ -745,6 +745,93 @@ fn cwd_poison_positions(root: Node<'_>, src: &str) -> Vec<CwdPoison> {
     positions
 }
 
+/// Result of inspecting all `cd`/`pushd`/`popd` commands in a shell script for
+/// the protected-target edit floor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScriptCwdChange {
+    /// No `cd`/`pushd`/`popd` commands appear in the script.
+    None,
+    /// Every `cd` in the script has an explicit static literal directory operand
+    /// (no `pushd`/`popd`, no bare `cd` to `$HOME`, no `cd -`, no `~` or `$VAR`/command substitution).
+    /// Targets are returned in source order.
+    LiteralTargets(Vec<String>),
+    /// At least one `cd`/`pushd`/`popd` target is dynamic or unresolvable (fail closed).
+    Unresolved,
+}
+
+/// Inspect all `cd`/`pushd`/`popd` nodes in `root` (in source order) to classify whether
+/// relative write operands can be resolved against known literal target directories.
+pub fn script_cwd_change(root: Node<'_>, src: &str) -> ScriptCwdChange {
+    let mut nodes: Vec<(usize, Node<'_>)> = Vec::new();
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if node.kind() == "command"
+            && node
+                .child_by_field_name("name")
+                .and_then(|name| name.utf8_text(src.as_bytes()).ok())
+                .is_some_and(|program| {
+                    matches!(shell_program_name(program), "cd" | "pushd" | "popd")
+                })
+        {
+            nodes.push((node.start_byte(), node));
+        }
+        for i in 0..node.child_count() as u32 {
+            if let Some(child) = node.child(i) {
+                stack.push(child);
+            }
+        }
+    }
+    if nodes.is_empty() {
+        return ScriptCwdChange::None;
+    }
+    nodes.sort_by_key(|(start, _)| *start);
+
+    let mut targets = Vec::with_capacity(nodes.len());
+    for (_, node) in nodes {
+        let Some(program) = node
+            .child_by_field_name("name")
+            .and_then(|name| name.utf8_text(src.as_bytes()).ok())
+            .map(shell_program_name)
+        else {
+            return ScriptCwdChange::Unresolved;
+        };
+        if program != "cd" {
+            // `pushd` / `popd` depend on the directory stack -> fail closed
+            return ScriptCwdChange::Unresolved;
+        }
+        let mut cursor = node.walk();
+        let mut positional: Vec<String> = Vec::new();
+        let mut saw_double_dash = false;
+        for arg in node.children_by_field_name("argument", &mut cursor) {
+            let Some(ArgText::Literal(val)) = shell_node_arg(arg, src) else {
+                return ScriptCwdChange::Unresolved;
+            };
+            if !saw_double_dash && val == "--" {
+                saw_double_dash = true;
+                continue;
+            }
+            if !saw_double_dash && (val == "-L" || val == "-P" || val == "-e" || val == "-@") {
+                continue;
+            }
+            if !saw_double_dash && val.starts_with('-') {
+                // `cd -` (OLDPWD) or unknown flag -> fail closed
+                return ScriptCwdChange::Unresolved;
+            }
+            positional.push(val);
+        }
+        // Bare `cd` (to $HOME), extra args, empty path, or tilde expansion -> fail closed
+        if positional.len() != 1 {
+            return ScriptCwdChange::Unresolved;
+        }
+        let target = &positional[0];
+        if target.is_empty() || target.starts_with('~') {
+            return ScriptCwdChange::Unresolved;
+        }
+        targets.push(target.clone());
+    }
+    ScriptCwdChange::LiteralTargets(targets)
+}
+
 /// Whether the script has an in-scope `cd`/`pushd`/`popd` (relative operands then unpinnable).
 pub fn script_has_cwd_change(root: Node<'_>, src: &str) -> bool {
     !cwd_poison_positions(root, src).is_empty()
