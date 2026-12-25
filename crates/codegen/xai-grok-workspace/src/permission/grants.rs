@@ -23,8 +23,9 @@ use crate::permission::policy::ShellWord;
 use crate::permission::prompter::PromptOutcome;
 use crate::permission::reasons;
 use crate::permission::shell_access::{
-    ProtectedEditReason, command_write_paths_split, edit_target_protection, is_creation_program,
-    is_safe_write_sink, script_has_cwd_change, tree_has_opaque_shell, words_are_opaque_shell,
+    ProtectedEditReason, ScriptCwdChange, command_write_paths_split, edit_target_protection,
+    is_creation_program, is_safe_write_sink, script_cwd_change, tree_has_opaque_shell,
+    words_are_opaque_shell,
 };
 use crate::permission::state::PermissionState;
 use crate::permission::types::{AccessKind, Decision, RequestPathContext};
@@ -508,8 +509,8 @@ pub(crate) struct BashEvaluation {
     pub(crate) ambient_segments: Option<Vec<Vec<String>>>,
     /// `mkdir`/`touch`/redirect/command-word write targets for the protected-target floor.
     pub(crate) protected_paths: Vec<String>,
-    /// Script has an in-scope `cd`/`pushd`/`popd`, so relative operands cannot be pinned.
-    pub(crate) has_cwd_change: bool,
+    /// Classification of any `cd`/`pushd`/`popd` in the script for resolving relative write operands.
+    pub(crate) cwd_change: ScriptCwdChange,
     /// Strict decomposition failed but every command is a reviewed reader with understood filename positions.
     pub(crate) recovered_eligible: bool,
 }
@@ -566,12 +567,12 @@ pub(crate) fn evaluate_bash(
             redirect_write: true,
             ambient_segments: None,
             protected_paths: Vec::new(),
-            has_cwd_change: false,
+            cwd_change: ScriptCwdChange::None,
             recovered_eligible: false,
         };
     };
     let writes = command_write_paths_split(tree.root_node(), cmd);
-    let has_cwd_change = script_has_cwd_change(tree.root_node(), cmd);
+    let cwd_change = script_cwd_change(tree.root_node(), cmd);
     // An unextractable write-redirect target (`> $OUT`) is a write nothing can vouch for: it both counts as FileWrite and pins `redirect_write`
     let redirect_write = writes.unextracted_write_redirect
         || writes
@@ -638,7 +639,7 @@ pub(crate) fn evaluate_bash(
             redirect_write: redirect_write || !recovery.is_eligible(),
             ambient_segments: None,
             protected_paths,
-            has_cwd_change,
+            cwd_change,
             recovered_eligible: recovery.is_eligible(),
         };
     };
@@ -690,7 +691,7 @@ pub(crate) fn evaluate_bash(
                 redirect_write,
                 ambient_segments: None,
                 protected_paths: Vec::new(),
-                has_cwd_change: false,
+                cwd_change: ScriptCwdChange::None,
                 recovered_eligible: false,
             };
         }
@@ -768,7 +769,7 @@ pub(crate) fn evaluate_bash(
         redirect_write,
         ambient_segments,
         protected_paths,
-        has_cwd_change,
+        cwd_change,
         recovered_eligible: false,
     }
 }
@@ -836,21 +837,53 @@ pub(crate) fn protected_target(
             edit_target_protection(&resolved)
         }
         (AccessKind::Bash(_), context) => bash_evaluation.and_then(|e| {
-            if e.has_cwd_change
-                && e.protected_paths
-                    .iter()
-                    .any(|p| !Path::new(p).is_absolute())
-            {
-                return Some(ProtectedEditReason::Sensitive);
-            }
-            e.protected_paths.iter().find_map(|path| {
-                let resolved = match context {
-                    Some(ctx) => {
-                        resolve_model_path(&ctx.real_cwd, ctx.display_cwd.as_deref(), path)
+            let initial_base = context.map_or(cwd, |ctx| ctx.real_cwd.as_path());
+            let resolve_against = |base: &Path, path: &str| match context {
+                Some(ctx) if base == initial_base => {
+                    resolve_model_path(&ctx.real_cwd, ctx.display_cwd.as_deref(), path)
+                }
+                _ => resolve_model_path(base, None, path),
+            };
+            let mut candidate_bases: Vec<std::path::PathBuf> = vec![initial_base.to_path_buf()];
+
+            match &e.cwd_change {
+                ScriptCwdChange::None => {}
+                ScriptCwdChange::Unresolved => {
+                    if e.protected_paths
+                        .iter()
+                        .any(|p| !Path::new(p).is_absolute())
+                    {
+                        return Some(ProtectedEditReason::Sensitive);
                     }
-                    None => resolve_model_path(cwd, None, path),
-                };
-                edit_target_protection(&resolved)
+                }
+                ScriptCwdChange::LiteralTargets(targets) => {
+                    // Check every possible base a relative operand could execute under:
+                    // both chained (`cd a && cd b`) and branched (`if ... cd a; else cd b`)
+                    // targets, so any sensitive `cd` branch still triggers the hard floor.
+                    let mut running = initial_base.to_path_buf();
+                    for target in targets {
+                        let from_initial = resolve_against(initial_base, target);
+                        let from_running = resolve_model_path(&running, None, target);
+                        if !candidate_bases.contains(&from_initial) {
+                            candidate_bases.push(from_initial);
+                        }
+                        if !candidate_bases.contains(&from_running) {
+                            candidate_bases.push(from_running.clone());
+                        }
+                        running = from_running;
+                    }
+                }
+            }
+
+            e.protected_paths.iter().find_map(|path| {
+                if Path::new(path).is_absolute() {
+                    let resolved = resolve_against(cwd, path);
+                    return edit_target_protection(&resolved);
+                }
+                candidate_bases.iter().find_map(|base| {
+                    let resolved = resolve_against(base, path);
+                    edit_target_protection(&resolved)
+                })
             })
         }),
         _ => None,

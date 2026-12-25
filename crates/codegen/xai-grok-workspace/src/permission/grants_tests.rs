@@ -70,8 +70,48 @@ fn protected_target_covers_edits_and_creation_operands() {
         );
     }
     assert_eq!(
-        Some(ProtectedEditReason::Sensitive),
+        Some(ProtectedEditReason::Etc),
         protected(AccessKind::Bash("cd /etc && touch hosts".into()))
+    );
+    assert_eq!(
+        Some(ProtectedEditReason::GitHooks),
+        protected(AccessKind::Bash("cd .git/hooks && touch pre-commit".into()))
+    );
+    assert_eq!(
+        Some(ProtectedEditReason::Ssh),
+        protected(AccessKind::Bash("cd /home/user/.ssh && cat >> config".into()))
+    );
+    // Dynamic / non-literal cd targets must stay fail-closed (`Sensitive`).
+    for dynamic_cd in [
+        "cd $TARGET && touch foo",
+        "cd && touch .bashrc",
+        "cd - && touch foo",
+        "cd ~/.ssh && touch config",
+        "pushd /etc && touch hosts",
+    ] {
+        assert_eq!(
+            Some(ProtectedEditReason::Sensitive),
+            protected(AccessKind::Bash(dynamic_cd.into())),
+            "dynamic cd must fail closed: {dynamic_cd}"
+        );
+    }
+    // Literal `cd` into a normal workspace directory with relative writes must NOT
+    // trip the protected-target floor (lets Auto-review classify normally).
+    assert_eq!(
+        None,
+        protected(AccessKind::Bash(
+            "cd /home/user/proj && cat >> logs/worklog.md <<'EOF'\nhello\nEOF\n".into()
+        ))
+    );
+    assert_eq!(
+        None,
+        protected(AccessKind::Bash(
+            "cd /home/user/proj && sed -i 's/a/b/' work/scripts/a.py".into()
+        ))
+    );
+    assert_eq!(
+        None,
+        protected(AccessKind::Bash("cd work/sub && mkdir -p out && touch out/a.txt".into()))
     );
 
     let context = RequestPathContext {
