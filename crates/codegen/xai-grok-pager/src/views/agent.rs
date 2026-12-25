@@ -904,37 +904,13 @@ pub(crate) fn build_hints(
             }
             if selected_is_user_prompt {
                 let user_collapsed = fold_label == Some("expand");
-                if user_collapsed {
-                    let key = registry
-                        .key_for_mode(ActionId::ToggleFold, vim_mode)
-                        .or_else(|| registry.key_for_mode(ActionId::Expand, vim_mode));
-                    if let Some(key) = key {
-                        hints.push(HintItem::new(key, "expand"));
-                    }
-                }
-                if let Some(key) = registry.key_for(ActionId::ExpandAllThinking) {
-                    hints.push(HintItem::new(key, thinking_label));
-                }
                 if !user_collapsed {
                     offer_focus_hint(&mut hints);
                 }
             }
-            let user_collapsed_already_pushed =
-                selected_is_user_prompt && fold_label == Some("expand");
+            let _ = thinking_label;
             if let Some(label) = group_header_label {
                 if let Some(key) = registry.key_for(ActionId::OpenBlockViewer) {
-                    hints.push(HintItem::new(key, label));
-                }
-            } else if !user_collapsed_already_pushed && let Some(label) = fold_label {
-                let directional = if label == "expand" {
-                    ActionId::Expand
-                } else {
-                    ActionId::Collapse
-                };
-                let key = registry
-                    .key_for_mode(ActionId::ToggleFold, vim_mode)
-                    .or_else(|| registry.key_for_mode(directional, vim_mode));
-                if let Some(key) = key {
                     hints.push(HintItem::new(key, label));
                 }
             }
@@ -959,11 +935,6 @@ pub(crate) fn build_hints(
                 )
             {
                 hints.push(HintItem::paired(l, h, "turn").pinned());
-            }
-            if !selected_is_user_prompt
-                && let Some(key) = registry.key_for(ActionId::ExpandAllThinking)
-            {
-                hints.push(HintItem::new(key, thinking_label));
             }
             if vim_mode
                 && let (Some(g), Some(bg)) = (
