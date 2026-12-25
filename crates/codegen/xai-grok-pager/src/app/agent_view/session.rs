@@ -377,6 +377,7 @@ impl AgentView {
             hovered_permission_item: None,
             last_permission_click: None,
             permission_queue: VecDeque::new(),
+            had_pending_user_input_marks: false,
             next_perm_req_id: 0,
             permission_stashed_prompt: None,
             plan_freeform_prefill_deferred: false,

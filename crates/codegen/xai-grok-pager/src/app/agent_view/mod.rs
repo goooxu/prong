@@ -1323,6 +1323,9 @@ pub struct AgentView {
     pub(crate) hovered_permission_item: Option<usize>,
     pub(crate) last_permission_click: Option<(Instant, usize)>,
     pub permission_queue: VecDeque<PermissionViewState>,
+    /// Tracks whether `sync_pending_user_input_marks` left any entry flagged on the previous frame
+    /// so steady-state frames with no active permission/question skip scanning `scrollback.entries` in O(1).
+    pub(crate) had_pending_user_input_marks: bool,
     /// Monotonic counter for permission request IDs.
     pub next_perm_req_id: usize,
     /// Original prompt text stashed when the permission queue became non-empty.
