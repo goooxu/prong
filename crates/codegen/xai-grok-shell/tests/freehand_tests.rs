@@ -1114,15 +1114,20 @@ async fn prong_mode_discovers_project_agents_md_instructions() {
 async fn classifier_query_sends_low_effort_and_falls_back_on_http_422() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
-    use xai_grok_shell::freehand::runtime::call_responses_classifier_query;
+    use xai_grok_shell::freehand::runtime::{
+        ClassifierQueryHints, call_responses_classifier_query,
+    };
     use xai_grok_workspace::permission::{ClassifierMessage, ClassifierMessageRole};
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
 
+    // 3 requests total across 2 calls:
+    // Call 1: attempt 0 -> HTTP 422 (with json_schema), attempt 1 -> SSE 200 (without json_schema)
+    // Call 2: attempt 2 -> SSE 200 directly without json_schema (cached hint skips 422 round-trip!)
     let server = tokio::spawn(async move {
-        let mut bodies = Vec::new();
-        for attempt in 0..2 {
+        let mut reqs = Vec::new();
+        for attempt in 0..3 {
             let (mut sock, _) = listener.accept().await.unwrap();
             let mut raw = Vec::new();
             let mut tmp = [0u8; 4096];
@@ -1143,7 +1148,7 @@ async fn classifier_query_sends_low_effort_and_falls_back_on_http_422() {
                         })
                         .unwrap_or(0);
                     if body.len() >= cl {
-                        bodies.push(body[..cl].to_string());
+                        reqs.push((head.to_string(), body[..cl].to_string()));
                         break;
                     }
                 }
@@ -1157,16 +1162,20 @@ async fn classifier_query_sends_low_effort_and_falls_back_on_http_422() {
                 );
                 sock.write_all(resp.as_bytes()).await.unwrap();
             } else {
-                let ok = r#"{"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"{\"shouldBlock\":false,\"reason\":\"safe\"}"}]}]}"#;
+                let sse = concat!(
+                    "data: {\"type\":\"response.output_text.delta\",\"delta\":\"{\\\"shouldBlock\\\":false,\\\"reason\\\":\\\"safe\\\"}\"}\n\n",
+                    "data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"{\\\"shouldBlock\\\":false,\\\"reason\\\":\\\"safe\\\"}\"}]}]}}\n\n",
+                    "data: [DONE]\n\n"
+                );
                 let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    ok.len(),
-                    ok
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    sse.len(),
+                    sse
                 );
                 sock.write_all(resp.as_bytes()).await.unwrap();
             }
         }
-        bodies
+        reqs
     });
 
     let mut ep = sample_endpoint();
@@ -1185,19 +1194,51 @@ async fn classifier_query_sends_low_effort_and_falls_back_on_http_422() {
         },
     ];
     let schema = json!({"type": "object"});
-    let out = call_responses_classifier_query(&http, &ep, &msgs, &schema, Some("low"))
-        .await
-        .unwrap();
+    let mut hints = ClassifierQueryHints::default();
+    let out1 = call_responses_classifier_query(
+        &http,
+        &ep,
+        &msgs,
+        &schema,
+        Some("low"),
+        Some("prong-classifier-sess-1"),
+        &mut hints,
+    )
+    .await
+    .unwrap();
+    assert!(!hints.json_schema_supported, "422 must be remembered in hints");
 
-    let bodies = server.await.unwrap();
-    assert_eq!(bodies.len(), 2);
-    let b0: Value = serde_json::from_str(&bodies[0]).unwrap();
-    let b1: Value = serde_json::from_str(&bodies[1]).unwrap();
+    // Second call must skip `text.format` immediately (1 request, not 2)
+    let out2 = call_responses_classifier_query(
+        &http,
+        &ep,
+        &msgs,
+        &schema,
+        Some("low"),
+        Some("prong-classifier-sess-1"),
+        &mut hints,
+    )
+    .await
+    .unwrap();
+
+    let reqs = server.await.unwrap();
+    assert_eq!(reqs.len(), 3);
+    assert!(
+        reqs[0].0.to_ascii_lowercase().contains("accept: text/event-stream"),
+        "classifier must send Accept: text/event-stream"
+    );
+    let b0: Value = serde_json::from_str(&reqs[0].1).unwrap();
+    let b1: Value = serde_json::from_str(&reqs[1].1).unwrap();
+    let b2: Value = serde_json::from_str(&reqs[2].1).unwrap();
+    assert_eq!(b0["stream"], json!(true));
+    assert_eq!(b0["prompt_cache_key"], json!("prong-classifier-sess-1"));
     assert_eq!(b0["reasoning"], json!({"effort": "low"}));
     assert!(b0.get("text").is_some(), "first attempt should include json_schema");
     assert!(b1.get("text").is_none(), "422 fallback should omit json_schema");
     assert_eq!(b1["reasoning"], json!({"effort": "low"}));
-    assert!(out.contains("\"shouldBlock\":false"));
+    assert!(b2.get("text").is_none(), "second call must reuse cached hint and omit json_schema");
+    assert!(out1.contains("\"shouldBlock\":false"));
+    assert!(out2.contains("\"shouldBlock\":false"));
 }
 
 #[test]
