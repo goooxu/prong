@@ -1026,6 +1026,10 @@ pub fn filter_journal_after_rewinds(events: Vec<Value>) -> Vec<Value> {
     for ev in events {
         let kind = ev.get("kind").and_then(Value::as_str).unwrap_or("");
         if kind == "rewind" {
+            // A `FilesOnly` rewind restores workspace files without rolling back conversation history.
+            if ev.get("mode").and_then(Value::as_str) == Some("FilesOnly") {
+                continue;
+            }
             let keep = ev
                 .get("users")
                 .and_then(Value::as_u64)
@@ -1098,6 +1102,35 @@ pub fn export_markdown_for_mode(session_dir: &Path, mode: SessionMode) -> Result
     });
 
     if has_journal_content {
+        // Backfill map from `transcript.json` (`call_id -> (arguments, output)`) for legacy
+        // sessions created before lossless `journal.jsonl` recorded `args`/`output`/`result`
+        // (mirrors upstream FreeHand `export._known_calls`).
+        let mut known_args: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+        let mut known_outputs: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+        if let Ok(items) = read_transcript_items(session_dir) {
+            for item in items {
+                let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
+                let Some(cid) = item
+                    .get("call_id")
+                    .or_else(|| item.get("id"))
+                    .and_then(Value::as_str)
+                else {
+                    continue;
+                };
+                if kind == "function_call"
+                    && let Some(args) = item.get("arguments").and_then(Value::as_str)
+                {
+                    known_args.insert(cid.to_string(), args.to_string());
+                } else if kind == "function_call_output"
+                    && let Some(out) = item.get("output").and_then(Value::as_str)
+                {
+                    known_outputs.insert(cid.to_string(), out.to_string());
+                }
+            }
+        }
+
         for ev in &journal {
             let kind = ev.get("kind").and_then(Value::as_str).unwrap_or("");
             match kind {
@@ -1134,6 +1167,7 @@ pub fn export_markdown_for_mode(session_dir: &Path, mode: SessionMode) -> Result
                         .or_else(|| ev.get("name"))
                         .and_then(Value::as_str)
                         .unwrap_or("tool");
+                    let call_id = ev.get("call_id").and_then(Value::as_str);
                     if tool == "bash"
                         && let Some(cmd) = ev.get("command").and_then(Value::as_str)
                         && !cmd.is_empty()
@@ -1145,6 +1179,8 @@ pub fn export_markdown_for_mode(session_dir: &Path, mode: SessionMode) -> Result
                         let args = ev
                             .get("args")
                             .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| call_id.and_then(|cid| known_args.get(cid).map(String::as_str)))
                             .unwrap_or("{}");
                         md.push_str(&format!(
                             "### Tool Call (`{tool}`)\n\n```json\n{args}\n```\n\n"
@@ -1157,6 +1193,7 @@ pub fn export_markdown_for_mode(session_dir: &Path, mode: SessionMode) -> Result
                         .or_else(|| ev.get("name"))
                         .and_then(Value::as_str)
                         .unwrap_or("tool");
+                    let call_id = ev.get("call_id").and_then(Value::as_str);
                     let raw_body = if let Some(out_path) = ev.get("output").and_then(Value::as_str)
                         && let Ok(file_text) = fs::read_to_string(out_path)
                     {
@@ -1169,11 +1206,23 @@ pub fn export_markdown_for_mode(session_dir: &Path, mode: SessionMode) -> Result
                         } else {
                             file_text
                         }
+                    } else if let Some(res_text) = ev
+                        .get("result")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        res_text.to_string()
+                    } else if let Some(cid) = call_id
+                        && let Ok(file_text) =
+                            fs::read_to_string(session_dir.join("terminal").join(format!("{cid}.log")))
+                    {
+                        file_text
+                    } else if let Some(cid) = call_id
+                        && let Some(out_text) = known_outputs.get(cid)
+                    {
+                        out_text.clone()
                     } else {
-                        ev.get("result")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_string()
+                        String::new()
                     };
                     let preview = format_output_preview(&raw_body, 60);
                     let exit_code = ev.get("exit_code").and_then(Value::as_i64);
