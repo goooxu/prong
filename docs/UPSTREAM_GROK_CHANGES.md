@@ -8,18 +8,19 @@ This document tracks every structural, behavioral, and file-level divergence bet
 
 - **Upstream repository:** `https://github.com/xai-org/grok-build` (`origin`)
 - **Base commit:** `2bdd1d6a6369` (`Synced from monorepo`)
-- **Prong branch snapshot:** `main` @ `384f702` (PRs #1–#9 and #11 merged)
-- **Overall delta (`origin/main..main`):** ~1,710 files changed, +16.9k / -631.7k lines; workspace crates reduced from 103 → 87; `xai-grok-pager-bin` dependency graph reduced from >1,450+ to ~498 crates (zero `protoc`, zero C Git/SQLite/GUI/OTEL libraries).
+- **Prong branch snapshot:** `main` @ `06bc734` (PRs #1–#52 merged)
+- **Overall delta (`origin/main..main`):** ~1,780 files changed, +22.8k / -634.4k lines; workspace crates reduced from 103 → 86; `xai-grok-pager-bin` dependency graph reduced from >1,450+ to ~498 crates (zero `protoc`, zero C Git/SQLite/GUI/OTEL libraries).
 
 ---
 
-## 2. Physically Deleted Workspace Crates (16 members removed from `Cargo.toml`)
+## 2. Physically Deleted Workspace Crates (17 members removed from `Cargo.toml`)
 
 All removed from root `Cargo.toml` and deleted from disk; drop any upstream changes touching these paths during sync:
 
 - `crates/build/xai-proto-build` (eliminated `protoc` / `tonic` / `prost` build requirement)
 - `crates/codegen/ptyctl`, `crates/codegen/ptyctl-cli`
 - `crates/codegen/xai-gix-status`
+- `crates/codegen/xai-grok-active-sessions` (physically deleted; eliminates `active_sessions.{json,lock}` disk churn on idle startup)
 - `crates/codegen/xai-grok-diag-server`
 - `crates/codegen/xai-grok-lifecycle`
 - `crates/codegen/xai-grok-mermaid`
@@ -45,7 +46,7 @@ These crates remain in the workspace so `xai-grok-shell` and `xai-grok-pager` co
 |---|---|---|
 | `xai-grok-cloud-config` | Disables remote settings fetch & managed cloud policy | `src/lib.rs`, `src/managed_config/*`, `src/settings_*.rs` |
 | `xai-grok-telemetry` / `xai-grok-otel` / `xai-tracing` | Disables OTEL, Sentry, Mixpanel, and trace uploads | `src/client.rs`, `src/sentry.rs`, `src/otel_layer.rs` |
-| `xai-grok-login` | Disables `grok.com` OAuth2, OIDC, device-code flow, and external auth refresh — **KEEP `auth_provider.rs`, `token_output.rs`, and `auth_method.rs` (`XAI_API_KEY` + `[auth_provider.<name>]`)** | `src/device_code.rs`, `src/flow.rs`, `src/oidc/*`, `src/external_auth.rs`, `src/refresh/*` |
+| `xai-grok-login` | Disables `grok.com` OAuth2, OIDC, device-code flow, external auth refresh, and `XAI_API_KEY` — **KEEP `auth_provider.rs` and `token_output.rs` (`[auth_provider.<name>]`)** | `src/device_code.rs`, `src/flow.rs`, `src/oidc/*`, `src/external_auth.rs`, `src/refresh/*` |
 | `xai-grok-mcp` | Disables MCP client/server runtime; adds zero-dep `rmcp_stub.rs` | `src/rmcp_stub.rs`, `src/servers.rs`, `src/oauth.rs` |
 | `xai-grok-memory` | Disables remote/dream memory pipeline | `src/lib.rs`, `src/index.rs` |
 | `xai-grok-session-search` | Removes `rusqlite` / SQLite FTS5 session search index | `src/lib.rs` |
@@ -72,36 +73,50 @@ When merging upstream commits, always preserve these Prong invariants:
 
 ### 4.1 Single Display Mode (Minimal Scrollback-Native TUI)
 - **No Fullscreen / Alt-Screen / Dashboard / Plan / ChatMode / Vim mode.**
-- `crates/codegen/xai-grok-pager-minimal/src/welcome.rs`: Removed `set_viewport_area(y: 0)` and `terminal.clear()` so startup never clears the user's terminal.
-- `crates/codegen/xai-grok-pager-minimal/src/live.rs`: Idle status hint shows active session mode (`grok · /help` / `freehand · /help`) rather than `minimal · /help`.
-- `crates/codegen/xai-grok-pager-minimal/src/panel.rs` & `xai-grok-pager/src/app/modals.rs`: `/resume` picker renders `d/ctrl+d delete` footer + `y confirm · n cancel` prompt and binds `Ctrl+D` to arm deletion.
-- `crates/codegen/xai-grok-pager/src/views/modal.rs`: Pruned 14 deleted features from `/help` (`default_palette_entries`) and added `/fork`, `/rewind`, `/effort`, `/export`, `/copy`, `/history`, `/recap`.
+- `crates/codegen/xai-grok-pager-minimal/src/welcome.rs`: Removed `set_viewport_area(y: 0)` and `terminal.clear()` so startup never clears the user's terminal; renders distinct 3-mode colored pronghorn logo (`prong` Sky→Teal→Emerald, `--grok` Amber→Orange→Coral, `--freehand` Violet→Indigo→Orchid).
+- `crates/codegen/xai-grok-pager-minimal/src/live.rs`: Idle status hint renders a full-brightness mode-colored bold sparkle badge (`✦ prong · /help`, `✦ grok · /help`, `✦ freehand · /help`) with no divider rule and cleared `Modifier::DIM` base fill.
+- **Thinking blocks hidden by default + live `Thinking…` status**:
+  - `show_thinking_blocks` defaults to `false` across `cache.rs`, `resolve/ui.rs`, `settings/defs.rs`, and `settings/registry.rs` (opt-in via `/config` or `[ui] show_thinking_blocks = true`).
+  - `crates/codegen/xai-grok-pager/src/acp/tracker.rs`: `hidden_thinking_active` keeps the live status row showing `Thinking…` during reasoning even when `show_thinking_blocks == false`.
+  - `crates/codegen/xai-grok-pager/src/scrollback/state/mod.rs`: `finish_running_with_time()` keeps `max(local_ms, server_ms)` so server-buffered reasoning bursts report true duration instead of `Thought for 0.0s`.
+- **Minimal `/recap` & `HarnessNote`**:
+  - `crates/codegen/xai-grok-pager-minimal/src/commit.rs`: Holds `SessionEventBlock::is_loading_recap()` in live tail to prevent duplicate empty recap blocks.
+  - `XaiSessionUpdate::HarnessNote` renders as muted `SystemMessageBlock` (flushing active streaming blocks first).
+- **Physically deleted dead fullscreen folding actions**: Removed `ActionId`/`Action` variants `Collapse`, `Expand`, `ToggleFold`, `ToggleExpandAll`, `ExpandAllThinking` (`h`/`l`/`e`/`E`/`Ctrl+E`) and `ScrollbackState::{collapse_all, expand_all, toggle_expand_all, expand_all_thinking, expand_all_groups}`, while keeping Minimal's shared `DisplayMode` renderer.
+- **Zero-side-effect startup & `-r` picker**:
+  - Idle start + exit (even hard `SIGKILL`) across all 3 modes creates zero session files/dirs and zero `active_sessions.{json,lock}`.
+  - `--grok` sessions materialize lazily on disk only on the first real user prompt.
+  - Bare `prong -r` opens the cwd-scoped interactive session picker directly without allocating a `session_id` or touching disk; delete uses `d` (NFS-safe tombstone rename, `Ctrl+D` removed) and `Esc` exits cleanly.
+  - In-session `/resume`, `/new`, `/delete`, `Ctrl+N`, and `Ctrl+R` were physically deleted.
+- `crates/codegen/xai-grok-pager/src/views/modal.rs`: Pruned deleted features from `/help` (`default_palette_entries`) and added `/fork`, `/rewind`, `/effort`, `/context-window`, `/export`, `/copy`, `/history`, `/recap`, `/goal`.
 
-### 4.2 Single Permission Mode (Auto-Review)
-- Locked to `PermissionMode::Auto` (fast-path rules + LLM safety classifier); `--allow` / `--deny` rules still active in `--grok` mode.
+### 4.2 Single Permission Mode (Auto-Review) & Security Fixes
+- Locked to `PermissionMode::Auto` (fast-path rules + LLM safety classifier); `--allow` / `--deny` rules active in both default `prong` and `--grok`. Physically deleted `always-approve` / YOLO options, `/always-approve`, and shortcuts.
+- **Third-party Claude Code & Cursor compatibility physically deleted** (PR #41): Removed `/etc/claude-code/managed-settings.json`, `~/.claude/settings*.json`, `.claude/settings*.json`, `CLAUDE.md`, `.claude/`, and `.cursor/` across permission policies, instructions, skills, rules, agents, and hooks. Preserved Prong native paths (`/etc/prong/`, `~/.prong/`, `.prong/`) and open-standard `AGENTS.md` / `.agents/`.
+- **Literal `cd` target resolution in `protected_target()`** (PR #52):
+  - `crates/codegen/xai-grok-permission-rules/src/shell_access.rs`: Added AST-based `ScriptCwdChange` / `script_cwd_change()` classifying static literal `cd` targets vs dynamic/unresolvable (`pushd`/`popd`, bare `cd`, `cd -`, `~`, `$VAR`, `CDPATH=` with relative `cd`).
+  - `crates/codegen/xai-grok-workspace/src/permission/grants.rs`: Resolves relative write operands against initial `cwd` plus all chained/branched literal `cd` targets before calling `edit_target_protection()`, preventing benign `cd <workspace> && cat >> logs/worklog.md` from bypassing Auto-review while preserving hard prompts on sensitive or dynamic targets.
 
-### 4.3 Single Inference Protocol (OpenAI Responses API) + Keyless & Non-Streaming Support
+### 4.3 Single Inference Protocol (OpenAI Responses API) + Multi-Model Discovery
 - `crates/codegen/xai-grok-sampling-types/src/types.rs` & `crates/codegen/xai-grok-sampler/src/actor/request_task.rs`: Locked to `ApiBackend::Responses` (`/v1/responses`).
-- `crates/codegen/xai-grok-sampler/src/client.rs`: Added automatic fallback from SSE streaming to non-streaming `POST /responses` when a server responds `400` with `"streaming is disabled"`.
-- `crates/codegen/xai-grok-shell/src/agent/config.rs`:
-  - Added `ModelEntry::is_custom_endpoint()` so any `[model.<name>]` whose `base_url` is outside `api.x.ai` / `grok.com` works keyless.
-  - `resolve_model_list()` skips embedded SpaceXAI `default_models.json` entries (`Grok 4.6` / `Grok 4.5`) whenever `[model.*]` entries are configured and `XAI_API_KEY` is unset.
-- `crates/codegen/xai-grok-shell/src/agent/auth_method.rs`: `build_auth_methods()` strictly advertises `xai.api_key` only (never advertises stripped `grok.com` / `oidc` / `cached_token` OAuth flows).
-- `crates/codegen/xai-grok-shell/src/cli_models.rs` & `xai-grok-pager/src/models.rs`: Added `AuthStatus::CustomEndpoint` so `prong models` does not falsely print `You are not authenticated.` for keyless endpoints.
-- `crates/codegen/xai-grok-pager/src/app/mod.rs` & `headless.rs`: Pre-flight credential check runs **before** `init_terminal()`, printing a clean 4-option `FIRST_RUN_CONFIG_GUIDE` with zero blank lines and no `Error:` prefix.
+- **All `XAI_API_KEY` code physically deleted**: Authentication uses only per-model `env_key`, dynamic `[auth_provider.<name>]`, or keyless custom `base_url`.
+- **Keyless `GET /v1/models` auto-discovery**: `[endpoints] models_base_url` discovers available models with optional per-model overrides (`context_window`, `context_windows`, `reasoning_efforts`), also documented in `prong --setup`.
+- **Runtime `/context-window` switching**: Supported across all 3 modes (`prong`, `--grok`, `--freehand`) with `-r` resume restoration.
+- `crates/codegen/xai-grok-sampler/src/client.rs`: Automatic fallback from SSE streaming to non-streaming `POST /responses` when a server responds `400` with `"streaming is disabled"`.
+- `crates/codegen/xai-grok-shell/src/agent/config.rs`: `ModelEntry::is_custom_endpoint()` enables keyless custom endpoints; `resolve_model_list()` never injects hardcoded SpaceXAI defaults when custom models are configured.
+- `crates/codegen/xai-grok-shell/src/agent/auth_method.rs`: `build_auth_methods()` strictly advertises `xai.api_key` only (no stripped OAuth/OIDC flows).
+- `crates/codegen/xai-grok-pager/src/app/mod.rs` & `headless.rs`: Pre-flight credential check runs **before** `init_terminal()`, printing a clean `FIRST_RUN_CONFIG_GUIDE`.
 
 ### 4.4 Pure-Local 17-Tool Set & Zero Compile-Time Git Dependencies
 - `crates/codegen/xai-grok-agent/src/config.rs` & `builder.rs`: Only `grok-build` and `explore` presets retained (deleted `grok-computer`); removed cloud tools (`WebSearch`, `WebFetch`, `ImageGen`, `ImageEdit`, `VideoGen`, `SendFeedback`, `Lsp`, `Schedule`, `Memory`, `Mcp`).
 - Removed `git2` / `libgit2-sys` / `gix` from all crates and root `Cargo.toml`; unified TLS on `rustls` + `ring` (removed `aws-lc-rs`).
 - Deleted `hunk_tracker_mode` end-to-end across pager/shared/shell.
 
-### 4.5 Deleted CLI Subcommands, Flags, Slash Commands, Settings & Output Formats
+### 4.5 Minimal CLI Surface & Deleted Features
+- **5 subcommands only**: `doctor`, `du`, `export`, `inspect`, `models` (+ top-level `--setup`, `--version`, `--help`). Deleted `agent`, `sessions`, `version`/`help` subcommands, and 6 hidden CLI flags.
 - Deleted `OutputFormat::StreamingMessagesJson` (`--include-partial-messages`) and `xai-grok-pager/src/headless/reducer/messages/` (14 files); retained `plain` / `json` / `streaming-json`.
-- Deleted `/tutorial`, `show_tips`, and entire `xai-grok-pager/src/tips/` directory (11 files).
-- Deleted 20 dead / Fullscreen-only slash commands (`find`, `timeline`, `theme`, `compact_mode`, `timestamps`, `home`, `announcements`, `dashboard`, `docs`, `feedback`, `gboom`, `login`, `loop_cmd`, `memory`, `plan`, `remember`, `usage`, `view_plan`, `voice`, `workflows`).
-- Reduced `xai-grok-pager/src/settings/defs.rs` to 11 Minimal-effective settings.
+- Deleted `/tutorial`, `show_tips`, entire `xai-grok-pager/src/tips/` directory (11 files), 14 dead `[ui]` fields, and dead/Fullscreen-only slash commands (`always-approve`, `resume`, `new`, `delete`, `find`, `timeline`, `theme`, `compact_mode`, `timestamps`, `home`, `announcements`, `dashboard`, `docs`, `feedback`, `gboom`, `login`, `loop_cmd`, `memory`, `plan`, `remember`, `usage`, `view_plan`, `voice`, `workflows`).
 - Cleaned `xai-grok-shell/src/inspect/mod.rs` (removed Plugins/Marketplaces/MCP/LSP sections) and `disk_usage_cmd/` (removed `--clean`, `--clean-orphaned`, Worktrees block).
-- Physically deleted standalone `prong agent` (ACP stdio backend, `-1,590 LOC`: `agent_command.rs`, `agent_runtime.rs`, `Command::Agent`, `StdioReplayState`) and redundant `prong sessions` CLI subcommand (`-245 LOC`: `sessions_cmd.rs`, `Command::Sessions`; superseded by TUI `/resume`).
 
 ---
 
@@ -113,24 +128,25 @@ Internal `xai-grok-*` crate names are intentionally kept unchanged to minimize u
 |---|---|---|---|
 | Binary name | `grok` | `prong` | `xai-grok-pager-bin/Cargo.toml`, `main.rs`, `app/cli.rs` |
 | Config home & env | `~/.grok/`, `$GROK_HOME` | `~/.prong/`, `$PRONG_HOME` | `xai-dirs/src/lib.rs`, `xai-grok-pager-render/src/util.rs`, `xai-grok-workspace/src/workspace_ops.rs` |
-| Project config dirs | `.grok/` | `.prong/` | `xai-grok-config/src/compat.rs`, `xai-grok-permission-rules/src/project_config.rs`, `xai-grok-agent/src/discovery.rs`, `xai-grok-hooks/src/{discovery,trust}.rs`, `xai-grok-shell/src/{extensions/skills.rs,config/watcher.rs}` |
+| Project config dirs | `.grok/` (+ `.claude`/`.cursor`) | `.prong/` + open-standard `AGENTS.md` / `.agents/` only | `xai-grok-config/src/compat.rs`, `xai-grok-permission-rules/src/project_config.rs`, `xai-grok-agent/src/discovery.rs`, `xai-grok-hooks/src/{discovery,trust}.rs`, `xai-grok-shell/src/{extensions/skills.rs,config/watcher.rs}` |
 | System config dir | `/etc/grok/` | `/etc/prong/` | `xai-grok-config/src/paths.rs` |
+| Default `prong` session dir | *(none)* | `$PRONG_HOME/sessions/` (default `~/.prong/sessions/`) | `xai-grok-shell/src/freehand/mod.rs` |
 | `--grok` session dir | `~/.grok/sessions/` | `$GROK_HOME/sessions/` (default `~/.grok/sessions/`, or `$PRONG_HOME/grok/sessions/` when only `PRONG_HOME` set) | `xai-grok-shell/src/freehand/mod.rs` (`grok_session_home`), `session/{persistence.rs,fork.rs,usage_file.rs,storage/jsonl/mod.rs,storage/search.rs}`, `extensions/{repair.rs,prompt_history.rs,suggest/history_provider.rs}` |
-| Terminal logo & title | Grok ring (`logo05.txt`/`logo07.txt`), title `grok` | Pronghorn Antelope braille art + `assets/icon.svg`, title `prong` | `xai-grok-pager/assets/logo/logo0{5,7}.txt`, `notifications/title.rs`, `app/mod.rs` |
+| Terminal logo & title | Grok ring (`logo05.txt`/`logo07.txt`), title `grok` | 3-mode colored Pronghorn Antelope braille art + `assets/icon.svg`, title `prong` | `xai-grok-pager/assets/logo/logo0{5,7}.txt`, `xai-grok-pager-minimal/src/welcome.rs`, `notifications/title.rs`, `app/mod.rs` |
 | Package version | `1.0.45` | `0.1.7` | `Cargo.toml` in `xai-grok-version`, `xai-grok-shell`, `xai-grok-pager`, `xai-grok-pager-bin` |
 | Attribution | `LICENSE` only | `LICENSE` + `THIRD_PARTY_NOTICES.md` | repo root |
 
 ---
 
-## 6. FreeHand Integration Seams in Upstream Grok Files
+## 6. Default `prong` & `--freehand` Integration Seams in Upstream Grok Files
 
-FreeHand lives almost entirely in self-contained `crates/codegen/xai-grok-shell/src/freehand/` + `crates/codegen/xai-grok-pager/src/freehand_cmd.rs`. Only these small hooks touch upstream files:
+Default `prong` and `--freehand` live almost entirely in self-contained `crates/codegen/xai-grok-shell/src/freehand/` + `crates/codegen/xai-grok-pager/src/freehand_cmd.rs`. Only these small hooks touch upstream files:
 
 1. `crates/codegen/xai-grok-shell/src/lib.rs`: `pub mod freehand;`
-2. `crates/codegen/xai-grok-shell/src/agent/config.rs`: `SessionConfig.mode: Option<SessionMode>`
-3. `crates/codegen/xai-grok-shell/src/agent/mvp_agent/{mod.rs,agent_ops.rs,acp_agent.rs}`: `freehand_host: FreehandSessionHost`, `is_freehand_mode()`, early-return dispatches in 10 `acp::Agent` methods, and `cancel_all()` in `flush_all_sessions()`
-4. `crates/codegen/xai-grok-pager/src/app/{cli.rs,mod.rs,session_startup.rs}`: `--grok` / `--freehand` / `--session-mode` (mutually exclusive), explicit-mode enforcement, `-c` / `-r` FreeHand session resolution, exit resume hint
-5. `crates/codegen/xai-grok-pager/src/minimal/api.rs`: `is_freehand_session_mode()`
+2. `crates/codegen/xai-grok-shell/src/agent/config.rs`: `SessionConfig.mode: Option<SessionMode>` (defaults to `SessionMode::Prong`)
+3. `crates/codegen/xai-grok-shell/src/agent/mvp_agent/{mod.rs,agent_ops.rs,acp_agent.rs}`: `freehand_host: FreehandSessionHost`, `is_freehand_mode()` (covers `Prong` and `Freehand`), early-return dispatches in `acp::Agent` methods, and `cancel_all()` in `flush_all_sessions()`
+4. `crates/codegen/xai-grok-pager/src/app/{cli.rs,mod.rs,session_startup.rs}`: bare `prong` default mode + `--grok` / `--freehand` switches, `-c` / `-r` session resolution & picker, exit resume hint
+5. `crates/codegen/xai-grok-pager/src/minimal/api.rs`: `session_mode()` / `is_freehand_session_mode()`
 6. `crates/codegen/xai-grok-pager-bin/src/main.rs`: `set_cli_session_mode(...)` and `Command::Export` dispatch
 
 ---
@@ -143,20 +159,21 @@ FreeHand lives almost entirely in self-contained `crates/codegen/xai-grok-shell/
    git log --oneline 2bdd1d6a6369..origin/main --stat
    ```
 2. **Safe-to-cherry-pick subsystems** (minimal divergence from upstream):
-   - `crates/codegen/xai-grok-hooks/` (preserve `.prong` path in `discovery.rs`/`trust.rs`)
-   - `crates/codegen/xai-grok-permission-rules/` (preserve `.prong` in `project_config.rs` and zero `git2`)
+   - `crates/codegen/xai-grok-hooks/` (preserve `.prong` path and no Claude/Cursor discovery)
+   - `crates/codegen/xai-grok-permission-rules/` (preserve `.prong`, no Claude/Cursor policy, zero `git2`, and `script_cwd_change()`)
    - `crates/codegen/xai-grok-compaction/` & `crates/common/xai-grok-compaction/`
    - `crates/codegen/xai-grok-subagent-resolution/`
    - `crates/codegen/xai-grok-tools/src/implementations/` (local file/grep/bash/todo/monitor tools)
-   - `crates/codegen/xai-grok-pager-minimal/` & `xai-grok-pager-render/` (preserve no-clear welcome, status hint, `/resume` delete footer)
-   - `crates/codegen/xai-grok-shell/src/session/storage/jsonl/` (preserve `grok_session_home()`)
+   - `crates/codegen/xai-grok-pager-minimal/` & `crates/codegen/xai-grok-pager-render/` (preserve no-clear 3-mode welcome, bright `✦ <mode> · /help` idle badge, `/recap` live-tail dedup, `-r` picker `d` delete footer)
+   - `crates/codegen/xai-grok-shell/src/session/storage/jsonl/` (preserve `grok_session_home()` and lazy materialization)
 3. **Never blindly merge** (always review line-by-line):
-   - Root `Cargo.toml` / `Cargo.lock` (do not re-introduce deleted crates, `git2`/`gix`, `rusqlite`, `tonic`/`prost`, `aws-lc-rs`, or `axum`)
-   - `xai-grok-shell/src/agent/{auth_method.rs,config.rs,mvp_agent/acp_agent.rs}`
+   - Root `Cargo.toml` / `Cargo.lock` (do not re-introduce deleted crates, `xai-grok-active-sessions`, `git2`/`gix`, `rusqlite`, `tonic`/`prost`, `aws-lc-rs`, or `axum`)
+   - `xai-grok-workspace/src/permission/grants.rs` (preserve literal `cd` resolution in `protected_target()`)
+   - `xai-grok-shell/src/agent/{auth_method.rs,config.rs,mvp_agent/acp_agent.rs}` (preserve no `XAI_API_KEY`, keyless `[endpoints] models_base_url`, and `SessionMode::Prong` default)
    - `xai-grok-sampler/src/client.rs` (preserve Responses API non-streaming fallback)
    - `xai-grok-pager/src/app/{cli.rs,mod.rs,session_startup.rs}` and `xai-grok-pager-bin/src/main.rs`
 4. **Post-sync verification checklist:**
    - `cargo tree -p xai-grok-pager-bin` confirms 0 `git2`/`gix`/`rusqlite`/`tonic`/`prost`/`aws-lc-rs` crates
-   - `cargo test -p xai-grok-shell --test freehand_tests` (all tests pass)
+   - `cargo test --locked -p xai-grok-shell --test freehand_tests --test protected_target_cd_tests` (all 29 tests pass)
    - Static musl release build via `rust:1.94-slim` + `musl-tools` + `lld` (`target-feature=+crt-static`) verified with `file` (`static-pie linked`)
-   - Smoke test both `--grok` and `--freehand` modes (unconfigured first-run guide, custom model without `Grok 4.x`, `-c`/`-r` resume).
+   - Smoke test all 3 modes (`prong`, `--grok`, `--freehand`): idle zero-side-effect exit, unconfigured first-run guide, keyless custom model, `-c`/`-r` picker & resume, `/context-window`.
