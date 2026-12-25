@@ -1765,6 +1765,9 @@ fn journal_export_filters_rewound_turns_while_keeping_post_rewind_history() {
     for ev in [
         json!({"ts": 1.0, "turn": 1, "kind": "user", "text": "first prompt"}),
         json!({"ts": 2.0, "turn": 1, "kind": "assistant", "text": "first reply"}),
+        // Synthetic wake reminder must not be counted as a real user message for rewind boundaries or rendered as `## User`.
+        json!({"ts": 2.5, "turn": 1, "kind": "user", "context_only": true, "text": "<system-reminder>\nBackground task done\n</system-reminder>"}),
+        json!({"ts": 2.6, "turn": 1, "kind": "assistant", "text": "noted bg task"}),
         json!({"ts": 3.0, "turn": 2, "kind": "user", "text": "bad turn to rewind"}),
         json!({"ts": 4.0, "turn": 2, "kind": "assistant", "text": "bad reply"}),
         json!({"ts": 5.0, "turn": 2, "kind": "rewind", "users": 1}),
@@ -1777,6 +1780,8 @@ fn journal_export_filters_rewound_turns_while_keeping_post_rewind_history() {
     let md = export_markdown_for_mode(&dir, SessionMode::Prong).unwrap();
     assert!(md.contains("first prompt"), "{md}");
     assert!(md.contains("first reply"), "{md}");
+    assert!(md.contains("<summary>System Reminder</summary>"), "{md}");
+    assert!(!md.contains("## User\n\n<system-reminder>"), "system reminder must not render as User: {md}");
     assert!(md.contains("replacement prompt"), "{md}");
     assert!(md.contains("replacement reply"), "{md}");
     assert!(!md.contains("bad turn to rewind"), "rewound turn must be excluded: {md}");

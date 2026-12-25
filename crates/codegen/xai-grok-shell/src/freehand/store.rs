@@ -1003,6 +1003,20 @@ pub fn read_journal_events(session_dir: &Path) -> Vec<Value> {
         .collect()
 }
 
+fn is_synthetic_journal_user(ev: &Value) -> bool {
+    if ev
+        .get("context_only")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    ev.get("text")
+        .and_then(Value::as_str)
+        .map(str::trim_start)
+        .is_some_and(|t| t.starts_with("<system-reminder>") || t.starts_with("[harness]"))
+}
+
 /// Apply `rewind` boundaries to journal events (matching upstream FreeHand `export.py::after_rewinds`, `#985`):
 /// each `kind == "rewind"` drops everything from the `users`-th non-queued real user message onward,
 /// while keeping everything the model later pruned via `transcript.json` self-edits or `/compact`.
@@ -1024,10 +1038,7 @@ pub fn filter_journal_after_rewinds(events: Vec<Value>) -> Vec<Value> {
         }
         if kind == "user"
             && !ev.get("queued").and_then(Value::as_bool).unwrap_or(false)
-            && !ev
-                .get("context_only")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
+            && !is_synthetic_journal_user(&ev)
         {
             user_starts.push(out.len());
         }
@@ -1094,7 +1105,13 @@ pub fn export_markdown_for_mode(session_dir: &Path, mode: SessionMode) -> Result
                     let text = ev.get("text").and_then(Value::as_str).unwrap_or("");
                     let clean = text.rsplit("</context>").next().unwrap_or(text).trim();
                     if !clean.is_empty() {
-                        md.push_str(&format!("## User\n\n{clean}\n\n"));
+                        if is_synthetic_journal_user(ev) {
+                            md.push_str(&format!(
+                                "<details>\n<summary>System Reminder</summary>\n\n```text\n{clean}\n```\n\n</details>\n\n"
+                            ));
+                        } else {
+                            md.push_str(&format!("## User\n\n{clean}\n\n"));
+                        }
                     }
                 }
                 "reasoning" => {

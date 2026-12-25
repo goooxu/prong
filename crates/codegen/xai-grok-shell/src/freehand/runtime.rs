@@ -491,15 +491,18 @@ impl FreehandAgent {
 
         self.flush_pending_notes();
         self.items.push(user_text_item(user_input));
-        let _ = append_journal_event(
-            &self.session_dir,
-            &json!({
-                "ts": Utc::now().timestamp_millis() as f64 / 1000.0,
-                "turn": self.meta.turn,
-                "kind": "user",
-                "text": user_input,
-            }),
-        );
+        let mut user_ev = json!({
+            "ts": Utc::now().timestamp_millis() as f64 / 1000.0,
+            "turn": self.meta.turn,
+            "kind": "user",
+            "text": user_input,
+        });
+        if !record_user_turn
+            && let Some(obj) = user_ev.as_object_mut()
+        {
+            obj.insert("context_only".into(), json!(true));
+        }
+        let _ = append_journal_event(&self.session_dir, &user_ev);
 
         self.meta.status = "running".to_string();
         self.save_transcript(false)?;
