@@ -497,11 +497,14 @@ pub fn read_manifest(session_dir: &Path) -> Result<SessionManifest> {
     Ok(serde_json::from_str(&text)?)
 }
 
-pub fn read_meta(session_dir: &Path) -> SessionMeta {
+pub fn read_meta_checked(session_dir: &Path) -> Option<SessionMeta> {
     fs::read_to_string(session_dir.join(".state").join("meta.json"))
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+}
+
+pub fn read_meta(session_dir: &Path) -> SessionMeta {
+    read_meta_checked(session_dir).unwrap_or_default()
 }
 
 pub fn read_messages(session_dir: &Path) -> Vec<UserMessageRecord> {
@@ -989,8 +992,8 @@ pub fn delete_session(query: &str) -> Result<String> {
     delete_session_for_mode(effective_session_mode_fast(None), query)
 }
 
-/// Export a FreeHand session transcript as Markdown.
-pub fn export_markdown(session_dir: &Path) -> Result<String> {
+/// Export a flat session transcript (`prong` default or `--freehand`) as Markdown with explicit mode label.
+pub fn export_markdown_for_mode(session_dir: &Path, mode: SessionMode) -> Result<String> {
     let manifest = read_manifest(session_dir)?;
     let title = manifest
         .title
@@ -998,8 +1001,11 @@ pub fn export_markdown(session_dir: &Path) -> Result<String> {
         .filter(|t| !t.trim().is_empty())
         .unwrap_or(&manifest.id);
     let mut md = format!(
-        "# {title}\n\n- **Session ID**: `{}`\n- **Mode**: `freehand`\n- **Directory**: `{}`\n- **Created**: {}\n\n---\n\n",
-        manifest.id, manifest.cwd, manifest.created
+        "# {title}\n\n- **Session ID**: `{}`\n- **Mode**: `{}`\n- **Directory**: `{}`\n- **Created**: {}\n\n---\n\n",
+        manifest.id,
+        mode.as_str(),
+        manifest.cwd,
+        manifest.created
     );
 
     let items = read_transcript_items(session_dir)?;
@@ -1033,4 +1039,9 @@ pub fn export_markdown(session_dir: &Path) -> Result<String> {
         }
     }
     Ok(md)
+}
+
+/// Export a flat session transcript as Markdown using the active CLI session mode.
+pub fn export_markdown(session_dir: &Path) -> Result<String> {
+    export_markdown_for_mode(session_dir, effective_session_mode_fast(None))
 }

@@ -16,7 +16,8 @@ use crate::freehand::snapshots::{RewindSummary, WorkspaceSnapshots};
 use crate::freehand::store::{
     SessionMeta, append_journal_event, append_user_message_record, atomic_write_bytes,
     atomic_write_json, extract_item_text, parse_transcript_items, read_manifest, read_messages,
-    read_meta, read_transcript_items, sha256_hex, truncate_items_to_user_count, try_lock_session,
+    read_meta_checked, read_transcript_items, sha256_hex, truncate_items_to_user_count,
+    try_lock_session,
 };
 use crate::freehand::{FreehandEndpointConfig, SessionMode, flat_snapshots_root_for};
 use anyhow::{Context, Result, bail};
@@ -155,7 +156,13 @@ impl FreehandAgent {
                 manifest.interactive,
             )
         });
-        let mut meta = read_meta(&session_dir);
+        let (mut meta, meta_recovered) = match read_meta_checked(&session_dir) {
+            Some(m) => (m, false),
+            None => (SessionMeta::default(), true),
+        };
+        if meta_recovered {
+            meta.turn = recover_last_turn(&session_dir);
+        }
         if meta.t0 <= 0.0 {
             meta.t0 = Utc::now().timestamp_millis() as f64 / 1000.0;
         }
@@ -1343,6 +1350,42 @@ fn process_sse_line(
         _ => {}
     }
     Ok(())
+}
+
+/// Recover the highest previously recorded turn number from `log/outputs/t<N>_c<M>.txt` and
+/// `log/journal.jsonl` when `.state/meta.json` is missing or unreadable, preventing new spilled
+/// command outputs from overwriting prior files and keeping turn numbering monotonic
+/// (aligned with upstream FreeHand #676).
+pub fn recover_last_turn(session_dir: &Path) -> u64 {
+    let mut last: u64 = 0;
+    let out_dir = session_dir.join("log").join("outputs");
+    if let Ok(rd) = fs::read_dir(&out_dir) {
+        for entry in rd.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            if let Some(rest) = name.strip_prefix('t')
+                && let Some((turn_part, suffix)) = rest.split_once("_c")
+                && let Some(call_part) = suffix.strip_suffix(".txt")
+                && !turn_part.is_empty()
+                && !call_part.is_empty()
+                && call_part.bytes().all(|b| b.is_ascii_digit())
+                && let Ok(t) = turn_part.parse::<u64>()
+            {
+                last = last.max(t);
+            }
+        }
+    }
+    let journal = session_dir.join("log").join("journal.jsonl");
+    if let Ok(raw) = fs::read_to_string(&journal) {
+        for line in raw.lines() {
+            if let Ok(val) = serde_json::from_str::<Value>(line)
+                && let Some(t) = val.get("turn").and_then(Value::as_u64)
+            {
+                last = last.max(t);
+            }
+        }
+    }
+    last
 }
 
 /// Merge `last_good` transcript on HTTP 400 rollback while preserving:

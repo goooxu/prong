@@ -1545,3 +1545,97 @@ fn classifier_transcript_retains_initial_user_prompt_and_caps_oversized_args() {
         other => panic!("expected AssistantToolUse at tail, got {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn bearer_validation_trims_whitespace_and_rejects_malformed_key_without_leaking_secret() {
+    use xai_grok_shell::freehand::validate_bearer_token;
+
+    // Surrounding whitespace (e.g. trailing newline from file/clipboard) is trimmed cleanly.
+    let mut ep = sample_endpoint();
+    ep.api_key = Some("  sk-valid-token-123\r\n".into());
+    assert_eq!(ep.resolve_bearer().as_deref(), Some("sk-valid-token-123"));
+    assert_eq!(
+        ep.resolve_bearer_async().await.unwrap().as_deref(),
+        Some("sk-valid-token-123")
+    );
+
+    // Embedded whitespace/control/non-ASCII characters are rejected without echoing the secret.
+    let secret = "sk-TOPSECRET-bad\nheader";
+    let err = validate_bearer_token(secret, "env_key 'MY_SECRET_ENV'").unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("MY_SECRET_ENV"), "should name the setting: {msg}");
+    assert!(!msg.contains("TOPSECRET"), "must never leak the key value: {msg}");
+
+    ep.api_key = Some("sk-TOPSECRET-nonascii-\u{00e9}".into());
+    let err = ep.resolve_bearer_async().await.unwrap_err().to_string();
+    assert!(err.contains("api_key"), "should name api_key: {err}");
+    assert!(!err.contains("TOPSECRET"), "must never leak the key value: {err}");
+}
+
+#[test]
+fn corrupt_meta_recovers_turn_number_from_outputs_and_journal() {
+    use xai_grok_shell::freehand::SessionMode;
+    use xai_grok_shell::freehand::runtime::recover_last_turn;
+    use xai_grok_shell::freehand::store::create_session_for_mode_in;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path().join("repo");
+    fs::create_dir_all(&cwd).unwrap();
+    let dir = create_session_for_mode_in(
+        SessionMode::Freehand,
+        tmp.path(),
+        &cwd,
+        &sample_endpoint(),
+        true,
+        Some("recover-turn"),
+    )
+    .unwrap();
+
+    // Simulate spilled bash outputs through turn 7 and journal records through turn 9, then corrupt meta.json.
+    let out_dir = dir.join("log").join("outputs");
+    fs::create_dir_all(&out_dir).unwrap();
+    fs::write(out_dir.join("t7_c1.txt"), "output 7").unwrap();
+    fs::write(out_dir.join("unrelated.txt"), "ignore").unwrap();
+    fs::write(
+        dir.join("log").join("journal.jsonl"),
+        "{\"turn\":4,\"kind\":\"user\"}\nnot-json\n{\"turn\":9,\"kind\":\"tool_call\"}\n",
+    )
+    .unwrap();
+    fs::write(dir.join(".state").join("meta.json"), "{corrupt").unwrap();
+
+    assert_eq!(recover_last_turn(&dir), 9);
+
+    let agent =
+        FreehandAgent::open_with_mode(dir.clone(), sample_endpoint(), SessionMode::Freehand)
+            .unwrap();
+    assert_eq!(agent.meta.turn, 9, "open_with_mode must recover turn from outputs/journal");
+
+    // If journal is absent/behind outputs, outputs still win so t12_c1.txt won't be overwritten.
+    fs::write(out_dir.join("t12_c2.txt"), "output 12").unwrap();
+    assert_eq!(recover_last_turn(&dir), 12);
+}
+
+#[test]
+fn export_markdown_for_mode_records_actual_session_mode() {
+    use xai_grok_shell::freehand::SessionMode;
+    use xai_grok_shell::freehand::store::{create_session_for_mode_in, export_markdown_for_mode};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path().join("repo");
+    fs::create_dir_all(&cwd).unwrap();
+    let dir = create_session_for_mode_in(
+        SessionMode::Prong,
+        tmp.path(),
+        &cwd,
+        &sample_endpoint(),
+        true,
+        Some("mode-export"),
+    )
+    .unwrap();
+
+    let prong_md = export_markdown_for_mode(&dir, SessionMode::Prong).unwrap();
+    assert!(prong_md.contains("- **Mode**: `prong`"), "{prong_md}");
+
+    let fh_md = export_markdown_for_mode(&dir, SessionMode::Freehand).unwrap();
+    assert!(fh_md.contains("- **Mode**: `freehand`"), "{fh_md}");
+}
