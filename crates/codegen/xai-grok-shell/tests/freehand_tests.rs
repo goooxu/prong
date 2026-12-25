@@ -1308,6 +1308,72 @@ fn compact_harness_meter_formats_tokens_and_elapsed() {
 }
 
 #[tokio::test]
+async fn prong_mode_omits_elapsed_in_harness_meter_while_freehand_keeps_it() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio_util::sync::CancellationToken;
+    use xai_grok_shell::freehand::SessionMode;
+    use xai_grok_shell::freehand::store::create_session_for_mode_in;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        for _ in 0..2 {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let sse = concat!(
+                "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\n",
+                "data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}],\"usage\":{\"input_tokens\":100,\"output_tokens\":20,\"total_tokens\":120}}}\n\n",
+                "data: [DONE]\n\n"
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                sse.len(),
+                sse
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path().join("repo");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let mut ep = sample_endpoint();
+    ep.base_url = format!("http://{addr}/v1");
+    ep.api_key = None;
+
+    let pdir = create_session_for_mode_in(SessionMode::Prong, tmp.path(), &cwd, &ep, true, Some("prong-meter")).unwrap();
+    let mut prong_agent = FreehandAgent::open_with_mode(pdir, ep.clone(), SessionMode::Prong).unwrap();
+    let mut prong_meter = String::new();
+    prong_agent
+        .run_user_turn("hi", None, CancellationToken::new(), |ev| {
+            if let FreehandEvent::Meter(m) = ev {
+                prong_meter = m;
+            }
+        })
+        .await
+        .unwrap();
+
+    let fdir = create_session_for_mode_in(SessionMode::Freehand, tmp.path(), &cwd, &ep, true, Some("fh-meter")).unwrap();
+    let mut fh_agent = FreehandAgent::open_with_mode(fdir, ep, SessionMode::Freehand).unwrap();
+    let mut fh_meter = String::new();
+    fh_agent
+        .run_user_turn("hi", None, CancellationToken::new(), |ev| {
+            if let FreehandEvent::Meter(m) = ev {
+                fh_meter = m;
+            }
+        })
+        .await
+        .unwrap();
+
+    server.await.unwrap();
+    assert!(prong_meter.starts_with("[harness] turn 1 | context "));
+    assert!(!prong_meter.contains("elapsed"), "prong meter must omit elapsed: {prong_meter}");
+    assert!(fh_meter.contains("| elapsed "), "freehand meter must keep elapsed: {fh_meter}");
+}
+
+#[tokio::test]
 async fn unbounded_tool_rounds_exceed_64_and_explicit_limit_emits_harness_notice() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
