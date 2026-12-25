@@ -263,6 +263,15 @@ impl WorkspaceSnapshots {
                     continue;
                 };
                 if meta.is_dir() {
+                    // Exclude nested git repositories (especially freshly `git init`'d repos with
+                    // no commits yet, which make `git add -A` abort with "does not have a commit
+                    // checked out", as well as populated sub-repos that would turn into gitlinks).
+                    if path.join(".git").exists() {
+                        if let Ok(rel) = path.strip_prefix(&self.workdir) {
+                            lines.push(format!("/{}/", rel.to_string_lossy().replace('\\', "/")));
+                        }
+                        continue;
+                    }
                     stack.push(path);
                 } else if meta.is_file()
                     && meta.len() > MAX_FILE_BYTES
