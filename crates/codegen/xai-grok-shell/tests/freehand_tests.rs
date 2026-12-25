@@ -720,6 +720,52 @@ fn snapshot_rewind_handles_file_replaced_by_dir_and_prunes_empty_dirs() {
     assert!(!workdir.join("nested").exists(), "newly emptied dirs must be pruned");
 }
 
+#[test]
+fn snapshot_checkpoint_skips_nested_empty_git_repo_without_failing() {
+    use std::process::Command;
+
+    if !Command::new("git").arg("--version").output().map(|o| o.status.success()).unwrap_or(false) {
+        return;
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store_root = tmp.path().join("snapshots");
+    let session_dir = tmp.path().join("session");
+    let repo = tmp.path().join("workspace");
+    let nested = repo.join("code");
+    std::fs::create_dir_all(&session_dir).unwrap();
+    std::fs::create_dir_all(&nested).unwrap();
+
+    // Initialize an empty nested git repo with zero commits (triggers `does not have a commit checked out` if not excluded).
+    let status = Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&nested)
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    std::fs::write(repo.join("notes.txt"), "v1\n").unwrap();
+    std::fs::write(nested.join("main.py"), "print('keep')\n").unwrap();
+
+    let snaps = WorkspaceSnapshots::with_store_root(&session_dir, &repo, &store_root);
+    let cp = snaps
+        .checkpoint("turn with nested empty git repo")
+        .expect("checkpoint must not fail when a nested empty git repo exists")
+        .expect("checkpoint entry should be recorded");
+
+    std::fs::write(repo.join("notes.txt"), "v2\n").unwrap();
+    snaps.finish(&cp.commit).unwrap();
+
+    let summary = snaps.rewind_to(None).unwrap();
+    assert_eq!(summary.target_commit, cp.commit);
+    assert_eq!(std::fs::read_to_string(repo.join("notes.txt")).unwrap(), "v1\n");
+    assert_eq!(
+        std::fs::read_to_string(nested.join("main.py")).unwrap(),
+        "print('keep')\n",
+        "nested git repo contents must remain intact after outer rewind"
+    );
+}
+
 #[tokio::test]
 async fn auth_provider_mints_caches_and_never_persists_secret_to_disk() {
     let raw_toml = r#"
