@@ -71,12 +71,22 @@ pub struct TurnOutcome {
 struct ApiResponse {
     output_items: Vec<Value>,
     assistant_text: String,
+    reasoning_text: String,
     input_tokens: u64,
     cached_tokens: u64,
     output_tokens: u64,
     reasoning_tokens: u64,
     total_tokens: u64,
     incomplete_details: Option<Value>,
+}
+
+struct BashExecResult {
+    exit_code: i32,
+    killed: bool,
+    duration_s: f64,
+    chars: usize,
+    output_path: Option<PathBuf>,
+    rendered: String,
 }
 
 #[derive(Debug)]
@@ -481,15 +491,18 @@ impl FreehandAgent {
 
         self.flush_pending_notes();
         self.items.push(user_text_item(user_input));
-        let _ = append_journal_event(
-            &self.session_dir,
-            &json!({
-                "ts": Utc::now().timestamp_millis() as f64 / 1000.0,
-                "turn": self.meta.turn,
-                "kind": "user",
-                "text": user_input,
-            }),
-        );
+        let mut user_ev = json!({
+            "ts": Utc::now().timestamp_millis() as f64 / 1000.0,
+            "turn": self.meta.turn,
+            "kind": "user",
+            "text": user_input,
+        });
+        if !record_user_turn
+            && let Some(obj) = user_ev.as_object_mut()
+        {
+            obj.insert("context_only".into(), json!(true));
+        }
+        let _ = append_journal_event(&self.session_dir, &user_ev);
 
         self.meta.status = "running".to_string();
         self.save_transcript(false)?;
@@ -523,9 +536,11 @@ impl FreehandAgent {
             self.flush_pending_notes();
 
             let current_prompt = (round == 0).then_some(user_input);
+            let call_started = Instant::now();
             let resp = self
                 .call_model_with_rollback(current_prompt, &cancel, &mut on_event)
                 .await?;
+            let call_duration_s = (call_started.elapsed().as_secs_f64() * 10.0).round() / 10.0;
 
             // API accepted our transcript -> clear pending edit flag!
             self.edited_pending = false;
@@ -540,6 +555,33 @@ impl FreehandAgent {
                 self.meta.last_context_tokens = resp.input_tokens + resp.output_tokens;
             } else {
                 self.meta.last_context_tokens = estimate_items_tokens(&self.items) as u64;
+            }
+
+            let _ = append_journal_event(
+                &self.session_dir,
+                &json!({
+                    "ts": Utc::now().timestamp_millis() as f64 / 1000.0,
+                    "turn": self.meta.turn,
+                    "kind": "model_call",
+                    "model": self.endpoint.model,
+                    "input_tokens": resp.input_tokens,
+                    "cached_tokens": resp.cached_tokens,
+                    "output_tokens": resp.output_tokens,
+                    "reasoning_tokens": resp.reasoning_tokens,
+                    "duration_s": call_duration_s,
+                }),
+            );
+
+            if !resp.reasoning_text.trim().is_empty() {
+                let _ = append_journal_event(
+                    &self.session_dir,
+                    &json!({
+                        "ts": Utc::now().timestamp_millis() as f64 / 1000.0,
+                        "turn": self.meta.turn,
+                        "kind": "reasoning",
+                        "text": resp.reasoning_text,
+                    }),
+                );
             }
 
             // Append native output items from the model
@@ -611,7 +653,8 @@ impl FreehandAgent {
                 tk.update_classifier_transcript(&self.items);
             }
 
-            for (call_id, name, args_raw) in tool_calls {
+            for (call_idx, (call_id, name, args_raw)) in tool_calls.into_iter().enumerate() {
+                let call_num = call_idx + 1;
                 if cancel.is_cancelled() {
                     self.items.push(json!({
                         "type": "function_call_output",
@@ -632,39 +675,59 @@ impl FreehandAgent {
                             "turn": self.meta.turn,
                             "kind": "tool_call",
                             "call_id": call_id,
+                            "tool": name,
                             "name": name,
+                            "args": args_raw,
                         }),
                     );
+                    let tool_started = Instant::now();
                     let outcome = self
                         .toolkit
                         .as_ref()
                         .expect("checked is_some")
                         .execute_tool_call(&call_id, &name, &args_raw, &cancel)
                         .await;
+                    let duration_s =
+                        (tool_started.elapsed().as_secs_f64() * 10.0).round() / 10.0;
+                    let terminal_log = self
+                        .session_dir
+                        .join("terminal")
+                        .join(format!("{call_id}.log"));
                     let mut result_event = json!({
                         "ts": Utc::now().timestamp_millis() as f64 / 1000.0,
                         "turn": self.meta.turn,
                         "kind": "tool_result",
                         "call_id": call_id,
+                        "tool": name,
                         "name": name,
                         "exit_code": outcome.exit_code,
                         "denied": outcome.denied,
+                        "duration_s": duration_s,
+                        "chars": outcome.output_text.len(),
                     });
-                    if let Some(ev) = outcome.permission_event.as_ref()
-                        && let Some(obj) = result_event.as_object_mut()
-                    {
-                        obj.insert("user_prompted".into(), json!(ev.user_prompted));
-                        if let Some(reason) = ev.decision_reason.as_deref() {
-                            obj.insert("permission_reason".into(), json!(reason));
+                    if let Some(obj) = result_event.as_object_mut() {
+                        if terminal_log.is_file() {
+                            obj.insert(
+                                "output".into(),
+                                json!(terminal_log.to_string_lossy().to_string()),
+                            );
+                        } else {
+                            obj.insert("result".into(), json!(outcome.output_text));
                         }
-                        if let Some(src) = ev.classifier_source.as_deref() {
-                            obj.insert("classifier_source".into(), json!(src));
-                        }
-                        if let Some(ms) = ev.classifier_latency_ms {
-                            obj.insert("classifier_latency_ms".into(), json!(ms));
-                        }
-                        if let Some(ms) = ev.wait_ms {
-                            obj.insert("permission_wait_ms".into(), json!(ms));
+                        if let Some(ev) = outcome.permission_event.as_ref() {
+                            obj.insert("user_prompted".into(), json!(ev.user_prompted));
+                            if let Some(reason) = ev.decision_reason.as_deref() {
+                                obj.insert("permission_reason".into(), json!(reason));
+                            }
+                            if let Some(src) = ev.classifier_source.as_deref() {
+                                obj.insert("classifier_source".into(), json!(src));
+                            }
+                            if let Some(ms) = ev.classifier_latency_ms {
+                                obj.insert("classifier_latency_ms".into(), json!(ms));
+                            }
+                            if let Some(ms) = ev.wait_ms {
+                                obj.insert("permission_wait_ms".into(), json!(ms));
+                            }
                         }
                     }
                     let _ = append_journal_event(&self.session_dir, &result_event);
@@ -696,32 +759,47 @@ impl FreehandAgent {
                             "turn": self.meta.turn,
                             "kind": "tool_call",
                             "call_id": call_id,
+                            "tool": "bash",
                             "name": "bash",
                             "command": cmd,
+                            "args": args_raw,
                         }),
                     );
 
-                    let (exit_code, rendered_out) = self
-                        .execute_bash(&cmd, timeout_s, &call_id, &cancel)
+                    let bash_res = self
+                        .execute_bash(&cmd, timeout_s, call_num, &cancel)
                         .await;
 
-                    let preview: String = rendered_out.lines().take(8).collect::<Vec<_>>().join("\n");
+                    let preview: String =
+                        bash_res.rendered.lines().take(8).collect::<Vec<_>>().join("\n");
                     on_event(FreehandEvent::ToolResult {
                         call_id: call_id.clone(),
-                        exit_code,
+                        exit_code: bash_res.exit_code,
                         output_preview: preview,
                     });
-                    let _ = append_journal_event(
-                        &self.session_dir,
-                        &json!({
-                            "ts": Utc::now().timestamp_millis() as f64 / 1000.0,
-                            "turn": self.meta.turn,
-                            "kind": "tool_result",
-                            "call_id": call_id,
-                            "exit_code": exit_code,
-                        }),
-                    );
-                    rendered_out
+                    let mut result_event = json!({
+                        "ts": Utc::now().timestamp_millis() as f64 / 1000.0,
+                        "turn": self.meta.turn,
+                        "kind": "tool_result",
+                        "call_id": call_id,
+                        "tool": "bash",
+                        "exit_code": bash_res.exit_code,
+                        "killed": bash_res.killed,
+                        "duration_s": bash_res.duration_s,
+                        "chars": bash_res.chars,
+                    });
+                    if let Some(obj) = result_event.as_object_mut() {
+                        if let Some(path) = bash_res.output_path.as_ref() {
+                            obj.insert(
+                                "output".into(),
+                                json!(path.to_string_lossy().to_string()),
+                            );
+                        } else {
+                            obj.insert("result".into(), json!(bash_res.rendered));
+                        }
+                    }
+                    let _ = append_journal_event(&self.session_dir, &result_event);
+                    bash_res.rendered
                 } else {
                     format!("Unknown tool '{name}'. Only `bash` is available in FreeHand mode.")
                 };
@@ -910,6 +988,16 @@ impl FreehandAgent {
                 let last_good = parse_transcript_items(&raw)?;
                 let note = format!(
                     "[harness] the API rejected your edited transcript ({reason}); restored transcript.last_good.json."
+                );
+                let truncated_reason: String = reason.chars().take(1500).collect();
+                let _ = append_journal_event(
+                    &self.session_dir,
+                    &json!({
+                        "ts": Utc::now().timestamp_millis() as f64 / 1000.0,
+                        "turn": self.meta.turn,
+                        "kind": "transcript_revert",
+                        "error": truncated_reason,
+                    }),
                 );
                 self.items =
                     merge_rollback_items(last_good, &self.items, current_user_input, &note);
@@ -1109,6 +1197,7 @@ impl FreehandAgent {
         let mut byte_stream = resp.bytes_stream();
         let mut buf: Vec<u8> = Vec::new();
         let mut streamed_text = String::new();
+        let mut streamed_reasoning = String::new();
         let mut completed_response: Option<Value> = None;
         let mut fallback_items: Vec<Value> = Vec::new();
 
@@ -1126,6 +1215,7 @@ impl FreehandAgent {
                     &line_bytes,
                     stream_start_ms,
                     &mut streamed_text,
+                    &mut streamed_reasoning,
                     &mut fallback_items,
                     &mut completed_response,
                     on_event,
@@ -1138,6 +1228,7 @@ impl FreehandAgent {
                 &buf,
                 stream_start_ms,
                 &mut streamed_text,
+                &mut streamed_reasoning,
                 &mut fallback_items,
                 &mut completed_response,
                 on_event,
@@ -1148,6 +1239,9 @@ impl FreehandAgent {
             let mut parsed = parse_responses_object(&final_obj);
             if parsed.assistant_text.is_empty() && !streamed_text.is_empty() {
                 parsed.assistant_text = streamed_text;
+            }
+            if parsed.reasoning_text.is_empty() && !streamed_reasoning.is_empty() {
+                parsed.reasoning_text = streamed_reasoning;
             }
             Ok(parsed)
         } else {
@@ -1160,6 +1254,7 @@ impl FreehandAgent {
             Ok(ApiResponse {
                 output_items: fallback_items,
                 assistant_text: streamed_text,
+                reasoning_text: streamed_reasoning,
                 input_tokens: 0,
                 cached_tokens: 0,
                 output_tokens: 0,
@@ -1174,12 +1269,20 @@ impl FreehandAgent {
         &self,
         command: &str,
         timeout_s: u64,
-        call_id: &str,
+        call_num: usize,
         cancel: &CancellationToken,
-    ) -> (i32, String) {
+    ) -> BashExecResult {
         if command.trim().is_empty() {
-            return (2, "error: empty bash command".to_string());
+            return BashExecResult {
+                exit_code: 2,
+                killed: false,
+                duration_s: 0.0,
+                chars: 0,
+                output_path: None,
+                rendered: "error: empty bash command".to_string(),
+            };
         }
+        let started = Instant::now();
         let child = match TokioCommand::new("bash")
             .arg("-c")
             .arg(command)
@@ -1190,23 +1293,61 @@ impl FreehandAgent {
             .spawn()
         {
             Ok(c) => c,
-            Err(err) => return (127, format!("failed to spawn bash: {err}")),
+            Err(err) => {
+                return BashExecResult {
+                    exit_code: 127,
+                    killed: false,
+                    duration_s: 0.0,
+                    chars: 0,
+                    output_path: None,
+                    rendered: format!("failed to spawn bash: {err}"),
+                };
+            }
         };
 
         let wait_fut = child.wait_with_output();
         let output = tokio::select! {
             _ = cancel.cancelled() => {
-                return (130, "[harness] bash command cancelled by user".to_string());
+                let dur = (started.elapsed().as_secs_f64() * 10.0).round() / 10.0;
+                return BashExecResult {
+                    exit_code: 130,
+                    killed: true,
+                    duration_s: dur,
+                    chars: 0,
+                    output_path: None,
+                    rendered: "[harness] bash command cancelled by user".to_string(),
+                };
             }
             res = tokio::time::timeout(Duration::from_secs(timeout_s), wait_fut) => {
                 match res {
                     Ok(Ok(out)) => out,
-                    Ok(Err(err)) => return (1, format!("bash wait error: {err}")),
-                    Err(_) => return (124, format!("[harness] bash command timed out after {timeout_s}s")),
+                    Ok(Err(err)) => {
+                        let dur = (started.elapsed().as_secs_f64() * 10.0).round() / 10.0;
+                        return BashExecResult {
+                            exit_code: 1,
+                            killed: false,
+                            duration_s: dur,
+                            chars: 0,
+                            output_path: None,
+                            rendered: format!("bash wait error: {err}"),
+                        };
+                    }
+                    Err(_) => {
+                        let dur = (started.elapsed().as_secs_f64() * 10.0).round() / 10.0;
+                        return BashExecResult {
+                            exit_code: 124,
+                            killed: true,
+                            duration_s: dur,
+                            chars: 0,
+                            output_path: None,
+                            rendered: format!("[harness] bash command timed out after {timeout_s}s"),
+                        };
+                    }
                 }
             }
         };
 
+        let duration_s = (started.elapsed().as_secs_f64() * 10.0).round() / 10.0;
         let exit_code = output.status.code().unwrap_or(-1);
         let mut combined = String::new();
         combined.push_str(&String::from_utf8_lossy(&output.stdout));
@@ -1216,19 +1357,21 @@ impl FreehandAgent {
             }
             combined.push_str(&String::from_utf8_lossy(&output.stderr));
         }
+        let chars = combined.len();
+
+        // Always persist full output to `log/outputs/t<NNN>_c<k>.txt` prefixed with `$ <cmd>\n`
+        // (matching upstream FreeHand `agent.py::tool_bash`) so `journal.jsonl` and `export` stay
+        // 100% lossless even after `transcript.json` edits or `/compact`.
+        let out_dir = self.session_dir.join("log").join("outputs");
+        let _ = fs::create_dir_all(&out_dir);
+        let outfile = out_dir.join(format!("t{:03}_c{call_num}.txt", self.meta.turn));
+        let persisted_path = if fs::write(&outfile, format!("$ {command}\n{combined}")).is_ok() {
+            Some(outfile.clone())
+        } else {
+            None
+        };
 
         if combined.len() > MAX_INLINE_TOOL_OUTPUT_BYTES {
-            let safe_id: String = call_id
-                .chars()
-                .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
-                .take(32)
-                .collect();
-            let spill_path = self
-                .session_dir
-                .join("log")
-                .join("outputs")
-                .join(format!("turn-{}-{}.txt", self.meta.turn, safe_id));
-            let _ = fs::write(&spill_path, &combined);
             let head: String = combined.chars().take(12_000).collect();
             let tail: String = combined
                 .chars()
@@ -1241,7 +1384,7 @@ impl FreehandAgent {
             combined = format!(
                 "{head}\n\n... [truncated {} bytes; full output saved at {}] ...\n\n{tail}",
                 combined.len(),
-                spill_path.display()
+                outfile.display()
             );
         }
 
@@ -1254,7 +1397,14 @@ impl FreehandAgent {
         } else {
             format!("{combined}\n[exit code: {exit_code}]")
         };
-        (exit_code, formatted)
+        BashExecResult {
+            exit_code,
+            killed: false,
+            duration_s,
+            chars,
+            output_path: persisted_path,
+            rendered: formatted,
+        }
     }
 }
 
@@ -1295,6 +1445,7 @@ fn process_sse_line(
     line_bytes: &[u8],
     stream_start_ms: i64,
     streamed_text: &mut String,
+    streamed_reasoning: &mut String,
     fallback_items: &mut Vec<Value>,
     completed_response: &mut Option<Value>,
     on_event: &mut impl FnMut(FreehandEvent),
@@ -1325,6 +1476,7 @@ fn process_sse_line(
             if let Some(delta) = ev.get("delta").and_then(Value::as_str)
                 && !delta.is_empty()
             {
+                streamed_reasoning.push_str(delta);
                 on_event(FreehandEvent::ReasoningDelta {
                     delta: delta.to_string(),
                     stream_start_ms,
@@ -1489,6 +1641,7 @@ fn parse_responses_object(val: &Value) -> ApiResponse {
 
     let mut clean_items = Vec::with_capacity(output_arr.len());
     let mut text_parts = Vec::new();
+    let mut reasoning_parts = Vec::new();
     for item in output_arr {
         let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
         if kind == "message" || item.get("role").and_then(Value::as_str) == Some("assistant") {
@@ -1499,6 +1652,18 @@ fn parse_responses_object(val: &Value) -> ApiResponse {
                     "role": "assistant",
                     "content": txt
                 }));
+            }
+        } else if kind == "reasoning" {
+            for key in ["summary", "content"] {
+                if let Some(arr) = item.get(key).and_then(Value::as_array) {
+                    for part in arr {
+                        if let Some(t) = part.get("text").and_then(Value::as_str)
+                            && !t.trim().is_empty()
+                        {
+                            reasoning_parts.push(t.to_string());
+                        }
+                    }
+                }
             }
         } else if kind == "function_call" {
             clean_items.push(json!({
@@ -1518,6 +1683,7 @@ fn parse_responses_object(val: &Value) -> ApiResponse {
     } else {
         text_parts.join("\n")
     };
+    let reasoning_text = reasoning_parts.join("\n");
 
     let usage = val.get("usage");
     let input_tokens = usage
@@ -1556,6 +1722,7 @@ fn parse_responses_object(val: &Value) -> ApiResponse {
     ApiResponse {
         output_items: clean_items,
         assistant_text,
+        reasoning_text,
         input_tokens,
         cached_tokens,
         output_tokens,
@@ -1727,6 +1894,7 @@ pub async fn call_responses_classifier_query(
         let mut byte_stream = resp.bytes_stream();
         let mut buf: Vec<u8> = Vec::new();
         let mut streamed_text = String::new();
+        let mut streamed_reasoning = String::new();
         let mut fallback_items: Vec<Value> = Vec::new();
         let mut completed_response: Option<Value> = None;
         let mut noop = |_ev: FreehandEvent| {};
@@ -1739,6 +1907,7 @@ pub async fn call_responses_classifier_query(
                     &line_bytes,
                     stream_start_ms,
                     &mut streamed_text,
+                    &mut streamed_reasoning,
                     &mut fallback_items,
                     &mut completed_response,
                     &mut noop,
@@ -1751,6 +1920,7 @@ pub async fn call_responses_classifier_query(
                 &buf,
                 stream_start_ms,
                 &mut streamed_text,
+                &mut streamed_reasoning,
                 &mut fallback_items,
                 &mut completed_response,
                 &mut noop,

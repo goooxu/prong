@@ -1639,3 +1639,151 @@ fn export_markdown_for_mode_records_actual_session_mode() {
     let fh_md = export_markdown_for_mode(&dir, SessionMode::Freehand).unwrap();
     assert!(fh_md.contains("- **Mode**: `freehand`"), "{fh_md}");
 }
+
+#[tokio::test]
+async fn lossless_journal_preserves_reasoning_tool_args_and_outputs_across_transcript_prune() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio_util::sync::CancellationToken;
+    use xai_grok_shell::freehand::SessionMode;
+    use xai_grok_shell::freehand::store::{
+        create_session_for_mode_in, export_markdown_for_mode, read_journal_events,
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        // Round 1: reasoning delta + bash tool call
+        {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 8192];
+            let _ = sock.read(&mut buf).await;
+            let sse = concat!(
+                "data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"Plan: check marker.\"}\n\n",
+                "data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"echo JOURNAL_KEEP_MARKER\\\"}\"}],\"usage\":{\"input_tokens\":100,\"input_tokens_details\":{\"cached_tokens\":50},\"output_tokens\":25,\"output_tokens_details\":{\"reasoning_tokens\":10},\"total_tokens\":125}}}\n\n",
+                "data: [DONE]\n\n"
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                sse.len(),
+                sse
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        }
+        // Round 2: final assistant answer
+        {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 8192];
+            let _ = sock.read(&mut buf).await;
+            let sse = concat!(
+                "data: {\"type\":\"response.output_text.delta\",\"delta\":\"All verified.\"}\n\n",
+                "data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"All verified.\"}]}],\"usage\":{\"input_tokens\":150,\"input_tokens_details\":{\"cached_tokens\":100},\"output_tokens\":15,\"total_tokens\":165}}}\n\n",
+                "data: [DONE]\n\n"
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                sse.len(),
+                sse
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path().join("repo");
+    fs::create_dir_all(&cwd).unwrap();
+    let mut ep = sample_endpoint();
+    ep.base_url = format!("http://{addr}/v1");
+    ep.api_key = None;
+
+    let dir = create_session_for_mode_in(
+        SessionMode::Freehand,
+        tmp.path(),
+        &cwd,
+        &ep,
+        true,
+        Some("journal-lossless"),
+    )
+    .unwrap();
+    let mut agent = FreehandAgent::open_with_mode(dir.clone(), ep, SessionMode::Freehand).unwrap();
+    agent
+        .run_user_turn("run marker check", None, CancellationToken::new(), |_| {})
+        .await
+        .unwrap();
+    server.await.unwrap();
+
+    // Verify lossless journal contents: model_call, reasoning, tool_call (with full args), tool_result (with t001_c1.txt)
+    let events = read_journal_events(&dir);
+    assert!(events.iter().any(|e| e["kind"] == "model_call" && e["cached_tokens"] == 50));
+    assert!(events.iter().any(|e| e["kind"] == "reasoning" && e["text"] == "Plan: check marker."));
+    assert!(events.iter().any(|e| e["kind"] == "tool_call"
+        && e["tool"] == "bash"
+        && e["args"].as_str().unwrap_or("").contains("JOURNAL_KEEP_MARKER")));
+    let out_file = dir.join("log").join("outputs").join("t001_c1.txt");
+    assert!(out_file.is_file(), "bash output must be persisted at {}", out_file.display());
+    assert!(events.iter().any(|e| e["kind"] == "tool_result"
+        && e["tool"] == "bash"
+        && e["output"].as_str().unwrap_or("").ends_with("t001_c1.txt")));
+
+    // Now simulate the model aggressively pruning transcript.json down to a single summary item!
+    fs::write(
+        dir.join("transcript.json"),
+        r#"{"items":[{"role":"user","content":"summary only"}]}"#,
+    )
+    .unwrap();
+
+    // export_markdown_for_mode reads the append-only journal and STILL preserves everything!
+    let md = export_markdown_for_mode(&dir, SessionMode::Freehand).unwrap();
+    assert!(md.contains("run marker check"), "{md}");
+    assert!(md.contains("Plan: check marker."), "{md}");
+    assert!(md.contains("echo JOURNAL_KEEP_MARKER"), "{md}");
+    assert!(md.contains("JOURNAL_KEEP_MARKER"), "{md}");
+    assert!(md.contains("All verified."), "{md}");
+    assert!(md.contains("2 model calls · 1 tool calls"), "{md}");
+}
+
+#[test]
+fn journal_export_filters_rewound_turns_while_keeping_post_rewind_history() {
+    use xai_grok_shell::freehand::SessionMode;
+    use xai_grok_shell::freehand::store::{
+        append_journal_event, create_session_for_mode_in, export_markdown_for_mode,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path().join("repo");
+    fs::create_dir_all(&cwd).unwrap();
+    let dir = create_session_for_mode_in(
+        SessionMode::Prong,
+        tmp.path(),
+        &cwd,
+        &sample_endpoint(),
+        true,
+        Some("journal-rewind"),
+    )
+    .unwrap();
+
+    for ev in [
+        json!({"ts": 1.0, "turn": 1, "kind": "user", "text": "first prompt"}),
+        json!({"ts": 2.0, "turn": 1, "kind": "assistant", "text": "first reply"}),
+        // Synthetic wake reminder must not be counted as a real user message for rewind boundaries or rendered as `## User`.
+        json!({"ts": 2.5, "turn": 1, "kind": "user", "context_only": true, "text": "<system-reminder>\nBackground task done\n</system-reminder>"}),
+        json!({"ts": 2.6, "turn": 1, "kind": "assistant", "text": "noted bg task"}),
+        json!({"ts": 3.0, "turn": 2, "kind": "user", "text": "bad turn to rewind"}),
+        json!({"ts": 4.0, "turn": 2, "kind": "assistant", "text": "bad reply"}),
+        json!({"ts": 5.0, "turn": 2, "kind": "rewind", "users": 1}),
+        json!({"ts": 6.0, "turn": 3, "kind": "user", "text": "replacement prompt"}),
+        json!({"ts": 7.0, "turn": 3, "kind": "assistant", "text": "replacement reply"}),
+    ] {
+        append_journal_event(&dir, &ev).unwrap();
+    }
+
+    let md = export_markdown_for_mode(&dir, SessionMode::Prong).unwrap();
+    assert!(md.contains("first prompt"), "{md}");
+    assert!(md.contains("first reply"), "{md}");
+    assert!(md.contains("<summary>System Reminder</summary>"), "{md}");
+    assert!(!md.contains("## User\n\n<system-reminder>"), "system reminder must not render as User: {md}");
+    assert!(md.contains("replacement prompt"), "{md}");
+    assert!(md.contains("replacement reply"), "{md}");
+    assert!(!md.contains("bad turn to rewind"), "rewound turn must be excluded: {md}");
+    assert!(!md.contains("bad reply"), "rewound reply must be excluded: {md}");
+}
