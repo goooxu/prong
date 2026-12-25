@@ -58,21 +58,6 @@ pub(super) const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         resolve: |_args| BuiltinAction::Compact,
     },
     BuiltinCommand {
-        name: "always-approve",
-        description: "Toggle always-approve mode (skip all permission prompts)",
-        argument_hint: Some("on|off"),
-        aliases: &["yolo"],
-        model_authored_eligibility: ModelAuthoredEligibility::Denied,
-        gate: BuiltinGate::AlwaysOn,
-        workflow_projection: WorkflowProjection::None,
-        resolve: |args| BuiltinAction::SetYolo {
-            enabled: !matches!(
-                args.to_lowercase().as_str(),
-                "off" | "false" | "0" | "no" | "disable"
-            ),
-        },
-    },
-    BuiltinCommand {
         name: "flush",
         description: "Flush conversation memory to disk now",
         argument_hint: None,
@@ -1203,9 +1188,6 @@ pub(super) enum SlashCommandOutcome {
 #[derive(Debug)]
 pub(super) enum BuiltinAction {
     Compact,
-    SetYolo {
-        enabled: bool,
-    },
     FlushMemory,
     Dream,
     ContextInfo,
@@ -1267,7 +1249,6 @@ impl BuiltinAction {
     pub(crate) fn command_name(&self) -> &'static str {
         match self {
             BuiltinAction::Compact => "compact",
-            BuiltinAction::SetYolo { .. } => "yolo",
             BuiltinAction::FlushMemory => "flush",
             BuiltinAction::Dream => "dream",
             BuiltinAction::ContextInfo => "context",
@@ -1300,7 +1281,6 @@ impl BuiltinAction {
     pub(crate) fn args_provided(&self) -> bool {
         match self {
             BuiltinAction::Compact => false,
-            BuiltinAction::SetYolo { .. } => true,
             BuiltinAction::FlushMemory => false,
             BuiltinAction::Dream => false,
             BuiltinAction::ContextInfo => false,

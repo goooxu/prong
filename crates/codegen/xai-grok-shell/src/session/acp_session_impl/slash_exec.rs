@@ -17,46 +17,6 @@ impl SessionActor {
                 self.run_compact().await?;
                 ok_end_turn(0, None)
             }
-            BuiltinAction::SetYolo { enabled } => {
-                let was = self.permissions.is_yolo_mode();
-                self.permissions.set_yolo_mode(enabled);
-                // Report the ACTUAL state: the manager clamps a requested ON to OFF under the always-approve pin
-                // Echoing `enabled` would report a turn-on (event, telemetry, and the log line) that never happened
-                let actual = self.permissions.is_yolo_mode();
-                if let Some(actual) = yolo_toggle_report(was, actual) {
-                    self.emit_event(crate::session::events::Event::YoloToggled { enabled: actual });
-                    let from_mode = if self.plan_mode.lock().is_active() {
-                        "plan"
-                    } else if was {
-                        "bypass_permissions"
-                    } else {
-                        "default"
-                    };
-                    xai_grok_telemetry::session_ctx::log_event(
-                        xai_grok_telemetry::events::YoloToggled {
-                            enabled: actual,
-                            previous_state: was,
-                            trigger: xai_grok_telemetry::events::YoloTrigger::SlashCommand,
-                            from_mode: Some(from_mode.to_owned()),
-                        },
-                    );
-                    xai_grok_telemetry::event_span!(
-                        "session.permission_mode_changed",
-                        from_mode = crate::session::telemetry::permission_mode_label(was),
-                        to_mode = crate::session::telemetry::permission_mode_label(actual),
-                        trigger = "slash_command",
-                        enabled = actual,
-                    );
-                }
-                let status = if actual { "enabled" } else { "disabled" };
-                tracing::info!(
-                    session_id = %self.session_info.id.0,
-                    requested = enabled,
-                    enabled = actual,
-                    "YOLO mode {status} via /yolo slash command",
-                );
-                ok_end_turn(0, None)
-            }
             // Prompt-turn path for clients without the pager-local `/flush` and `/dream`;
             // the pager calls `x.ai/memory/flush` and `x.ai/memory/dream` instead.
             BuiltinAction::FlushMemory => {

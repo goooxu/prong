@@ -6,7 +6,7 @@ use super::test_fixtures;
 use super::{
     AgentPane, AgentView, BlockingCard, ComposerRoute, CtaPhase, EscStep, InputMode, KeyOwner,
     MULTI_CLICK_TIMEOUT_MS, PromptInputMode, ViewSurface, active_contexts_for_pane,
-    format_key_for_log, is_link_modifier_for_key, is_mouse_reporting_toggle_chord, resolve_action,
+    format_key_for_log, is_link_modifier_for_key, resolve_action,
 };
 use crate::actions::{ActionId, ActionRegistry, When};
 use crate::app::actions::Action;
@@ -1109,26 +1109,9 @@ impl AgentView {
         }
         if let Event::Key(key) = ev
             && key.kind != KeyEventKind::Release
+            && let Some(action_id) = registry.lookup(key, When::AgentScreen)
         {
-            if is_mouse_reporting_toggle_chord(key) {
-                let looked_up = registry.lookup(key, When::ScrollbackFocused);
-                crate::unified_log::info(
-                    "mouse_reporting_toggle.key",
-                    None,
-                    Some(serde_json::json!({
-                        "path": "agent_view.scrollback_or_pane",
-                        "active_pane": format!("{:?}", self.active_pane),
-                        "key": format_key_for_log(key),
-                        "lookup": looked_up.map(|id| format!("{id:?}")),
-                        "action_registered": registry
-                            .find(ActionId::ToggleMouseCapture)
-                            .is_some(),
-                    })),
-                );
-            }
-            if let Some(action_id) = registry.lookup(key, When::AgentScreen) {
-                return self.handle_agent_action_with_registry(action_id, registry);
-            }
+            return self.handle_agent_action_with_registry(action_id, registry);
         }
         if let Event::Key(key) = ev
             && self.update_hovered_link(is_link_modifier_for_key(key))
@@ -1277,16 +1260,6 @@ impl AgentView {
                 InputOutcome::Changed
             }
             ActionId::OpenSettings => InputOutcome::Action(Action::OpenSettings),
-            ActionId::ToggleMouseCapture => {
-                crate::unified_log::info(
-                    "mouse_reporting_toggle.handle_agent_action",
-                    None,
-                    Some(serde_json::json!({
-                        "returning": "Action::ToggleMouseCapture",
-                    })),
-                );
-                InputOutcome::Action(Action::ToggleMouseCapture)
-            }
             other => resolve_action(Some(other)).unwrap_or(InputOutcome::Unchanged),
         }
     }

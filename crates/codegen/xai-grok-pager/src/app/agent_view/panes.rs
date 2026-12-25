@@ -104,9 +104,6 @@ impl AgentView {
             self.open_scrollback_search(None);
             return InputOutcome::Changed;
         }
-        if registry.lookup(key, When::ScrollbackFocused) == Some(ActionId::ToggleMouseCapture) {
-            return InputOutcome::Action(Action::ToggleMouseCapture);
-        }
         if let Some(outcome) = resolve_action(action) {
             return outcome;
         }

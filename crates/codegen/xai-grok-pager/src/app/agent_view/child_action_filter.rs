@@ -49,7 +49,6 @@ pub(crate) fn gate_child_action(action: &Action) -> ChildActionGate {
         | Action::ClearPrompt
         | Action::OpenHistorySearch
         | Action::Quit
-        | Action::ToggleMouseCapture
         // Dashboard navigation resolves no agent at all; the takeover header paints these controls for the parent
         | Action::OpenDashboard
         | Action::DashboardOverlayExit

@@ -93,7 +93,7 @@ use super::settings::setters::{
 use super::settings::ui::{
     dispatch_confirm_reset_setting, dispatch_open_command_palette, dispatch_open_howto_guides,
     dispatch_open_reset_confirm, dispatch_open_settings,
-    dispatch_toggle_mouse_capture, dispatch_toggle_multiline, dispatch_toggle_timestamps,
+    dispatch_toggle_multiline, dispatch_toggle_timestamps,
     dispatch_toggle_vim_mode,
 };
 use super::status::{
@@ -596,17 +596,6 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
         }
         Action::ToggleRaw => {
             with_scrollback(app, |s| s.toggle_raw_selected());
-            vec![]
-        }
-        Action::ToggleMouseCapture => {
-            crate::unified_log::info(
-                "mouse_reporting_toggle.dispatch",
-                None,
-                Some(serde_json::json!({
-                    "phase": "entered_dispatch_arm",
-                })),
-            );
-            dispatch_toggle_mouse_capture(app);
             vec![]
         }
         Action::ToggleScrollDebugHud => {
