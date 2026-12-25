@@ -13,7 +13,6 @@ pub mod effort;
 pub mod effort_levels;
 pub mod exit;
 pub mod expand;
-pub mod export;
 pub mod fork;
 pub mod help;
 pub mod history;
@@ -59,7 +58,6 @@ pub fn builtin_commands() -> Vec<Arc<dyn SlashCommand>> {
         Arc::new(rename::RenameCommand),
         Arc::new(history::HistoryCommand),
         Arc::new(transcript::TranscriptCommand),
-        Arc::new(export::ExportCommand),
         Arc::new(copy::CopyCommand),
         Arc::new(tasks::TasksCommand),
         // Settings and display.

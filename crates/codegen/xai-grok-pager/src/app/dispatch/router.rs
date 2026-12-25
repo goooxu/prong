@@ -105,9 +105,8 @@ use super::status::{
 use super::task_result::dispatch_task_result;
 use super::transcript::{
     dispatch_copy_assistant_message, dispatch_copy_block_content, dispatch_copy_block_meta,
-    dispatch_dump_input_log, dispatch_export_conversation, dispatch_open_block_viewer,
-    dispatch_open_config_agents_modal, dispatch_open_extensions_modal,
-    dispatch_open_transcript_pager,
+    dispatch_dump_input_log, dispatch_open_block_viewer, dispatch_open_config_agents_modal,
+    dispatch_open_extensions_modal, dispatch_open_transcript_pager,
 };
 use super::turn::{
     dispatch_cancel_scheduled_task, dispatch_cancel_turn, dispatch_cancel_turn_choice,
@@ -650,10 +649,6 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
         }
         Action::CopyAssistantMessage { n, file_path } => {
             dispatch_copy_assistant_message(app, n, file_path);
-            vec![]
-        }
-        Action::ExportConversation { file_path } => {
-            dispatch_export_conversation(app, file_path);
             vec![]
         }
         Action::OpenTranscriptPager => {
