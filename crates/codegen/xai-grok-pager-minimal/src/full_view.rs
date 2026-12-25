@@ -362,10 +362,16 @@ fn cell_sgr(fg: Color, bg: Color, modifier: Modifier, sgr: &mut String) {
     if modifier.contains(Modifier::CROSSED_OUT) {
         sgr.push_str(";9");
     }
-    sgr.push(';');
-    let _ = write!(sgr, "{}", color_code(fg, false));
-    sgr.push(';');
-    let _ = write!(sgr, "{}", color_code(bg, true));
+    // `\x1b[0` already resets fg/bg to default (39/49); omit redundant `;39` / `;49` codes so
+    // committed native-scrollback lines carry leaner ANSI escape payloads.
+    if fg != Color::Reset {
+        sgr.push(';');
+        let _ = write!(sgr, "{}", color_code(fg, false));
+    }
+    if bg != Color::Reset {
+        sgr.push(';');
+        let _ = write!(sgr, "{}", color_code(bg, true));
+    }
     sgr.push('m');
 }
 
@@ -536,11 +542,13 @@ mod tests {
             Modifier::BOLD | Modifier::ITALIC,
             &mut sgr,
         );
-        // Leading reset, bold, italic, truecolor fg, default bg.
-        assert_eq!(sgr, "\x1b[0;1;3;38;2;10;20;30;49m");
+        // Leading reset, bold, italic, truecolor fg (default bg omitted since `\x1b[0` resets it).
+        assert_eq!(sgr, "\x1b[0;1;3;38;2;10;20;30m");
         // Reused buffer is cleared, not appended.
         cell_sgr(Color::Red, Color::Reset, Modifier::empty(), &mut sgr);
-        assert_eq!(sgr, "\x1b[0;31;49m");
+        assert_eq!(sgr, "\x1b[0;31m");
+        cell_sgr(Color::Reset, Color::Reset, Modifier::empty(), &mut sgr);
+        assert_eq!(sgr, "\x1b[0m");
     }
 
     fn strip_sgr(ansi: &str) -> String {

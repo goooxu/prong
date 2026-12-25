@@ -24,6 +24,11 @@ use xai_grok_markdown::StreamingMarkdownRenderer;
 #[derive(Debug, Clone)]
 struct RenderState {
     renderer: StreamingMarkdownRenderer,
+    /// True when `push_chunk` / `push_chunk_deferred` appended source text that has not yet been
+    /// passed through `renderer.render(...)`. Deferring render until frame paint coalesces bursts
+    /// of 1-token SSE deltas (especially inside Markdown tables/code blocks) into one layout pass
+    /// per painted frame.
+    render_dirty: bool,
     /// Cached word-wrap result keyed on `(width, generation, theme)`.
     cache_width: usize,
     cache_generation: u64,
@@ -91,6 +96,7 @@ impl MarkdownContent {
         Self {
             state: RefCell::new(RenderState {
                 renderer,
+                render_dirty: false,
                 cache_width: 0,
                 cache_generation: 0,
                 cache_theme: theme_cache::current_kind(),
@@ -109,6 +115,7 @@ impl MarkdownContent {
         Self {
             state: RefCell::new(RenderState {
                 renderer: StreamingMarkdownRenderer::new(md_style::style(), true),
+                render_dirty: false,
                 cache_width: 0,
                 cache_generation: 0,
                 cache_theme: theme_cache::current_kind(),
@@ -122,13 +129,14 @@ impl MarkdownContent {
         }
     }
 
-    /// Append a streaming chunk and re-render.
+    /// Append a streaming chunk, deferring the markdown/table layout pass until the next frame
+    /// actually reads or paints the rendered output (`ensure_wrapped` / `ensure_rendered`).
+    /// Coalesces rapid token-by-token SSE bursts into a single layout pass per painted frame.
     pub fn push_chunk(&mut self, chunk: &str) {
         let expanded = xai_grok_pager_render::appearance::expand_tabs(chunk);
-        self.state
-            .get_mut()
-            .renderer
-            .push_and_render(&expanded, Some(get_syntect()));
+        let state = self.state.get_mut();
+        state.renderer.push(&expanded);
+        state.render_dirty = true;
         self.generation += 1;
     }
 
@@ -137,14 +145,26 @@ impl MarkdownContent {
     /// Used for historical replay during `session/load` so the pager can batch markdown work and render once after replay completes.
     pub fn push_chunk_deferred(&mut self, chunk: &str) {
         let expanded = xai_grok_pager_render::appearance::expand_tabs(chunk);
-        self.state.get_mut().renderer.push(&expanded);
+        let state = self.state.get_mut();
+        state.renderer.push(&expanded);
+        state.render_dirty = true;
         self.generation += 1;
+    }
+
+    /// Flush any deferred streaming chunks into the markdown renderer before inspecting `view()`.
+    fn ensure_rendered(&self) {
+        let mut state = self.state.borrow_mut();
+        if state.render_dirty {
+            state.renderer.render(Some(get_syntect()));
+            state.render_dirty = false;
+        }
     }
 
     /// Finish streaming: full re-render for correctness.
     pub fn finish(&mut self) {
         let state = self.state.get_mut();
         state.renderer.finish(Some(get_syntect()));
+        state.render_dirty = false;
         // finish() does a full re-render; reset frozen tracking so the next ensure_wrapped re-wraps everything from the new output
         state.frozen_pre_wrap_count = 0;
         state.frozen_wrapped_count = 0;
@@ -165,6 +185,7 @@ impl MarkdownContent {
     ///
     /// Useful for copy-to-clipboard in pretty mode.
     pub fn rendered_plain_text(&self) -> String {
+        self.ensure_rendered();
         let state = self.state.borrow();
         let view = state.renderer.view();
         let mut result = String::new();
@@ -183,6 +204,7 @@ impl MarkdownContent {
     /// Each entry maps a pre-wrap rendered line to the source line it came from.
     /// Used for cursor stability when toggling raw/pretty mode.
     pub fn line_source_map(&self) -> Vec<usize> {
+        self.ensure_rendered();
         self.state.borrow().renderer.view().line_source_map.to_vec()
     }
 
@@ -190,6 +212,7 @@ impl MarkdownContent {
     /// Returns cloned lines from the markdown renderer's current output.
     /// These are styled `Line<'static>` objects at their natural width, suitable for feeding into a ListPane which handles its own wrapping.
     pub fn pre_wrap_lines(&self) -> Vec<Line<'static>> {
+        self.ensure_rendered();
         self.state.borrow().renderer.view().lines.to_vec()
     }
 
@@ -198,6 +221,7 @@ impl MarkdownContent {
         &self,
         f: impl FnOnce(&[xai_grok_markdown::HyperlinkTarget]) -> R,
     ) -> R {
+        self.ensure_rendered();
         let state = self.state.borrow();
         f(state.renderer.view().hyperlinks)
     }
@@ -206,6 +230,7 @@ impl MarkdownContent {
         &self,
         f: impl FnOnce(&[xai_grok_markdown::TableCopyMeta]) -> R,
     ) -> R {
+        self.ensure_rendered();
         let state = self.state.borrow();
         f(state.renderer.view().tables)
     }
@@ -214,6 +239,7 @@ impl MarkdownContent {
     /// Avoids allocation (no source rebuild) so the caption path can call it every frame.
     /// The detection skeleton with the diagram source lives in [`mermaid_content`](Self::mermaid_content).
     pub fn mermaid_block_ranges(&self) -> Vec<std::ops::Range<usize>> {
+        self.ensure_rendered();
         let state = self.state.borrow();
         super::mermaid_content::mermaid_block_ranges(&state.renderer.view())
     }
@@ -296,6 +322,7 @@ impl MarkdownContent {
         // Update table width and re-render (only re-renders tail internally).
         state.renderer.set_max_table_width(Some(width));
         state.renderer.render(Some(get_syntect()));
+        state.render_dirty = false;
 
         let frozen_count = state.renderer.frozen_lines_count();
 

@@ -47,6 +47,12 @@ impl AgentView {
     /// Recomputed every frame because the queue/question state is fully owned by `AgentView` and changes asynchronously.
     /// On Cancelled requests we never observe a matching "pop" event.
     pub(crate) fn sync_pending_user_input_marks(&mut self) {
+        if self.permission_queue.is_empty()
+            && self.question_view.is_none()
+            && !self.had_pending_user_input_marks
+        {
+            return;
+        }
         let already_pending = self.scrollback.pending_user_input_ids();
         self.scrollback.clear_all_pending_user_input();
         for perm in &self.permission_queue {
@@ -64,6 +70,7 @@ impl AgentView {
             self.scrollback.set_pending_user_input(entry_id, true);
         }
         let still_pending = self.scrollback.pending_user_input_ids();
+        self.had_pending_user_input_marks = !still_pending.is_empty();
         for id in already_pending.difference(&still_pending) {
             self.scrollback.close_permission_edit(*id);
         }

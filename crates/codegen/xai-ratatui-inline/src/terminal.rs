@@ -729,7 +729,12 @@ where
             y: new_y,
             ..self.viewport_area
         });
-        self.clear()
+        // The terminal region from `new_y` to bottom is already cleared by `self.clear()?` above
+        // (and any `scroll_up(overflow)` only brings blank rows in at the bottom), so only reset
+        // the back buffer/links instead of emitting a duplicate `ClearType::AfterCursor` escape.
+        front_back_mut(&mut self.buffers, self.current).1.reset();
+        self.reset_back_links();
+        Ok(())
     }
 
     /// Implement `Self::insert_before` using standard backend capabilities.
