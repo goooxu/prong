@@ -31,7 +31,6 @@ use tokio::process::Command as TokioCommand;
 use tokio_util::sync::CancellationToken;
 
 const MAX_INLINE_TOOL_OUTPUT_BYTES: usize = 32 * 1024;
-const DEFAULT_MAX_TOOL_ROUNDS_PER_TURN: usize = 64;
 
 /// Live events emitted to interactive or headless callers during a FreeHand turn.
 #[derive(Debug, Clone)]
@@ -64,6 +63,7 @@ pub struct TurnOutcome {
     pub output_tokens: u64,
     pub last_context_tokens: u64,
     pub transcript_edits: u64,
+    pub hit_max_rounds: bool,
 }
 
 #[derive(Debug)]
@@ -484,10 +484,21 @@ impl FreehandAgent {
         self.save_transcript(false)?;
         self.save_meta()?;
 
-        let max_tool_rounds = max_rounds.unwrap_or(DEFAULT_MAX_TOOL_ROUNDS_PER_TURN);
         let mut final_reply = String::new();
+        let mut hit_max_rounds = false;
+        let mut round: usize = 0;
 
-        for round in 0..max_tool_rounds {
+        loop {
+            if let Some(limit) = max_rounds
+                && round >= limit
+            {
+                hit_max_rounds = true;
+                let note = format!(
+                    "[harness] reached max tool rounds ({limit}); send another message to continue."
+                );
+                on_event(FreehandEvent::HarnessNote(note));
+                break;
+            }
             if cancel.is_cancelled() {
                 self.pending_notes
                     .push("[harness] the user interrupted your previous turn.".to_string());
@@ -703,6 +714,7 @@ impl FreehandAgent {
             self.flush_pending_notes();
             self.save_transcript(false)?;
             self.save_meta()?;
+            round += 1;
         }
 
         if let Some(ref commit) = start_commit {
@@ -720,6 +732,7 @@ impl FreehandAgent {
             output_tokens: self.meta.output_tokens,
             last_context_tokens: self.meta.last_context_tokens,
             transcript_edits: self.meta.transcript_edits,
+            hit_max_rounds,
         })
     }
 
