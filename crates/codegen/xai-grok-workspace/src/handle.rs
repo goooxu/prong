@@ -3463,3 +3463,40 @@ impl WorkspaceHandle {
             .expect("test workspace handle construction must succeed")
     }
 }
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    pub(crate) fn make_handle() -> WorkspaceHandle {
+        WorkspaceHandle::for_test()
+    }
+
+    pub(crate) fn make_confining_handle() -> WorkspaceHandle {
+        use crate::session::tool_config::test_support::TestSessionContextFactory;
+        let factory = std::sync::Arc::new(TestSessionContextFactory::new());
+        let root_cwd = factory.temp.path().to_path_buf();
+        let mut cfg = WorkspaceHandle::test_config(root_cwd, factory);
+        cfg.confine_fs_to_workspace_root = true;
+        WorkspaceHandle::new(cfg).expect("confining test workspace handle must succeed")
+    }
+
+    pub(crate) fn make_handle_with_rewind_all_outcomes(rewind_all_outcomes: bool) -> WorkspaceHandle {
+        use crate::session::tool_config::test_support::TestSessionContextFactory;
+        let factory = std::sync::Arc::new(TestSessionContextFactory::new());
+        let root_cwd = factory.temp.path().to_path_buf();
+        let cfg = WorkspaceHandle::test_config(root_cwd, factory);
+        WorkspaceHandle::build(
+            cfg,
+            ephemeral_workspace_home(),
+            None,
+            true,
+            false,
+            false,
+            rewind_all_outcomes,
+            false,
+            crate::upload::environment::WorkspaceIdentity::default(),
+        )
+        .expect("test workspace handle must succeed")
+    }
+}

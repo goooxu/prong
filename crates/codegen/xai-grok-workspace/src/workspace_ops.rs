@@ -1756,9 +1756,7 @@ mod tests {
     #[tokio::test]
     async fn git_op_cwd_uses_explicit_git_root_per_window() {
         let ops = WorkspaceOps::for_test();
-        let WorkspaceOps::Local { handle } = &ops else {
-            unreachable!("for_test builds a local handle");
-        };
+        let WorkspaceOps::Local { handle } = &ops;
         let workspace_root = handle.root_cwd().unwrap();
         let window_a = std::path::PathBuf::from("/repos/xai-main");
         let window_b = std::path::PathBuf::from("/repos/xai-main-2");
@@ -1946,9 +1944,7 @@ mod tests {
     #[tokio::test]
     async fn end_local_session_drops_bound_toolset() {
         let ops = WorkspaceOps::for_test();
-        let WorkspaceOps::Local { handle } = &ops else {
-            unreachable!("for_test builds a local handle");
-        };
+        let WorkspaceOps::Local { handle } = &ops;
         let sid = "sess-teardown";
         let toolset = std::sync::Arc::new(
             xai_grok_tools::registry::types::FinalizedToolset::empty_for_test(),
@@ -1981,9 +1977,7 @@ mod tests {
     #[tokio::test]
     async fn end_local_session_if_bound_releases_only_the_named_toolset() {
         let ops = WorkspaceOps::for_test();
-        let WorkspaceOps::Local { handle } = &ops else {
-            unreachable!("for_test builds a local handle");
-        };
+        let WorkspaceOps::Local { handle } = &ops;
         let sid = "sess-owner-checked";
         let bind = |toolset: &Arc<xai_grok_tools::registry::types::FinalizedToolset>| {
             ops.bind_local_session(
@@ -2021,9 +2015,7 @@ mod tests {
     #[tokio::test]
     async fn bind_local_session_creates_when_a_rollback_unmapped_the_id() {
         let ops = WorkspaceOps::for_test();
-        let WorkspaceOps::Local { handle } = &ops else {
-            unreachable!("for_test builds a local handle");
-        };
+        let WorkspaceOps::Local { handle } = &ops;
         let sid = "sess-bind-after-unmap";
         let first = Arc::new(xai_grok_tools::registry::types::FinalizedToolset::empty_for_test());
         let second = Arc::new(xai_grok_tools::registry::types::FinalizedToolset::empty_for_test());

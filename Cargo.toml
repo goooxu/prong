@@ -25,7 +25,6 @@ members = [
     "crates/codegen/xai-grok-config",
     "crates/codegen/xai-grok-config-types",
     "crates/codegen/xai-grok-dashboard-store",
-    "crates/codegen/xai-grok-egress-proxy",
     "crates/codegen/xai-grok-env",
     "crates/codegen/xai-grok-external-agent-migration",
     "crates/codegen/xai-grok-extra-ca",

@@ -9,11 +9,11 @@ This document tracks every structural, behavioral, and file-level divergence bet
 - **Upstream repository:** `https://github.com/xai-org/grok-build` (`origin`)
 - **Base commit:** `2bdd1d6a6369` (`Synced from monorepo`)
 - **Prong branch snapshot:** `main` + PR #55 (PRs #1–#55)
-- **Overall delta (`origin/main..main`):** ~1,800 files changed, ~-673k net lines; workspace members reduced from 107 → 83 (24 removed); `xai-grok-pager-bin` dependency graph trimmed of all `xai-computer-hub-*` and remote workspace client crates (zero `protoc`, zero C Git/SQLite/GUI/OTEL libraries).
+- **Overall delta (`origin/main..main`):** ~1,800 files changed, ~-674k net lines; workspace members reduced from 107 → 82 (25 removed); `xai-grok-pager-bin` dependency graph trimmed of all `xai-computer-hub-*`, `xai-grok-egress-proxy`, and remote workspace client crates (zero `protoc`, zero C Git/SQLite/GUI/OTEL libraries).
 
 ---
 
-## 2. Physically Deleted Workspace Members (24 removed from `Cargo.toml`)
+## 2. Physically Deleted Workspace Members (25 removed from `Cargo.toml`)
 
 All removed from root `Cargo.toml` and deleted from disk; drop any upstream changes touching these paths during sync:
 
@@ -22,6 +22,7 @@ All removed from root `Cargo.toml` and deleted from disk; drop any upstream chan
 - `crates/codegen/xai-gix-status`
 - `crates/codegen/xai-grok-active-sessions` (physically deleted; eliminates `active_sessions.{json,lock}` disk churn on idle startup)
 - `crates/codegen/xai-grok-diag-server`
+- `crates/codegen/xai-grok-egress-proxy` (physically deleted; zero callers after removing daemon `sandbox/`)
 - `crates/codegen/xai-grok-lifecycle`
 - `crates/codegen/xai-grok-mermaid`
 - `crates/codegen/xai-grok-pager-pty-harness`
@@ -62,7 +63,6 @@ These crates remain in the workspace so `xai-grok-shell` and `xai-grok-pager` co
 | `xai-hunk-tracker` | Removes `gix`/`git2` diff tracking; no-op `HunkTrackerHandle` | `src/lib.rs`, `src/handle.rs`, `src/actor/*` |
 | `xai-fast-worktree` | Disables git worktree pool & creation | `src/lib.rs` |
 | `xai-codebase-graph` | Disables background code-nav graph indexing | `src/lib.rs` |
-| `xai-grok-egress-proxy` | Disables network egress proxy | `src/lib.rs` |
 | `xai-grok-tools-api` | Pure-Rust replacement without protobuf/`tonic` | `src/lib.rs` |
 | `xai-grok-workspace` | Pure-local workspace only: physically deleted `git2`, Prometheus (`src/prom_stub.rs`), entire remote Hub stack (`hub.rs`, `hub_server.rs`, `hub_channel.rs`, `hub_ids.rs`, `hub_auth/`, `host_kind.rs`, `permission/{hub_gate,hub_permission,sandbox_gate,sandbox_network}.rs`, daemon `sandbox/`, `WorkspaceOps::Proxy`) | `src/prom_stub.rs`, `src/session/git.rs`, `src/file_system/git_status.rs`, `src/workspace_ops.rs` |
 | `xai-file-utils` | Removes GCS/S3 cloud storage clients | `src/gcs.rs`, `src/s3.rs`, `src/storage_client.rs` |

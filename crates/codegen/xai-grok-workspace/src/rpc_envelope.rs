@@ -95,10 +95,6 @@ mod tests {
             WorkspaceError::InvalidHunkAction("h".into()),
             WorkspaceError::HunkActionFailed("h".into()),
             WorkspaceError::HubError("hub".into()),
-            WorkspaceError::HubRefused {
-                status: 403,
-                refusal: None,
-            },
             WorkspaceError::UnknownMethod("workspace.bogus".into()),
             WorkspaceError::ExportArchiveLimitExceeded("too big".into()),
             WorkspaceError::ShuttingDown,

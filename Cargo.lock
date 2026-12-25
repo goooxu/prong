@@ -6497,18 +6497,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "xai-grok-egress-proxy"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "base64",
- "rand 0.9.5",
- "thiserror 2.0.18",
- "tokio",
- "xai-grok-sandbox",
-]
-
-[[package]]
 name = "xai-grok-env"
 version = "0.1.0"
 dependencies = [
@@ -7605,7 +7593,6 @@ dependencies = [
  "xai-grok-auth",
  "xai-grok-config",
  "xai-grok-config-types",
- "xai-grok-egress-proxy",
  "xai-grok-env",
  "xai-grok-extra-ca",
  "xai-grok-hooks",

@@ -621,65 +621,6 @@ mod tests {
         Arc::new(HashMap::new())
     }
     #[tokio::test]
-    async fn sandbox_host_caps_task_output_polls_at_5k() {
-        use xai_grok_tools::types::resources::TruncationCfg;
-        let factory = factory_for_test();
-        let (_eff, toolset, _backend) = resolve_session_toolset_for_host(
-            test_support::baseline_config(),
-            CapabilityMode::ReadWrite,
-            &[],
-            &[],
-            PathBuf::from("/tmp"),
-            empty_env(),
-            "sandbox-cap",
-            factory.as_ref(),
-            None,
-            None,
-            None,
-            None,
-            crate::host_kind::WorkspaceHostKind::Sandbox,
-        )
-        .unwrap();
-        let resources = toolset.resources.lock().await;
-        let cap = resources
-            .get::<TruncationCfg>()
-            .expect("sandbox sessions install TruncationCfg")
-            .0
-            .per_tool_max_output_bytes
-            .get("get_command_or_subagent_output")
-            .copied();
-        assert_eq!(cap, Some(5_000));
-    }
-    #[tokio::test]
-    async fn daemon_host_does_not_cap_task_output_polls() {
-        use xai_grok_tools::types::resources::TruncationCfg;
-        let factory = factory_for_test();
-        let (_eff, toolset, _backend) = resolve_session_toolset_for_host(
-            test_support::baseline_config(),
-            CapabilityMode::ReadWrite,
-            &[],
-            &[],
-            PathBuf::from("/tmp"),
-            empty_env(),
-            "daemon-cap",
-            factory.as_ref(),
-            None,
-            None,
-            None,
-            None,
-            crate::host_kind::WorkspaceHostKind::Daemon,
-        )
-        .unwrap();
-        let resources = toolset.resources.lock().await;
-        let caps = resources
-            .get::<TruncationCfg>()
-            .expect("finalize installs TruncationCfg")
-            .0
-            .per_tool_max_output_bytes
-            .clone();
-        assert_eq!(HashMap::new(), caps);
-    }
-    #[tokio::test]
     async fn resolve_session_toolset_empty_mcp_snapshot_is_noop_for_baseline() {
         let factory = factory_for_test();
         let cwd = PathBuf::from("/tmp");

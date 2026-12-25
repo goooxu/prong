@@ -65,7 +65,6 @@ tree-sitter = { workspace = true }
 url = { workspace = true }
 xai-grok-env = { workspace = true }
 humantime-serde = { workspace = true }
-xai-grok-egress-proxy = { path = "../xai-grok-egress-proxy" }
 xai-grok-sandbox = { path = "../xai-grok-sandbox", default-features = false }
 xai-grok-hooks = { path = "../xai-grok-hooks" }
 xai-hunk-tracker = { path = "../xai-hunk-tracker" }

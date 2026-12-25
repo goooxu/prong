@@ -1544,7 +1544,6 @@ mod tests {
             None,
             true,
             yolo_pin,
-            None,
         )
     }
 
@@ -1565,7 +1564,6 @@ mod tests {
             initial_yolo,
             None,
             true,
-            None,
             None,
         )
     }
@@ -1951,7 +1949,6 @@ mod tests {
                     None,
                     true,
                     None,
-                    None,
                 );
                 assert_eq!(
                     handle.deny_read_globs(),
@@ -2181,7 +2178,6 @@ mod tests {
             false,
             None,
             remember_tool_approvals,
-            None,
             None,
         )
     }
@@ -3011,7 +3007,6 @@ mod tests {
                 false,
                 None,
                 true,
-                None,
                 None,
             )
         }
@@ -4880,7 +4875,6 @@ mod tests {
                     None,
                     true,
                     None,
-                    None,
                 );
                 let PermissionHandle::Actor { ref cmd_tx, .. } = mgr else {
                     panic!("manager must be actor-backed");
@@ -5047,7 +5041,6 @@ mod tests {
                     false,
                     None,
                     true,
-                    None,
                     None,
                 );
 
