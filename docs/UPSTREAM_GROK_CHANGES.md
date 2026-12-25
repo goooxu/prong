@@ -91,7 +91,7 @@ When merging upstream commits, always preserve these Prong invariants:
   - `--grok` sessions materialize lazily on disk only on the first real user prompt.
   - Bare `prong -r` opens the cwd-scoped interactive session picker directly without allocating a `session_id` or touching disk; delete uses `d` (NFS-safe tombstone rename, `Ctrl+D` removed) and `Esc` exits cleanly.
   - In-session `/resume`, `/new`, `/delete`, `Ctrl+N`, and session-picker `Ctrl+R` were physically deleted *(scrollback-only opt-in mouse-reporting toggle `Ctrl+R` / `/toggle-mouse-reporting` remains when configured)*.
-- `crates/codegen/xai-grok-pager/src/views/modal.rs`: Pruned deleted features from `/help` (`default_palette_entries`) and retained `/fork`, `/rewind`, `/rename`, `/session-info`, `/export`, `/copy`, `/compact`, `/context`, `/history`, `/recap`, `/model`, `/effort`, `/multiline` (plus `--grok`-only `/hooks`, `/skills`, `/config-agents`); `/context-window` and `/goal` are available as slash commands.
+- `crates/codegen/xai-grok-pager/src/views/modal.rs`: Pruned deleted features from `/help` (`default_palette_entries`) and retained `/fork`, `/rewind`, `/rename`, `/session-info`, `/copy`, `/compact`, `/context`, `/history`, `/recap`, `/model`, `/effort`, `/multiline` (plus `--grok`-only `/hooks`, `/skills`, `/config-agents`); `/context-window` and `/goal` are available as slash commands.
 
 ### 4.2 Single Permission Mode (Auto-Review) & Security Fixes
 - Locked to `PermissionMode::Auto` (fast-path rules + LLM safety classifier); `--allow` / `--deny` rules active in both default `prong` and `--grok`. Physically deleted `always-approve` / YOLO options, `/always-approve`, and shortcuts.
@@ -118,7 +118,7 @@ When merging upstream commits, always preserve these Prong invariants:
 ### 4.5 Minimal CLI Surface & Deleted Features
 - **5 subcommands only**: `doctor`, `du`, `export`, `inspect`, `models` (+ top-level `--setup`, `--version`, `--help`). Deleted `agent`, `sessions`, `version`/`help` subcommands, and 6 hidden CLI flags.
 - Deleted `OutputFormat::StreamingMessagesJson` (`--include-partial-messages`) and `xai-grok-pager/src/headless/reducer/messages/` (14 files); retained `plain` / `json` / `streaming-json`.
-- Deleted `/tutorial`, `show_tips`, entire `xai-grok-pager/src/tips/` directory (11 files), 14 dead `[ui]` fields, and dead/Fullscreen-only slash commands (`always-approve`, `resume`, `new`, `delete`, `find`, `timeline`, `theme`, `compact_mode`, `timestamps`, `home`, `announcements`, `dashboard`, `docs`, `feedback`, `gboom`, `login`, `loop_cmd`, `memory`, `plan`, `remember`, `usage`, `view_plan`, `voice`, `workflows`).
+- Deleted `/tutorial`, `show_tips`, entire `xai-grok-pager/src/tips/` directory (11 files), 14 dead `[ui]` fields, and dead/Fullscreen-only or redundant slash commands (`always-approve`, `resume`, `new`, `delete`, `export` — CLI `prong export <id>` remains — `find`, `timeline`, `theme`, `compact_mode`, `timestamps`, `home`, `announcements`, `dashboard`, `docs`, `feedback`, `gboom`, `login`, `loop_cmd`, `memory`, `plan`, `remember`, `usage`, `view_plan`, `voice`, `workflows`).
 - Cleaned `xai-grok-shell/src/inspect/mod.rs` (removed Plugins/Marketplaces/MCP/LSP sections) and `disk_usage_cmd/` (removed `--clean`, `--clean-orphaned`, Worktrees block).
 
 ---

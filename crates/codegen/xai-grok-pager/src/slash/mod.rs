@@ -2243,7 +2243,6 @@ mod tests {
             "/share",
             "/context",
             "/copy",
-            "/export",
             "/rename",
             "/btw",
             "/session-info",

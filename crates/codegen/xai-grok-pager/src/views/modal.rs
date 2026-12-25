@@ -406,11 +406,6 @@ pub(crate) fn default_palette_entries(
             command: PaletteCommand::SlashCommand("/session-info".into()),
         },
         PaletteEntry {
-            label: "Export Transcript".into(),
-            shortcut: "/export".into(),
-            command: PaletteCommand::SlashCommand("/export".into()),
-        },
-        PaletteEntry {
             label: "Copy Last Reply".into(),
             shortcut: "/copy".into(),
             command: PaletteCommand::SlashCommand("/copy".into()),

@@ -55,10 +55,7 @@ pub(super) fn dispatch_copy_assistant_message(
     n: usize,
     file_path: Option<std::path::PathBuf>,
 ) {
-    // Session-wide so a later fullscreen child (or the parent after a child) stays quiet.
-    app.export_copy_slash_used = true;
     with_active_agent(app, |agent| {
-        agent.note_export_copy_slash_used();
         // Collect agent messages in reverse order (most recent first).
         let mut agent_messages: Vec<String> = Vec::new();
         for i in (0..agent.scrollback.len()).rev() {
@@ -143,83 +140,6 @@ pub(super) fn dispatch_copy_assistant_message(
             }
         }
         agent.show_toast_ticks(delivery.toast_message().as_ref(), delivery.toast_ticks());
-    });
-}
-
-/// Dispatch for the `/export` command.
-/// Collects the active (sub)agent's scrollback and renders a clean Markdown transcript.
-/// The transcript is written to the (tilde-expanded) file, or copied to the clipboard through the full route (native, tmux, OSC 52).
-pub(super) fn dispatch_export_conversation(
-    app: &mut AppView,
-    file_path: Option<std::path::PathBuf>,
-) {
-    app.export_copy_slash_used = true;
-    with_active_agent(app, |agent| {
-        agent.note_export_copy_slash_used();
-        let blocks: Vec<_> = (0..agent.scrollback.len())
-            .filter_map(|i| agent.scrollback.entry(i).map(|e| &e.block))
-            .collect();
-
-        let md = crate::scrollback::export::render_blocks_to_markdown(blocks);
-
-        if md.is_empty() {
-            agent
-                .scrollback
-                .push_block(RenderBlock::system("No conversation content to export"));
-            return;
-        }
-
-        if let Some(p) = file_path {
-            // All fs logic (tilde, mkdir, write) lives here so the slash-command layer stays thin
-            let expanded =
-                std::path::PathBuf::from(shellexpand::tilde(&p.to_string_lossy()).as_ref());
-            if let Some(parent) = expanded.parent()
-                && let Err(e) = std::fs::create_dir_all(parent)
-            {
-                agent.scrollback.push_block(RenderBlock::system(format!(
-                    "Failed to create directory: {e}"
-                )));
-                return;
-            }
-            match std::fs::write(&expanded, &md) {
-                Ok(()) => {
-                    agent.scrollback.push_block(RenderBlock::system(format!(
-                        "Conversation exported to {}",
-                        expanded.display()
-                    )));
-                }
-                Err(e) => {
-                    // Do not re-emit a user-supplied path in the error message (it may contain secrets or PII)
-                    // The generic failure is sufficient
-                    agent
-                        .scrollback
-                        .push_block(RenderBlock::system(format!("Failed to write file: {}", e)));
-                }
-            }
-        } else {
-            // Clipboard path: a stats block (like assistant copy) and a route-aware toast (like block-content copy and selection)
-            // The scrollback line reflects where the copy actually landed, the same pattern as /copy N
-            // It never claims clipboard success when the delivery fell back to the backup file
-            let stats = crate::clipboard::clipboard_stats_suffix(&md);
-            let delivery = agent.copy_to_clipboard(&md);
-            let block_msg = match &delivery {
-                crate::clipboard::CopyDelivery::Clipboard { file, .. } => match file {
-                    Some(path) => format!(
-                        "Conversation copied to clipboard (also saved to {}){stats}",
-                        crate::clipboard::display_copy_path(path)
-                    ),
-                    None => format!("Conversation copied to clipboard{stats}"),
-                },
-                crate::clipboard::CopyDelivery::File { path } => format!(
-                    "Clipboard unreachable: conversation written to {}{stats}",
-                    crate::clipboard::display_copy_path(path)
-                ),
-                crate::clipboard::CopyDelivery::Failed { .. } => {
-                    format!("Conversation copy failed{stats}")
-                }
-            };
-            agent.scrollback.push_block(RenderBlock::system(block_msg));
-        }
     });
 }
 

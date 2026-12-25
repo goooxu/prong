@@ -849,8 +849,6 @@ impl AgentView {
         self.note_own_scrollback_drag_copy(entry_idx, toast_ticks);
     }
 
-    pub(in crate::app) fn note_export_copy_slash_used(&mut self) {}
-
     pub(in crate::app) fn finish_text_drag(&mut self) -> bool {
         let drag = self.drag_selection;
         let copied = drag.and_then(|d| self.reconstruct_drag_copy(&d));

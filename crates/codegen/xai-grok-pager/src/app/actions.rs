@@ -331,12 +331,6 @@ pub enum Action {
         n: usize,
         file_path: Option<std::path::PathBuf>,
     },
-    /// Export the active (sub)agent's conversation transcript as Markdown.
-    /// `None` copies to the clipboard (with route-aware toast and stats); `Some(p)` writes a UTF-8 file.
-    /// All ~ expansion, parent dir creation, and fs::write live in the dispatch handler.
-    ExportConversation {
-        file_path: Option<std::path::PathBuf>,
-    },
     /// Render the active (sub)agent's full transcript to a temp Markdown file and open it in `$PAGER` (default `less`).
     /// The inline TUI is suspended for the duration.
     /// The dispatch handler renders and writes the file and arms `AppView::pending_pager_path`; the event loop does the suspend/restore.
