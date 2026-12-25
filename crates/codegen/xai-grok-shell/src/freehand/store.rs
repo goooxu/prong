@@ -992,52 +992,278 @@ pub fn delete_session(query: &str) -> Result<String> {
     delete_session_for_mode(effective_session_mode_fast(None), query)
 }
 
-/// Export a flat session transcript (`prong` default or `--freehand`) as Markdown with explicit mode label.
+/// Read all valid JSON records from `log/journal.jsonl`.
+pub fn read_journal_events(session_dir: &Path) -> Vec<Value> {
+    let path = session_dir.join("log").join("journal.jsonl");
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    raw.lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .collect()
+}
+
+/// Apply `rewind` boundaries to journal events (matching upstream FreeHand `export.py::after_rewinds`, `#985`):
+/// each `kind == "rewind"` drops everything from the `users`-th non-queued real user message onward,
+/// while keeping everything the model later pruned via `transcript.json` self-edits or `/compact`.
+pub fn filter_journal_after_rewinds(events: Vec<Value>) -> Vec<Value> {
+    let mut out: Vec<Value> = Vec::with_capacity(events.len());
+    let mut user_starts: Vec<usize> = Vec::new();
+    for ev in events {
+        let kind = ev.get("kind").and_then(Value::as_str).unwrap_or("");
+        if kind == "rewind" {
+            let keep = ev
+                .get("users")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as usize;
+            if keep < user_starts.len() {
+                out.truncate(user_starts[keep]);
+                user_starts.truncate(keep);
+            }
+            continue;
+        }
+        if kind == "user"
+            && !ev.get("queued").and_then(Value::as_bool).unwrap_or(false)
+            && !ev
+                .get("context_only")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+        {
+            user_starts.push(out.len());
+        }
+        out.push(ev);
+    }
+    out
+}
+
+fn format_output_preview(text: &str, max_lines: usize) -> String {
+    let lines: Vec<&str> = text.trim_end_matches('\n').lines().collect();
+    if lines.len() <= max_lines {
+        return lines.join("\n");
+    }
+    let half = max_lines / 2;
+    let omitted = lines.len() - max_lines;
+    let mut out = Vec::with_capacity(max_lines + 1);
+    out.extend_from_slice(&lines[..half]);
+    let marker = format!("… {omitted} lines …");
+    out.push(&marker);
+    out.extend_from_slice(&lines[lines.len() - (max_lines - half)..]);
+    out.join("\n")
+}
+
+/// Export a flat session (`prong` default or `--freehand`) as Markdown with explicit mode label.
+/// Aligned with upstream FreeHand `session.py::export_markdown`: prefers the append-only
+/// `log/journal.jsonl` (after rewind filtering) so turns the model later pruned or compacted out of
+/// `transcript.json` are still preserved; falls back to `transcript.json` when no journal exists.
 pub fn export_markdown_for_mode(session_dir: &Path, mode: SessionMode) -> Result<String> {
     let manifest = read_manifest(session_dir)?;
+    let meta = read_meta_checked(session_dir);
     let title = manifest
         .title
         .as_deref()
         .filter(|t| !t.trim().is_empty())
         .unwrap_or(&manifest.id);
+    let model_part = fs::read_to_string(session_dir.join("config.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| v.get("model").and_then(Value::as_str).map(str::to_string));
     let mut md = format!(
-        "# {title}\n\n- **Session ID**: `{}`\n- **Mode**: `{}`\n- **Directory**: `{}`\n- **Created**: {}\n\n---\n\n",
+        "# {title}\n\n- **Session ID**: `{}`\n- **Mode**: `{}`\n- **Directory**: `{}`\n",
         manifest.id,
         mode.as_str(),
         manifest.cwd,
-        manifest.created
     );
+    if let Some(model) = model_part.filter(|m| !m.is_empty()) {
+        md.push_str(&format!("- **Model**: `{model}`\n"));
+    }
+    md.push_str(&format!("- **Created**: {}\n\n---\n\n", manifest.created));
 
-    let items = read_transcript_items(session_dir)?;
-    for item in &items {
-        let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
-        let role = item.get("role").and_then(Value::as_str).unwrap_or("");
-        if role == "user" {
-            let text = extract_item_text(item);
-            if text.starts_with("[harness]") {
-                md.push_str(&format!("> `{}`\n\n", text.trim()));
-            } else {
-                let clean = text.rsplit("</context>").next().unwrap_or(&text).trim();
-                md.push_str(&format!("## User\n\n{clean}\n\n"));
+    let journal = filter_journal_after_rewinds(read_journal_events(session_dir));
+    let has_journal_content = journal.iter().any(|ev| {
+        matches!(
+            ev.get("kind").and_then(Value::as_str),
+            Some("user" | "assistant" | "tool_call" | "reasoning")
+        )
+    });
+
+    if has_journal_content {
+        for ev in &journal {
+            let kind = ev.get("kind").and_then(Value::as_str).unwrap_or("");
+            match kind {
+                "user" => {
+                    let text = ev.get("text").and_then(Value::as_str).unwrap_or("");
+                    let clean = text.rsplit("</context>").next().unwrap_or(text).trim();
+                    if !clean.is_empty() {
+                        md.push_str(&format!("## User\n\n{clean}\n\n"));
+                    }
+                }
+                "reasoning" => {
+                    let text = ev.get("text").and_then(Value::as_str).unwrap_or("").trim();
+                    if !text.is_empty() {
+                        md.push_str(&format!(
+                            "<details>\n<summary>Reasoning</summary>\n\n{text}\n\n</details>\n\n"
+                        ));
+                    }
+                }
+                "assistant" => {
+                    let text = ev.get("text").and_then(Value::as_str).unwrap_or("").trim();
+                    if !text.is_empty() {
+                        md.push_str(&format!("## Assistant\n\n{text}\n\n"));
+                    }
+                }
+                "tool_call" => {
+                    let tool = ev
+                        .get("tool")
+                        .or_else(|| ev.get("name"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("tool");
+                    if tool == "bash"
+                        && let Some(cmd) = ev.get("command").and_then(Value::as_str)
+                        && !cmd.is_empty()
+                    {
+                        md.push_str(&format!(
+                            "### Tool Call (`bash`)\n\n```sh\n$ {cmd}\n```\n\n"
+                        ));
+                    } else {
+                        let args = ev
+                            .get("args")
+                            .and_then(Value::as_str)
+                            .unwrap_or("{}");
+                        md.push_str(&format!(
+                            "### Tool Call (`{tool}`)\n\n```json\n{args}\n```\n\n"
+                        ));
+                    }
+                }
+                "tool_result" => {
+                    let tool = ev
+                        .get("tool")
+                        .or_else(|| ev.get("name"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("tool");
+                    let raw_body = if let Some(out_path) = ev.get("output").and_then(Value::as_str)
+                        && let Ok(file_text) = fs::read_to_string(out_path)
+                    {
+                        // Upstream `log/outputs/tNNN_cK.txt` begins with `$ <cmd>\n`; strip that header line.
+                        if tool == "bash" && file_text.starts_with("$ ") {
+                            file_text
+                                .split_once('\n')
+                                .map(|(_, rest)| rest.to_string())
+                                .unwrap_or(file_text)
+                        } else {
+                            file_text
+                        }
+                    } else {
+                        ev.get("result")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string()
+                    };
+                    let preview = format_output_preview(&raw_body, 60);
+                    let exit_code = ev.get("exit_code").and_then(Value::as_i64);
+                    let killed = ev.get("killed").and_then(Value::as_bool).unwrap_or(false);
+                    let dur = ev.get("duration_s").and_then(Value::as_f64);
+                    let status = if killed {
+                        "killed (timeout)".to_string()
+                    } else if let Some(code) = exit_code {
+                        format!("exit {code}")
+                    } else {
+                        String::new()
+                    };
+                    let meta_tail = match (status.is_empty(), dur) {
+                        (false, Some(d)) => format!(" [{status}, {d:.1}s]"),
+                        (false, None) => format!(" [{status}]"),
+                        (true, Some(d)) => format!(" [{d:.1}s]"),
+                        (true, None) => String::new(),
+                    };
+                    if preview.is_empty() && !meta_tail.is_empty() {
+                        md.push_str(&format!(
+                            "### Tool Output (`{tool}`){meta_tail}\n\n"
+                        ));
+                    } else {
+                        md.push_str(&format!(
+                            "### Tool Output (`{tool}`){meta_tail}\n\n```text\n{preview}\n```\n\n"
+                        ));
+                    }
+                }
+                "transcript_edit" => {
+                    let who = if ev.get("when").and_then(Value::as_str) == Some("between turns") {
+                        "User edited"
+                    } else {
+                        "Model edited"
+                    };
+                    let before = ev.get("items_before").and_then(Value::as_u64).unwrap_or(0);
+                    let after = ev.get("items_after").and_then(Value::as_u64).unwrap_or(0);
+                    md.push_str(&format!(
+                        "> `{who} transcript.json: {before} -> {after} items`\n\n"
+                    ));
+                }
+                "compact" => {
+                    let before = ev.get("items_before").and_then(Value::as_u64).unwrap_or(0);
+                    let after = ev.get("items_after").and_then(Value::as_u64).unwrap_or(0);
+                    md.push_str(&format!(
+                        "> `Compacted transcript: {before} -> {after} items`\n\n"
+                    ));
+                }
+                "transcript_revert" => {
+                    md.push_str("> `API rejected edited transcript; restored transcript.last_good.json`\n\n");
+                }
+                _ => {}
             }
-        } else if role == "assistant" {
-            let text = extract_item_text(item);
-            if !text.trim().is_empty() {
-                md.push_str(&format!("## Assistant\n\n{}\n\n", text.trim()));
+        }
+    } else {
+        let items = read_transcript_items(session_dir)?;
+        for item in &items {
+            let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
+            let role = item.get("role").and_then(Value::as_str).unwrap_or("");
+            if role == "user" {
+                let text = extract_item_text(item);
+                if text.starts_with("[harness]") {
+                    md.push_str(&format!("> `{}`\n\n", text.trim()));
+                } else {
+                    let clean = text.rsplit("</context>").next().unwrap_or(&text).trim();
+                    md.push_str(&format!("## User\n\n{clean}\n\n"));
+                }
+            } else if role == "assistant" {
+                let text = extract_item_text(item);
+                if !text.trim().is_empty() {
+                    md.push_str(&format!("## Assistant\n\n{}\n\n", text.trim()));
+                }
+            } else if item_type == "function_call" {
+                let name = item.get("name").and_then(Value::as_str).unwrap_or("bash");
+                let args = item
+                    .get("arguments")
+                    .and_then(Value::as_str)
+                    .unwrap_or("{}");
+                md.push_str(&format!(
+                    "### Tool Call (`{name}`)\n\n```json\n{args}\n```\n\n"
+                ));
+            } else if item_type == "function_call_output" {
+                let output = item.get("output").and_then(Value::as_str).unwrap_or("");
+                let preview = format_output_preview(output, 60);
+                md.push_str(&format!("### Tool Output\n\n```text\n{preview}\n```\n\n"));
             }
-        } else if item_type == "function_call" {
-            let name = item.get("name").and_then(Value::as_str).unwrap_or("bash");
-            let args = item
-                .get("arguments")
-                .and_then(Value::as_str)
-                .unwrap_or("{}");
-            md.push_str(&format!("### Tool Call (`{name}`)\n\n```json\n{args}\n```\n\n"));
-        } else if item_type == "function_call_output" {
-            let output = item.get("output").and_then(Value::as_str).unwrap_or("");
-            let preview: String = output.lines().take(60).collect::<Vec<_>>().join("\n");
-            md.push_str(&format!("### Tool Output\n\n```text\n{preview}\n```\n\n"));
         }
     }
+
+    if let Some(m) = meta
+        && (m.model_calls > 0 || m.tool_calls > 0 || m.input_tokens > 0)
+    {
+        let cached_pct = if m.input_tokens > 0 {
+            (100.0 * m.cached_tokens as f64 / m.input_tokens as f64).round() as u64
+        } else {
+            0
+        };
+        md.push_str(&format!(
+            "---\n\n{} model calls · {} tool calls · input {} tokens ({}% cached) · output {} · reasoning {}\n",
+            m.model_calls,
+            m.tool_calls,
+            m.input_tokens,
+            cached_pct,
+            m.output_tokens,
+            m.reasoning_tokens
+        ));
+    }
+
     Ok(md)
 }
 
