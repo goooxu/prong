@@ -260,6 +260,21 @@ impl FreehandAgent {
         }
     }
 
+    /// Returns `true` if `task_id` was already reported/consumed in the attached [`ProngToolkit`].
+    pub(crate) async fn is_task_completion_reported(&self, task_id: &str) -> bool {
+        match self.toolkit.as_ref() {
+            Some(tk) => tk.is_task_completion_reported(task_id).await,
+            None => false,
+        }
+    }
+
+    /// Marks `task_id` reported in the attached [`ProngToolkit`] so duplicate wakes/reminders cannot fire.
+    pub(crate) async fn mark_task_completion_reported(&self, task_id: &str) {
+        if let Some(ref tk) = self.toolkit {
+            tk.mark_task_completion_reported(task_id).await;
+        }
+    }
+
     pub fn transcript_path(&self) -> PathBuf {
         self.session_dir.join("transcript.json")
     }

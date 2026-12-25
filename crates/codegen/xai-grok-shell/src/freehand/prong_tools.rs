@@ -79,6 +79,10 @@ pub const MAX_CLASSIFIER_TOOL_TURNS: usize = 32;
 pub(crate) struct BackgroundWakeEvent {
     pub prompt_id: String,
     pub message: String,
+    /// Originating background task/subagent ID when this wake is a completion notice.
+    /// Checked against `ReportedTaskCompletions` right before running the wake turn so a task
+    /// already consumed via `get_task_output`/`wait_tasks`/`kill_task` never fires a stale wake.
+    pub task_id: Option<String>,
 }
 
 /// Construction parameters for [`ProngToolkit`].
@@ -438,6 +442,7 @@ impl ProngToolkit {
                                 tx.send(BackgroundWakeEvent {
                                     prompt_id: format!("task-completed-{task_id}"),
                                     message,
+                                    task_id: Some(task_id.clone()),
                                 })
                                 .is_ok()
                             } else {
@@ -492,6 +497,7 @@ impl ProngToolkit {
                                 let _ = tx.send(BackgroundWakeEvent {
                                     prompt_id: format!("notifications-{}", uuid::Uuid::now_v7()),
                                     message: event.event_text,
+                                    task_id: None,
                                 });
                             }
                         }
@@ -640,6 +646,27 @@ impl ProngToolkit {
     /// Update the shared endpoint configuration (called after `/model` or `/effort` changes).
     pub(crate) async fn sync_endpoint(&self, new_ep: FreehandEndpointConfig) {
         *self.endpoint.write().await = new_ep;
+    }
+
+    /// Check whether a background task/subagent completion has already been reported/consumed
+    /// (e.g., via `get_task_output` or `wait_tasks`) in the shared `ReportedTaskCompletions` state.
+    pub(crate) async fn is_task_completion_reported(&self, task_id: &str) -> bool {
+        use xai_grok_tools::reminders::task_completion::ReportedTaskCompletions;
+        use xai_grok_tools::types::resources::State;
+        let resources = self.bridge.shared_resources().await;
+        let res = resources.lock().await;
+        res.get::<State<ReportedTaskCompletions>>()
+            .is_some_and(|reported| reported.is_reported(task_id))
+    }
+
+    /// Mark a background task/subagent completion as reported so duplicate wakes/reminders cannot fire.
+    pub(crate) async fn mark_task_completion_reported(&self, task_id: &str) {
+        use xai_grok_tools::reminders::task_completion::ReportedTaskCompletions;
+        use xai_grok_tools::types::resources::State;
+        let resources = self.bridge.shared_resources().await;
+        let mut res = resources.lock().await;
+        res.get_or_default::<State<ReportedTaskCompletions>>()
+            .mark_reported(task_id);
     }
 
     /// OpenAI Responses API function schemas for all 17 tools.
@@ -1505,6 +1532,7 @@ impl ChildRunner for ProngChildRunner {
             let _ = tx.send(BackgroundWakeEvent {
                 prompt_id: format!("subagent-completed-{}", completion.request.id),
                 message: xai_grok_tools::reminders::wrap_reminder(&body),
+                task_id: Some(completion.request.id.clone()),
             });
         }
         terminal_published();

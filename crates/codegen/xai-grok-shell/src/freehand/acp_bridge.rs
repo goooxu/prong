@@ -211,6 +211,19 @@ impl FreehandSessionHost {
                 if lifetime.is_cancelled() {
                     break;
                 }
+                // Drop stale background wakes whose task was already consumed during the active
+                // turn (e.g. via `get_task_output`, `wait_tasks`, or `kill_task`), matching `--grok`.
+                if let Some(ref tid) = wake.task_id {
+                    if fh_guard.is_task_completion_reported(tid).await {
+                        tracing::debug!(
+                            session_id = %sid_key,
+                            task_id = %tid,
+                            "dropping stale background wake: completion already reported/consumed"
+                        );
+                        continue;
+                    }
+                    fh_guard.mark_task_completion_reported(tid).await;
+                }
                 let turn_start = std::time::Instant::now();
                 let turn_cancel = lifetime.child_token();
                 active_cancels
