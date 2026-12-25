@@ -738,23 +738,7 @@ pub(super) fn default_actions(
         },
     ];
 
-    // Toggle terminal mouse reporting (mouse capture). Single binding: Ctrl+R on scrollback only, which takes that
-    // chord from OpenSessions while scrollback is focused. Under Panels (not Essentials): advanced/opt-in only.
-    if mouse_reporting_toggle_enabled {
-        actions.push(ActionDef {
-            id: ActionId::ToggleMouseCapture,
-            label: "mouse reporting",
-            description: "Toggle mouse reporting (native copy/paste)",
-            default_key: key!('r', CONTROL),
-            alt_keys: vec![],
-            category: Category::Panels,
-            context: When::ScrollbackFocused,
-            hint_priority: None,
-            hint_key_display: Some("Ctrl+r"),
-            requires_confirmation: false,
-            long_help: None,
-        });
-    }
+    let _ = mouse_reporting_toggle_enabled;
 
     // They all share the dedicated `Category::Dashboard` section so the cheatsheet groups them under a single
     // "Dashboard" header. `Ctrl+\` (OpenDashboard) is registered against `Always` (global) so it works from any view,

@@ -472,69 +472,6 @@ pub(in crate::app::dispatch) fn dispatch_toggle_timestamps(app: &mut AppView) ->
     set_timestamps(app, show)
 }
 
-/// Toggle terminal mouse reporting (crossterm mouse capture) at the user's discretion.
-/// Disabling it lets the terminal handle native click-drag text selection and copy/paste.
-/// Re-enabling restores in-app mouse handling (click-to-focus, scrollback selection, scrollbar drag, etc.).
-pub(in crate::app::dispatch) fn dispatch_toggle_mouse_capture(app: &mut AppView) {
-    use std::sync::atomic::Ordering;
-
-    // User took ownership; do not restore our previous hold when the native-select surface closes.
-    app.native_select_hold = false;
-    let was_enabled = crate::app::MOUSE_CAPTURE_ENABLED.load(Ordering::Acquire);
-    let enable = !was_enabled;
-    crate::unified_log::info(
-        "mouse_reporting_toggle.toggle",
-        None,
-        Some(serde_json::json!({
-            "was_enabled": was_enabled,
-            "now_enabled": enable,
-            "active_view": format!("{:?}", app.active_view),
-        })),
-    );
-    // Via the writer queue, never inline (event-loop thread; see EscapeWriter)
-    if enable {
-        app.escape_writer
-            .emit_command(crossterm::event::EnableMouseCapture);
-    } else {
-        app.escape_writer
-            .emit_command(crossterm::event::DisableMouseCapture);
-    }
-    // On legacy conhost, DisableMouseCapture restores the *pre-capture* stdin mode
-    // That mode may itself have QuickEdit off (a per-window profile or a stale mode from a crashed run)
-    // Assert it so "mouse off" actually hands the terminal native drag-select, the whole point of the toggle
-    #[cfg(windows)]
-    if !enable {
-        crate::app::win_native_selection::enable_native_selection();
-    }
-    crate::app::MOUSE_CAPTURE_ENABLED.store(enable, Ordering::Release);
-    // Use with_active_agent (not app.show_toast) so the toast lands on the view the user is looking at
-    // Off state: sticky banner on every agent/subagent view (capture is process-wide; the toast must survive subagent open/close and copy toasts)
-    // Ctrl+R only re-enables from scrollback
-    let mut toast_applied = false;
-    if enable {
-        for agent in app.agents.values_mut() {
-            agent.set_sticky_toast_recursive(None);
-        }
-        with_active_agent(app, |agent| {
-            toast_applied = true;
-            agent.show_toast("Mouse reporting on");
-        });
-    } else {
-        for agent in app.agents.values_mut() {
-            agent.set_sticky_toast_recursive(Some(crate::app::MOUSE_OFF_HINT_SCROLLBACK));
-            toast_applied = true;
-        }
-    }
-    crate::unified_log::info(
-        "mouse_reporting_toggle.toggle_done",
-        None,
-        Some(serde_json::json!({
-            "now_enabled": enable,
-            "toast_applied": toast_applied,
-        })),
-    );
-}
-
 /// Read the active agent's `multiline_mode` for the pager-local snapshot used in idempotent-reset detection.
 /// Returns `false` with no active agent: no Settings modal is open in that state, so the value does not matter.
 fn agent_multiline_mode(app: &AppView) -> bool {

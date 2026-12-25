@@ -64,7 +64,6 @@ pub enum ActionId {
 
     // View
     ToggleRaw,
-    ToggleMouseCapture,
 
     // Agent
     NextModel,

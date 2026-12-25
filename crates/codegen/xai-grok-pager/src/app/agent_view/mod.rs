@@ -1900,10 +1900,6 @@ fn remember_mode_enabled() -> bool {
         .and_then(|v| v.as_bool())
         .unwrap_or(false)
 }
-/// Mouse reporting toggle chord (Ctrl+R on scrollback), for unified-log diagnostics.
-fn is_mouse_reporting_toggle_chord(key: &KeyEvent) -> bool {
-    crate::key!('r', CONTROL).matches(key)
-}
 fn format_key_for_log(key: &KeyEvent) -> serde_json::Value {
     serde_json::json!({
         "code": format!("{:?}", key.code),
@@ -1929,7 +1925,6 @@ fn resolve_action(action_id: Option<ActionId>) -> Option<InputOutcome> {
         ActionId::PageUp => Action::PageUp,
         ActionId::PageDown => Action::PageDown,
         ActionId::ToggleRaw => Action::ToggleRaw,
-        ActionId::ToggleMouseCapture => Action::ToggleMouseCapture,
         ActionId::CopyBlockContent => Action::CopyBlockContent,
         ActionId::CopyBlockMeta => Action::CopyBlockMeta,
         ActionId::OpenBlockViewer => Action::OpenBlockViewer,

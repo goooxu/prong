@@ -99,15 +99,7 @@ impl AgentView {
         if let Some((ref msg, _)) = self.toast {
             return Some(msg.as_str());
         }
-        let sticky = self.sticky_toast.as_deref()?;
-        // The mouse-off banner advertises how to re-enable
-        // `Ctrl+R` only works from scrollback, so show `/toggle-mouse-reporting` when the prompt is focused (it toggles from any pane)
-        // Storage keeps the scrollback form; swap the displayed text here.
-        if sticky == crate::app::MOUSE_OFF_HINT_SCROLLBACK && self.active_pane == ActivePane::Prompt
-        {
-            return Some(crate::app::MOUSE_OFF_HINT_PROMPT);
-        }
-        Some(sticky)
+        self.sticky_toast.as_deref()
     }
 
     /// Show a transient "Switched to mode: ..." banner above the prompt.

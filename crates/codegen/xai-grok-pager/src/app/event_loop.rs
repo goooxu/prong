@@ -1552,33 +1552,7 @@ pub(crate) async fn run(
         app.remote_contextual_hints.as_ref(),
     );
     app.apply_contextual_hints(resolved_hints);
-    let mouse_toggle = xai_grok_shell::util::config::resolve_mouse_reporting_toggle(
-        effective_config,
-        &app.current_ui,
-    );
-    app.registry = crate::actions::ActionRegistry::defaults_with_config_for(
-        term_state.screen_mode,
-        mouse_toggle.value,
-    );
-    crate::app::MOUSE_REPORTING_TOGGLE_ENABLED
-        .store(mouse_toggle.value, std::sync::atomic::Ordering::Release);
-    let action_registered = app
-        .registry
-        .find(crate::actions::ActionId::ToggleMouseCapture)
-        .is_some();
-    crate::unified_log::info(
-        "mouse_reporting_toggle.startup",
-        None,
-        Some(serde_json::json!({
-            "enabled": mouse_toggle.value,
-            "source": mouse_toggle.source.to_string(),
-            "action_registered": action_registered,
-            "shortcut": "Ctrl+R",
-            "context": "scrollback_focused_only",
-            "slash_command": "/toggle-mouse-reporting",
-            "note": "the toggle chord is scrollback-only; press Tab to focus scrollback first, or use /toggle-mouse-reporting from anywhere",
-        })),
-    );
+    app.registry = crate::actions::ActionRegistry::defaults_for(term_state.screen_mode);
     let config_session_bools = load_initial_config_session_bools();
     app.auto_update = config_session_bools.auto_update;
     app.ask_user_question_timeout_enabled = config_session_bools.ask_user_question_timeout_enabled;

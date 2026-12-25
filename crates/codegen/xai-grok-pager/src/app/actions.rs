@@ -311,10 +311,6 @@ pub enum Action {
     PageDown,
     /// Toggle raw markdown on selected entry.
     ToggleRaw,
-    /// Toggle terminal mouse reporting (mouse capture).
-    /// Disabling it lets the terminal handle native click-drag text selection and copy-paste; re-enabling restores in-app mouse handling.
-    /// Bound to Ctrl+R while the scrollback pane is focused.
-    ToggleMouseCapture,
     /// Toggle the scroll-diagnostics HUD (`/debug scroll`; `GROK_SCROLL_DEBUG=1` enables it from startup).
     ToggleScrollDebugHud,
     /// Toggle the release-safe FPS HUD (`/debug fps`).

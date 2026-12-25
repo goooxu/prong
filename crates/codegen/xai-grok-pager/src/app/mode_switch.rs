@@ -30,10 +30,7 @@ pub(crate) fn reseed_screen_mode(app: &mut AppView, mode: ScreenMode) {
     }
 
     app.screen_mode = mode;
-    app.registry = crate::actions::ActionRegistry::defaults_with_config_for(
-        mode,
-        super::mouse_reporting_toggle_enabled(),
-    );
+    app.registry = crate::actions::ActionRegistry::defaults_for(mode);
     app.welcome_prompt.set_screen_mode(mode);
     // Minimal turns mouse capture off; without a motion event the last hover would stick.
     app.last_mouse_pos = None;

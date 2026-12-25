@@ -295,14 +295,6 @@ pub(crate) fn minimal_mode_active() -> bool {
 pub(crate) fn set_minimal_mode_active_for_test(on: bool) {
     MINIMAL_MODE_ACTIVE.store(on, Ordering::Release);
 }
-/// Whether the opt-in mouse-reporting toggle feature is enabled (`[ui] mouse_reporting_toggle` / `GROK_MOUSE_REPORTING_TOGGLE`).
-/// Seeded once at startup; gates both the `Ctrl+R` shortcut registration and the `/toggle-mouse-reporting` slash command's visibility/execution.
-pub(crate) static MOUSE_REPORTING_TOGGLE_ENABLED: AtomicBool = AtomicBool::new(false);
-/// Read the cached opt-in mouse-reporting toggle flag (see [`MOUSE_REPORTING_TOGGLE_ENABLED`]).
-/// Set once at startup from layered config.
-pub(crate) fn mouse_reporting_toggle_enabled() -> bool {
-    MOUSE_REPORTING_TOGGLE_ENABLED.load(Ordering::Acquire)
-}
 /// Process-global voice gate for view code without an `AppView`.
 /// Written only by [`crate::app::app_view::AppView::apply_voice_mode_enabled`].
 pub(crate) static VOICE_MODE_ENABLED: AtomicBool = AtomicBool::new(false);
@@ -479,13 +471,6 @@ mod voice_gate_tests {
         ));
     }
 }
-/// Sticky banner shown while mouse reporting is off, telling the user how to turn it back on.
-/// `Ctrl+R` only works from scrollback, so the prompt-focused variant points at `/toggle-mouse-reporting` (which toggles from any pane).
-/// The banner is stored in the scrollback form; `AgentView::active_toast_message` swaps to the prompt form at render time when the prompt is focused.
-pub(crate) const MOUSE_OFF_HINT_SCROLLBACK: &str =
-    "Ctrl+r to enable mouse reporting and restore TUI features";
-pub(crate) const MOUSE_OFF_HINT_PROMPT: &str =
-    "/toggle-mouse-reporting to enable mouse reporting and restore TUI features";
 /// Uses [`xai_ratatui_inline::Terminal`] instead of stock `ratatui::Terminal`: our `flush()` returns a `bool` saying whether any cells changed.
 /// This lets [`crate::render::draw::draw_frame`] skip cursor escape sequences on frames with empty diffs (e.g., off-screen animation ticks).
 /// Skipping them preserves the cursor blink timer; see [`crate::render::draw`] for details.
