@@ -62,13 +62,16 @@ use xai_grok_workspace::permission::auto_mode::{
     ClassifierMessage, ClassifierTurn, LlmPermissionClassifier,
 };
 use xai_grok_workspace::permission::types::{
-    AccessKind, ClientType, Decision, PermissionConfig, PermissionRequest, PermissionRule,
-    RequestPathContext,
+    AccessKind, ClientType, Decision, PermissionConfig, PermissionEvent, PermissionRequest,
+    PermissionRule, RequestPathContext,
 };
 use xai_grok_workspace::permission::{PermissionHandle, spawn_permission_manager_with_pin};
 
 const MAX_TOOL_RESULT_BYTES: usize = 64 * 1024;
-const MAX_CLASSIFIER_TURNS: usize = 16;
+const CLASSIFIER_TURN_MAX_LEN: usize = xai_grok_workspace::permission::CLASSIFIER_TURN_MAX_LEN;
+/// Keep all real user prompts forever while bounding projected `AssistantToolUse` history to the
+/// most recent window so multi-hundred-turn sessions never bloat classifier prompts into timeouts.
+pub const MAX_CLASSIFIER_TOOL_TURNS: usize = 32;
 
 /// Synthetic wake request emitted when a background bash task, monitor, or background
 /// subagent finishes so the parent Prong session automatically resumes the conversation.
@@ -103,6 +106,7 @@ pub(crate) struct ToolExecOutcome {
     pub exit_code: i32,
     pub preview: String,
     pub denied: bool,
+    pub permission_event: Option<PermissionEvent>,
 }
 
 /// Live counters updated by a child subagent's [`ProngToolkit`] for periodic `SubagentProgress` ticks.
@@ -222,6 +226,104 @@ pub async fn build_default_prong_tool_schemas(cwd: PathBuf, session_dir: PathBuf
     .map_err(|e| anyhow::anyhow!("failed initializing Prong 17-tool bridge: {e}"))?;
     let defs = bridge.tool_definitions().await;
     Ok(tool_definitions_to_responses_schemas(&defs))
+}
+
+/// Neutralize role headers and line separators inside transcript text projected into
+/// Auto-review's classifier prompt (mirrors `--grok`'s `neutralize_transcript_user_text`).
+fn neutralize_classifier_text(s: &str) -> String {
+    const ROLE_NEEDLES: [&str; 5] = ["user:", "assistant:", "system:", "tool:", "developer:"];
+    let lower = s.to_ascii_lowercase();
+    let lower_bytes = lower.as_bytes();
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len() + 8);
+    let mut i = 0;
+    while i < bytes.len() {
+        if let Some(needle) = ROLE_NEEDLES.iter().find(|n| {
+            lower_bytes
+                .get(i..)
+                .is_some_and(|t| t.starts_with(n.as_bytes()))
+        }) {
+            let colon = i + needle.len() - 1;
+            if let Some(label) = s.get(i..colon) {
+                out.push_str(label);
+            }
+            out.push(' ');
+            out.push(':');
+            i = colon + 1;
+            continue;
+        }
+        let Some(ch) = s.get(i..).and_then(|t| t.chars().next()) else {
+            break;
+        };
+        let mapped = if matches!(
+            ch,
+            '\r' | '\n' | '\u{0085}' | '\u{000B}' | '\u{000C}' | '\u{2028}' | '\u{2029}'
+        ) {
+            ' '
+        } else {
+            ch
+        };
+        out.push(mapped);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn cap_classifier_field(s: &str) -> String {
+    let clean = neutralize_classifier_text(s);
+    xai_grok_tools::util::truncate_str_with_marker(&clean, CLASSIFIER_TURN_MAX_LEN).into_owned()
+}
+
+/// Project `transcript.json` items into Auto-review [`ClassifierTurn`] entries:
+/// - Retains **all** real user prompts (so initial authorizations never vanish on long sessions).
+/// - Bounds `AssistantToolUse` history to the most recent [`MAX_CLASSIFIER_TOOL_TURNS`] calls in
+///   chronological order so 200+ turn sessions don't bloat classifier prompts into 30s timeouts.
+/// - Filters `[harness]` and `<system-reminder>`, neutralizes role headers/newlines, and caps every
+///   field to [`CLASSIFIER_TURN_MAX_LEN`].
+pub fn project_prong_classifier_turns(items: &[Value]) -> Vec<ClassifierTurn> {
+    let mut raw: Vec<ClassifierTurn> = Vec::new();
+    let mut total_tool_turns: usize = 0;
+    for item in items {
+        let role = item.get("role").and_then(Value::as_str);
+        let kind = item.get("type").and_then(Value::as_str);
+        if role == Some("user") {
+            let text = extract_item_text(item);
+            let trimmed = text.trim();
+            if !trimmed.is_empty()
+                && !trimmed.starts_with("[harness]")
+                && !trimmed.starts_with("<system-reminder>")
+            {
+                raw.push(ClassifierTurn::UserText(cap_classifier_field(trimmed)));
+            }
+        } else if kind == Some("function_call") {
+            let tool = item
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("tool");
+            let args = item
+                .get("arguments")
+                .and_then(Value::as_str)
+                .unwrap_or("{}");
+            raw.push(ClassifierTurn::AssistantToolUse {
+                tool: cap_classifier_field(tool),
+                args: cap_classifier_field(args),
+            });
+            total_tool_turns += 1;
+        }
+    }
+    let mut skip_tools = total_tool_turns.saturating_sub(MAX_CLASSIFIER_TOOL_TURNS);
+    if skip_tools == 0 {
+        return raw;
+    }
+    let mut turns = Vec::with_capacity(raw.len() - skip_tools);
+    for turn in raw {
+        if matches!(turn, ClassifierTurn::AssistantToolUse { .. }) && skip_tools > 0 {
+            skip_tools -= 1;
+            continue;
+        }
+        turns.push(turn);
+    }
+    turns
 }
 
 impl ProngToolkit {
@@ -547,36 +649,10 @@ impl ProngToolkit {
         self.cached_schemas.clone()
     }
 
-    /// Refresh the Auto-review classifier's recent transcript window from `transcript.json` items.
+    /// Refresh the Auto-review classifier's transcript from `transcript.json` items, matching `--grok`.
     pub(crate) fn update_classifier_transcript(&self, items: &[Value]) {
-        let mut turns = Vec::new();
-        for item in items {
-            let role = item.get("role").and_then(Value::as_str);
-            let kind = item.get("type").and_then(Value::as_str);
-            if role == Some("user") {
-                let text = extract_item_text(item);
-                let trimmed = text.trim();
-                if !trimmed.is_empty() && !trimmed.starts_with("[harness]") {
-                    turns.push(ClassifierTurn::UserText(trimmed.to_string()));
-                }
-            } else if kind == Some("function_call") {
-                let tool = item
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or("tool")
-                    .to_string();
-                let args = item
-                    .get("arguments")
-                    .and_then(Value::as_str)
-                    .unwrap_or("{}")
-                    .to_string();
-                turns.push(ClassifierTurn::AssistantToolUse { tool, args });
-            }
-        }
-        if turns.len() > MAX_CLASSIFIER_TURNS {
-            turns = turns.split_off(turns.len() - MAX_CLASSIFIER_TURNS);
-        }
-        self.permissions.set_classifier_transcript(turns);
+        self.permissions
+            .set_classifier_transcript(project_prong_classifier_turns(items));
     }
 
     /// Parse, security-review, execute, and emit ACP UI updates for one tool call.
@@ -596,6 +672,7 @@ impl ProngToolkit {
                     output_text: msg,
                     exit_code: 1,
                     denied: false,
+                    permission_event: None,
                 };
             }
         };
@@ -609,6 +686,7 @@ impl ProngToolkit {
                     output_text: msg,
                     exit_code: 1,
                     denied: false,
+                    permission_event: None,
                 };
             }
         };
@@ -652,6 +730,7 @@ impl ProngToolkit {
             })
             .await;
 
+        let permission_event = resolution.event;
         match resolution.decision {
             Decision::Allow | Decision::Ask => {}
             Decision::PolicyDeny(reason) => {
@@ -662,6 +741,7 @@ impl ProngToolkit {
                     output_text: msg,
                     exit_code: 1,
                     denied: true,
+                    permission_event,
                 };
             }
             Decision::Reject(reason) => {
@@ -676,6 +756,7 @@ impl ProngToolkit {
                     output_text: msg,
                     exit_code: 1,
                     denied: true,
+                    permission_event,
                 };
             }
             Decision::FollowupMessage(msg) => {
@@ -686,6 +767,7 @@ impl ProngToolkit {
                     output_text: text,
                     exit_code: 1,
                     denied: true,
+                    permission_event,
                 };
             }
             Decision::Cancelled => {
@@ -696,6 +778,7 @@ impl ProngToolkit {
                     output_text: msg,
                     exit_code: 130,
                     denied: true,
+                    permission_event,
                 };
             }
         }
@@ -733,6 +816,7 @@ impl ProngToolkit {
                     output_text: msg,
                     exit_code: 130,
                     denied: false,
+                    permission_event,
                 };
             }
             res = call_fut => res,
@@ -783,6 +867,7 @@ impl ProngToolkit {
                     exit_code,
                     preview,
                     denied: false,
+                    permission_event,
                 }
             }
             Err(err) => {
@@ -793,6 +878,7 @@ impl ProngToolkit {
                     output_text: msg,
                     exit_code: 1,
                     denied: false,
+                    permission_event,
                 }
             }
         }

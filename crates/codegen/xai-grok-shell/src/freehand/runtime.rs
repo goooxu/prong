@@ -630,18 +630,33 @@ impl FreehandAgent {
                         .expect("checked is_some")
                         .execute_tool_call(&call_id, &name, &args_raw, &cancel)
                         .await;
-                    let _ = append_journal_event(
-                        &self.session_dir,
-                        &json!({
-                            "ts": Utc::now().timestamp_millis() as f64 / 1000.0,
-                            "turn": self.meta.turn,
-                            "kind": "tool_result",
-                            "call_id": call_id,
-                            "name": name,
-                            "exit_code": outcome.exit_code,
-                            "denied": outcome.denied,
-                        }),
-                    );
+                    let mut result_event = json!({
+                        "ts": Utc::now().timestamp_millis() as f64 / 1000.0,
+                        "turn": self.meta.turn,
+                        "kind": "tool_result",
+                        "call_id": call_id,
+                        "name": name,
+                        "exit_code": outcome.exit_code,
+                        "denied": outcome.denied,
+                    });
+                    if let Some(ev) = outcome.permission_event.as_ref()
+                        && let Some(obj) = result_event.as_object_mut()
+                    {
+                        obj.insert("user_prompted".into(), json!(ev.user_prompted));
+                        if let Some(reason) = ev.decision_reason.as_deref() {
+                            obj.insert("permission_reason".into(), json!(reason));
+                        }
+                        if let Some(src) = ev.classifier_source.as_deref() {
+                            obj.insert("classifier_source".into(), json!(src));
+                        }
+                        if let Some(ms) = ev.classifier_latency_ms {
+                            obj.insert("classifier_latency_ms".into(), json!(ms));
+                        }
+                        if let Some(ms) = ev.wait_ms {
+                            obj.insert("permission_wait_ms".into(), json!(ms));
+                        }
+                    }
+                    let _ = append_journal_event(&self.session_dir, &result_event);
                     outcome.output_text
                 } else if name == "bash" {
                     self.meta.tool_calls += 1;
