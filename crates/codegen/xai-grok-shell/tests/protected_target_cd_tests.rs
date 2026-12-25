@@ -46,7 +46,6 @@ async fn literal_cd_into_workspace_reaches_auto_review_while_sensitive_and_dynam
                 None,
                 false,
                 None,
-                None,
             );
             perms.set_auto_mode(true);
             perms.set_classifier_with_side_query(

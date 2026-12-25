@@ -9,7 +9,6 @@ pub mod tool_config;
 use crate::capability::CapabilityMode;
 use crate::config::{MemoryConfig, SessionContextFactory};
 use crate::file_system::{AsyncFsWrapper, LocalFs};
-use crate::hub::{HubConfig, HubHandle};
 use crate::session::file_state::FileStateTracker;
 use parking_lot::RwLock;
 use std::collections::{HashMap, HashSet};
@@ -156,8 +155,6 @@ pub struct WorkspaceSession {
     pub(crate) viewer_ctx: Option<WorkspaceViewerContext>,
     /// Auto-approve (YOLO) state. Seeded from `session.bind` metadata, refreshed by each before-turn hook.
     pub(crate) yolo_mode: std::sync::atomic::AtomicBool,
-    /// The hub approval gate's per-session state (ceiling, folder grants).
-    pub(crate) approval: crate::permission::SessionApproval,
     /// Session-lifetime terminal backend (background-task registry and persistent shell). Its child processes die only via `kill_task`, [`Self::shutdown_terminal_backend`] (`drop_session`/evict), or process exit.
     /// Never adopt an externally owned backend into this field: drop/evict would SIGKILL a backend shared with the shell.
     terminal_backend: crate::config::SessionTerminalBackend,
@@ -313,7 +310,6 @@ impl WorkspaceSession {
             mcp_native_tool_ids: parking_lot::Mutex::new(std::collections::HashSet::new()),
             viewer_ctx,
             yolo_mode: std::sync::atomic::AtomicBool::new(false),
-            approval: crate::permission::SessionApproval::default(),
             system_notifications,
             system_notify_handle,
             #[allow(dead_code)]
@@ -613,14 +609,8 @@ pub struct WorkspaceShared {
     /// See [`crate::config::WorkspaceConfig::confine_fs_to_workspace_root`].
     /// Default `false`; enabled only for remote-sandbox workspace servers.
     pub(crate) confine_fs_to_workspace_root: bool,
-    /// See [`crate::config::WorkspaceConfig::tool_approval`].
-    pub(crate) tool_approval: crate::permission::ToolApprovalGate,
-    /// Which host runs this server (`WorkspaceConfig::host_kind`).
-    pub(crate) host_kind: crate::host_kind::WorkspaceHostKind,
     /// Workspace root directory. Independent of any session; stored here so it survives session creation/deletion.
     pub(crate) root_cwd: std::path::PathBuf,
-    /// See [`crate::config::WorkspaceConfig::sandbox`].
-    pub(crate) sandbox: Option<Arc<crate::sandbox::WorkspaceSandbox>>,
     pub(crate) sessions: RwLock<HashMap<String, Arc<WorkspaceSession>>>,
     pub(crate) session_factory: Arc<dyn SessionContextFactory>,
     /// `Some` iff every admitted session binds a configured set of MCP servers. The contents are hot-swappable through [`WorkspaceHandle::reload_bind_mcp`](crate::handle::WorkspaceHandle::reload_bind_mcp), so a user can add or remove servers without restarting the process.
@@ -637,26 +627,16 @@ pub struct WorkspaceShared {
     /// Plugin discovery configuration (CLI dirs, config paths, disabled/enabled lists).
     /// Used by `discover_plugins` via the `discovery` module.
     pub(crate) plugin_discovery_config: crate::discovery::PluginDiscoveryConfig,
-    /// Live server connection handle. `None` until [`WorkspaceHandle::connect_hub`](crate::handle::WorkspaceHandle::connect_hub) is called (or if no [`HubConfig`] was provided).
-    /// Uses `tokio::sync::Mutex` so the guard can be held across the async `HubHandle::connect()` call, preventing TOCTOU races.
-    pub(crate) hub_handle: tokio::sync::Mutex<Option<HubHandle>>,
     pub(crate) queue_stats_sampler:
         parking_lot::Mutex<Option<crate::upload::QueueStatsSamplerGuard>>,
     /// Remote-origin tool configs (consumer direction), updated by the notification listener.
     pub(crate) hub_tools_snapshot: arc_swap::ArcSwap<Vec<ToolConfig>>,
-    /// Server config stashed at construction time for deferred connect.
-    pub(crate) hub_config: Option<HubConfig>,
-    /// Auth provider for xAI service calls.
-    pub(crate) auth_provider: Option<xai_computer_hub_sdk::SharedAuthProvider>,
     /// Connection-level sink feeding the `ActivityTracker` (drained by `run_activity_feed`); not a network egress.
-    /// `None` until `connect_hub()` sets it.
     pub(crate) activity_notify_handle:
         arc_swap::ArcSwap<Option<xai_grok_tools::notification::types::ToolNotificationHandle>>,
     /// Sink for workspace-originated ext-notifications to the client (e.g. `x.ai/search/fuzzy/status`).
-    /// Mode-agnostic: the shell wires it to the agent gateway in local mode, and to the server in proxy mode.
-    /// `None` until set via [`WorkspaceHandle::set_client_ext_sink`](crate::handle::WorkspaceHandle::set_client_ext_sink).
     pub(crate) client_ext_sink: arc_swap::ArcSwap<Option<ClientExtSink>>,
-    pub(crate) local_registry: xai_computer_hub_sdk::LocalRegistry,
+    pub(crate) local_registry: xai_grok_tools::registry::local_dispatch::LocalRegistry,
     pub(crate) activity_tracker: std::sync::Arc<crate::activity::ActivityTracker>,
     /// True after the scheduler-liveness poll task started; reconnects must not start a second one.
     pub(crate) scheduler_poll_started: std::sync::atomic::AtomicBool,
@@ -728,14 +708,6 @@ impl WorkspaceShared {
     pub fn upload_queue(&self) -> Option<&std::sync::Arc<xai_file_utils::queue::UploadQueue>> {
         self.upload_queue.as_ref()
     }
-    /// Whether hub tool calls pass the approval gate; see [`crate::permission::approval_gate_for`].
-    pub fn tool_approval(&self) -> crate::permission::ToolApprovalGate {
-        self.tool_approval
-    }
-    /// The folder's per-command sandbox, when the host built the workspace with one.
-    pub fn sandbox(&self) -> Option<Arc<crate::sandbox::WorkspaceSandbox>> {
-        self.sandbox.clone()
-    }
     /// Return the per-session `events.jsonl` writer for `session_id`, opened and cached on first use under `workspace_home/sessions/{session_id}/`.
     /// When `events_enabled` is `false` this returns [`EventWriter::noop()`](xai_grok_session_events::EventWriter::noop).
     /// It touches neither the cache nor the filesystem, so the flag-off path stays byte-for-byte identical to the legacy behaviour.
@@ -768,13 +740,8 @@ impl WorkspaceShared {
     pub(crate) fn identity(&self) -> &crate::upload::environment::WorkspaceIdentity {
         &self.identity
     }
-    /// Stable hub server id (`--server-id`), if a hub config is present.
     pub(crate) fn server_id(&self) -> Option<String> {
-        self.hub_config.as_ref().and_then(|c| c.server_id.clone())
-    }
-    /// Auth provider used for xAI service calls.
-    pub fn auth_provider(&self) -> Option<&xai_computer_hub_sdk::SharedAuthProvider> {
-        self.auth_provider.as_ref()
+        None
     }
     /// Parse the opaque [`server_metadata`](Self::server_metadata) blob into the typed subset the workspace needs (currently `sandbox_id`).
     /// [`from_metadata`](crate::config::WorkspaceServerMetadata::from_metadata) salvages every well-known key independently.
@@ -796,22 +763,6 @@ impl WorkspaceShared {
     }
     pub fn mcp_tools_snapshot(&self) -> Arc<Vec<ToolConfig>> {
         self.mcp_tools_snapshot.load_full()
-    }
-    /// The tool server, if a server connection is active. Uses `try_lock` to avoid blocking on the async mutex from synchronous contexts.
-    pub fn hub_server(&self) -> Option<xai_computer_hub_sdk::ToolServer> {
-        self.hub_handle
-            .try_lock()
-            .ok()
-            .and_then(|guard| guard.as_ref().map(|h| h.server.clone()))
-    }
-    /// Like [`Self::hub_server`] but awaits the `hub_handle` lock instead of returning `None` on contention.
-    /// Use from async contexts that must not confuse a transient `connect_hub` lock-hold with "no hub connected"; `None` means no hub is connected.
-    pub async fn hub_server_blocking(&self) -> Option<xai_computer_hub_sdk::ToolServer> {
-        self.hub_handle
-            .lock()
-            .await
-            .as_ref()
-            .map(|h| h.server.clone())
     }
     /// Current snapshot of hub-provided tool configs (consumer direction).
     pub fn hub_tools_snapshot(&self) -> Arc<Vec<ToolConfig>> {
@@ -947,7 +898,7 @@ impl WorkspaceShared {
                 session.viewer_ctx().cloned(),
                 self.compose_session_notification_handle(session.system_notify_handle()),
                 session.terminal_backend().clone(),
-                crate::session::tool_config::truncation_config_for_host(self.host_kind),
+                xai_grok_tools::types::context::TruncationConfig::default(),
             ) {
                 Ok((effective, toolset)) => {
                     session

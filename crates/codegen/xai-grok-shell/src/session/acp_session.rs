@@ -1084,10 +1084,7 @@ pub(crate) struct SessionActor {
     pub(crate) plugin_registry_handle: Option<xai_grok_agent::plugins::SharedPluginRegistryHandle>,
     /// Centralized event tracking: event log, turn-end guard, active tool, doom loop terminate flag.
     pub(crate) events: crate::session::events::EventTracker,
-    /// Optional hub-side session event emitter (always constructed without a harness client in the agent; methods no-op with `None` transport).
-    pub(crate) observability_bridge: xai_computer_hub_sdk::ObservabilityBridge,
     /// Turn number captured at the start of each turn (before prompt index increment).
-    /// Used by `ToolCallStarted` bridge emissions so they report the same turn number as `TurnStarted` / `TurnEnded`.
     pub(crate) current_turn_number: std::cell::Cell<u64>,
     pub(crate) turn_phases: std::sync::Arc<xai_grok_telemetry::turn_phases::TurnPhaseProfile>,
     /// Recap rate-limit watermark (`main_turns` of last finished recap; `0` means none).
@@ -1709,9 +1706,6 @@ mod fs_injection_regression_tests;
 #[cfg(test)]
 #[path = "acp_session_tests/interjection_actor_tests.rs"]
 mod interjection_actor_tests;
-#[cfg(test)]
-#[path = "acp_session_tests/observability_bridge_mapping_tests.rs"]
-mod observability_bridge_mapping_tests;
 #[cfg(test)]
 #[path = "acp_session_tests/permission_auto_mode_tests.rs"]
 mod permission_auto_mode_tests;

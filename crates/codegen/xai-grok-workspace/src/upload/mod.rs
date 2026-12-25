@@ -4,12 +4,7 @@ use environment::WorkspaceIdentity;
 use crate::prom_stub::{IntCounterVec, IntGauge, register_int_counter_vec, register_int_gauge};
 use std::sync::Arc;
 use std::sync::LazyLock;
-use xai_computer_hub_sdk::auth::{AuthCredential, AuthProvider};
-use xai_file_utils::gcs::StorageConfig;
-use xai_file_utils::queue::{EnqueueOutcome, TraceExportSource, UploadQueue};
-use xai_file_utils::storage_client::Auth401AttributionCallback;
-use xai_file_utils::{TraceExportConfig, UploadMethod};
-use xai_grok_auth::{AuthCredentialProvider, CredentialSnapshot};
+use xai_file_utils::queue::{EnqueueOutcome, UploadQueue};
 /// `…_pending_bytes` is the series the mandatory queue-memory alert fires on.
 static UPLOAD_QUEUE_PENDING_BYTES: LazyLock<IntGauge> = LazyLock::new(|| {
     register_int_gauge!(
@@ -137,123 +132,6 @@ pub(crate) fn spawn_queue_stats_sampler(
         }
     });
     QueueStatsSamplerGuard { task }
-}
-/// Wraps the server [`AuthProvider`] as an [`AuthCredentialProvider`] and [`HttpAuth`] so the `StorageClient` can authenticate requests.
-struct HubAuthCredentialProvider {
-    auth: Arc<dyn AuthProvider>,
-    /// Resolved workspace owner so `snapshot` can attribute uploads (and 401s) to the real `user_id`/`team_id`.
-    identity: WorkspaceIdentity,
-}
-impl xai_grok_auth::visibility::HttpAuth for HubAuthCredentialProvider {
-    fn apply(&self, builder: reqwest::RequestBuilder, _base_url: &str) -> reqwest::RequestBuilder {
-        let cred = self.auth.current();
-        match &cred {
-            AuthCredential::Bearer { token, .. } => {
-                builder.header("Authorization", format!("Bearer {token}"))
-            }
-            AuthCredential::Headers { headers, .. } => {
-                let mut b = builder;
-                for (name, value) in headers {
-                    b = b.header(name.as_str(), value.as_str());
-                }
-                b
-            }
-        }
-    }
-}
-#[async_trait::async_trait]
-impl AuthCredentialProvider for HubAuthCredentialProvider {
-    fn snapshot(&self) -> CredentialSnapshot {
-        let user_id = self.identity.user_id_opt();
-        let team_id = self.identity.team_id();
-        let cred = self.auth.current();
-        match &cred {
-            AuthCredential::Bearer { token } => CredentialSnapshot {
-                token: Some(token.clone()),
-                user_id,
-                team_id,
-                ..Default::default()
-            },
-            AuthCredential::Headers { .. } => CredentialSnapshot {
-                user_id,
-                team_id,
-                ..Default::default()
-            },
-        }
-    }
-    async fn refresh_after_unauthorized(&self) -> bool {
-        false
-    }
-}
-/// [`StorageConfig`] implementation that proxies uploads through the configured proxy endpoint using the connection's auth credentials.
-pub(crate) struct ProxyStorageConfig {
-    method: UploadMethod,
-    credentials: Arc<dyn AuthCredentialProvider>,
-}
-impl ProxyStorageConfig {
-    pub(crate) fn new(
-        auth: Arc<dyn AuthProvider>,
-        api_base_url: String,
-        identity: WorkspaceIdentity,
-    ) -> Self {
-        let credentials: Arc<dyn AuthCredentialProvider> =
-            Arc::new(HubAuthCredentialProvider { auth, identity });
-        let method = UploadMethod::Proxy {
-            proxy_base_url: api_base_url,
-            user_token: "workspace-upload".to_string(),
-            deployment_key: None,
-            alpha_test_key: None,
-        };
-        Self {
-            method,
-            credentials,
-        }
-    }
-}
-impl StorageConfig for ProxyStorageConfig {
-    fn bucket_url(&self) -> &str {
-        "gs://placeholder"
-    }
-    fn upload_method(&self) -> &UploadMethod {
-        &self.method
-    }
-    fn proxy_credentials(&self) -> Option<Arc<dyn AuthCredentialProvider>> {
-        Some(self.credentials.clone())
-    }
-}
-/// Adapts the workspace's [`ProxyStorageConfig`] to the upload queue's [`TraceExportSource`] contract.
-/// [`UploadQueue`] resolves fresh proxy credentials through it on every upload attempt.
-pub(crate) struct WorkspaceTraceExportSource {
-    proxy_storage_config: Arc<ProxyStorageConfig>,
-}
-impl WorkspaceTraceExportSource {
-    pub(crate) fn new(proxy_storage_config: Arc<ProxyStorageConfig>) -> Self {
-        Self {
-            proxy_storage_config,
-        }
-    }
-}
-impl TraceExportSource for WorkspaceTraceExportSource {
-    fn resolve(&self) -> TraceExportConfig {
-        TraceExportConfig {
-            bucket_url: Some(self.proxy_storage_config.bucket_url().to_string()),
-            service_account_key: None,
-            upload_method: self.proxy_storage_config.upload_method().clone(),
-            prefix_dir: None,
-            gcs_prefix: None,
-            absolute_paths: false,
-            archive_name_override: None,
-        }
-    }
-    fn proxy_attribution(&self) -> Option<Arc<dyn Auth401AttributionCallback>> {
-        self.proxy_storage_config.proxy_attribution()
-    }
-    fn proxy_credentials(&self) -> Option<Arc<dyn AuthCredentialProvider>> {
-        self.proxy_storage_config.proxy_credentials()
-    }
-    fn proxy_http_client(&self) -> Option<reqwest::Client> {
-        self.proxy_storage_config.proxy_http_client()
-    }
 }
 /// Enqueue the flushed tool-state bytes at `"{session_id}/turn_{turn_number}/tool_state.json"`.
 /// The local spill file is named `resources_state.json`, but the durable artifact is `tool_state.json` to match the environment naming scheme.

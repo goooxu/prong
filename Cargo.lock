@@ -6244,55 +6244,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "xai-computer-hub-core"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "chrono",
- "dashmap",
- "futures",
- "schemars",
- "serde",
- "serde_json",
- "tokio",
- "tracing",
- "xai-tool-protocol",
- "xai-tool-runtime",
- "xai-tool-types",
-]
-
-[[package]]
-name = "xai-computer-hub-sdk"
-version = "0.1.0"
-dependencies = [
- "arc-swap",
- "async-trait",
- "base64",
- "chrono",
- "dashmap",
- "futures",
- "http",
- "indexmap",
- "parking_lot",
- "reqwest",
- "schemars",
- "serde",
- "serde_json",
- "thiserror 2.0.18",
- "tokio",
- "tokio-util",
- "tracing",
- "tracing-subscriber",
- "url",
- "uuid",
- "xai-computer-hub-core",
- "xai-tool-protocol",
- "xai-tool-runtime",
- "xai-tool-types",
- "xai-tracing",
-]
-
-[[package]]
 name = "xai-crash-handler"
 version = "0.1.0"
 dependencies = [
@@ -6543,18 +6494,6 @@ version = "0.1.0"
 dependencies = [
  "strum 0.27.2",
  "thiserror 2.0.18",
-]
-
-[[package]]
-name = "xai-grok-egress-proxy"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "base64",
- "rand 0.9.5",
- "thiserror 2.0.18",
- "tokio",
- "xai-grok-sandbox",
 ]
 
 [[package]]
@@ -7279,7 +7218,6 @@ dependencies = [
  "xai-chat-state",
  "xai-codebase-graph",
  "xai-compaction-transcript",
- "xai-computer-hub-sdk",
  "xai-dirs",
  "xai-fast-worktree",
  "xai-file-utils",
@@ -7525,8 +7463,6 @@ dependencies = [
  "wildmatch",
  "windows",
  "wiremock",
- "xai-computer-hub-core",
- "xai-computer-hub-sdk",
  "xai-dirs",
  "xai-file-utils",
  "xai-grok-auth",
@@ -7648,7 +7584,6 @@ dependencies = [
  "wait-timeout",
  "xai-acp-lib",
  "xai-codebase-graph",
- "xai-computer-hub-sdk",
  "xai-dirs",
  "xai-fast-worktree",
  "xai-file-utils",
@@ -7658,7 +7593,6 @@ dependencies = [
  "xai-grok-auth",
  "xai-grok-config",
  "xai-grok-config-types",
- "xai-grok-egress-proxy",
  "xai-grok-env",
  "xai-grok-extra-ca",
  "xai-grok-hooks",
@@ -7671,7 +7605,6 @@ dependencies = [
  "xai-grok-tools",
  "xai-grok-tools-api",
  "xai-grok-version",
- "xai-grok-workspace-client",
  "xai-grok-workspace-types",
  "xai-hunk-tracker",
  "xai-test-utils",
@@ -7681,24 +7614,6 @@ dependencies = [
  "xai-tracing",
  "xai-tty-utils",
  "zstd",
-]
-
-[[package]]
-name = "xai-grok-workspace-client"
-version = "0.1.0"
-dependencies = [
- "schemars",
- "semver",
- "serde",
- "serde_json",
- "thiserror 2.0.18",
- "tokio",
- "tracing",
- "xai-computer-hub-sdk",
- "xai-grok-workspace-types",
- "xai-tool-protocol",
- "xai-tool-runtime",
- "xai-tool-types",
 ]
 
 [[package]]

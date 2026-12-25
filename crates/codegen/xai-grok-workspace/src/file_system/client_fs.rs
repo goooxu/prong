@@ -962,53 +962,6 @@ pub(crate) fn sweep_orphaned_staging(ws: &WorkspaceHandle) -> WorkspaceResult<us
     }))
 }
 
-/// Start the daemon's staged-upload maintenance: sweep orphans under the root once, then GC stale uploads every [`STAGED_UPLOAD_GC_TICK`].
-/// Returns `(sweep, gc)`: the sweep resolves to the number of files removed; the GC ticker runs until the workspace is dropped.
-/// `None` when `WORKSPACE_CLIENT_FS_QUERIES` disables the client-fs ops: nothing is swept and no ticker runs.
-/// The GC task holds a `Weak` handle and exits when the workspace is dropped; the sweep holds a strong one for its bounded run.
-pub(crate) fn spawn_staged_upload_maintenance(
-    ws: &WorkspaceHandle,
-) -> Option<(tokio::task::JoinHandle<usize>, tokio::task::JoinHandle<()>)> {
-    if !crate::hub_server::client_fs_queries_enabled() {
-        tracing::info!("client-fs staged upload maintenance disabled with the client-fs ops");
-        return None;
-    }
-    let sweep_ws = ws.clone();
-    let sweep = tokio::task::spawn_blocking(move || match sweep_orphaned_staging(&sweep_ws) {
-        Ok(removed) => {
-            if removed > 0 {
-                tracing::info!(removed, "client-fs orphan sweep complete");
-            }
-            removed
-        }
-        Err(error) => {
-            tracing::warn!(%error, "client-fs orphan sweep skipped");
-            0
-        }
-    });
-    let shared = std::sync::Arc::downgrade(&ws.shared);
-    let gc = tokio::spawn(async move {
-        let mut tick = tokio::time::interval(STAGED_UPLOAD_GC_TICK);
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            tick.tick().await;
-            let Some(shared) = shared.upgrade() else {
-                return;
-            };
-            let ws = WorkspaceHandle { shared };
-            let dropped = tokio::task::spawn_blocking(move || {
-                gc_staged_uploads(&ws, Instant::now(), STAGED_UPLOAD_MAX_IDLE)
-            })
-            .await
-            .unwrap_or(0);
-            if dropped > 0 {
-                tracing::info!(dropped, "client-fs staged upload gc");
-            }
-        }
-    });
-    Some((sweep, gc))
-}
-
 #[cfg(test)]
 mod tests {
     use base64::Engine;
@@ -2288,37 +2241,6 @@ mod tests {
                 "{heavy} must not be entered"
             );
         }
-    }
-
-    /// `WORKSPACE_CLIENT_FS_QUERIES=0` disables the maintenance with the ops: no sweep, no GC ticker.
-    /// Sync `block_on` so the env lock is not held across `.await`.
-    #[test]
-    fn write_file_maintenance_respects_client_fs_gate() {
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        let ws = rt.block_on(async { make_handle() });
-        let root = ws.root_cwd().unwrap();
-        std::fs::write(root.join(".x.bin.grok-upload-orphan"), b"orphan").unwrap();
-
-        {
-            let _env =
-                crate::LockedTestEnv::lock().set("WORKSPACE_CLIENT_FS_QUERIES", Path::new("0"));
-            let maintenance = rt.block_on(async { spawn_staged_upload_maintenance(&ws) });
-            assert!(maintenance.is_none(), "gated: nothing spawned");
-        }
-        assert!(
-            root.join(".x.bin.grok-upload-orphan").exists(),
-            "gated: no sweep"
-        );
-
-        let _env = crate::LockedTestEnv::lock();
-        let _unset = crate::TestEnvGuard::unset("WORKSPACE_CLIENT_FS_QUERIES");
-        let (sweep, gc) = rt
-            .block_on(async { spawn_staged_upload_maintenance(&ws) })
-            .expect("ungated: maintenance runs");
-        assert_eq!(rt.block_on(sweep).unwrap(), 1);
-        assert!(!root.join(".x.bin.grok-upload-orphan").exists());
-        assert!(!gc.is_finished(), "the GC ticker is running");
-        gc.abort();
     }
 
     /// A write for a session evicted between the session check and the target resolution is refused, never rebased onto the root.

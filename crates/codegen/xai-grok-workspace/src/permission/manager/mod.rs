@@ -20,7 +20,6 @@ use crate::permission::grants::{
     evaluate_bash, mcp_pre_decision, protected_target, record_prompt_outcome,
     session_grant_pre_decision, web_fetch_deny_pre_decision,
 };
-use crate::permission::hub_permission::prompt_outcome_allows;
 use crate::permission::manager::bash_policy_allow::{
     broad_allow_deferred, configured_filename_allow, requires_recovered_classification,
 };
@@ -360,6 +359,20 @@ fn sandbox_may_auto_allow_bash(evaluation: Option<&BashEvaluation>, sandbox_acti
     sandbox_active && !bash_request_floor_requires_prompt(evaluation)
 }
 
+fn prompt_outcome_allows(outcome: &PromptOutcome) -> bool {
+    matches!(
+        outcome,
+        PromptOutcome::AllowOnce
+            | PromptOutcome::AllowAlways
+            | PromptOutcome::AllowEditsForSession
+            | PromptOutcome::AllowAlwaysBashCommand(_)
+            | PromptOutcome::AllowAlwaysBashGlob(_)
+            | PromptOutcome::AllowAlwaysDomain(_)
+            | PromptOutcome::AllowAlwaysMcpTool(_)
+            | PromptOutcome::AllowAlwaysMcpServer(_)
+    )
+}
+
 /// Spawns the permission manager actor, returning a handle and the telemetry event receiver.
 pub fn spawn_permission_manager(
     session_id: acp::SessionId,
@@ -375,43 +388,6 @@ pub fn spawn_permission_manager(
     initial_yolo: bool,
     client_identifier: Option<String>,
 ) -> (PermissionHandle, mpsc::UnboundedReceiver<PermissionEvent>) {
-    spawn_permission_manager_with_hub(
-        session_id,
-        gateway,
-        cwd,
-        client_type,
-        permission_config,
-        deny_read_globs,
-        web_fetch_allowed_domains,
-        initial_yolo,
-        client_identifier,
-        // Legacy/test entry point: preserve the full option set
-        // Production uses `spawn_permission_manager_with_hub` with the resolved gate
-        true,
-        None,
-    )
-}
-
-/// Like [`spawn_permission_manager`] but routes the permission prompt to chat over the server (the HITL live path) when `hub_permission` is `Some`.
-/// The caller builds the transport only when [`hitl_permission_live_enabled`] and a server is connected; `None` keeps the local ACP prompt.
-#[allow(clippy::too_many_arguments)]
-pub fn spawn_permission_manager_with_hub(
-    session_id: acp::SessionId,
-    gateway: GatewaySender,
-    cwd: AbsPathBuf,
-    client_type: ClientType,
-    permission_config: Option<crate::permission::types::PermissionConfig>,
-    deny_read_globs: Vec<String>,
-    web_fetch_allowed_domains: Vec<String>,
-    initial_yolo: bool,
-    client_identifier: Option<String>,
-    // Resolved `remember_tool_approvals` gate
-    // Shows the per-tool always-allow options and lets an explicit grant satisfy an `ask` rule (ask once, remember)
-    remember_tool_approvals: bool,
-    hub_permission: Option<Arc<dyn crate::permission::PermissionHookTransport>>,
-) -> (PermissionHandle, mpsc::UnboundedReceiver<PermissionEvent>) {
-    // Read the pin ONCE (file I/O) and cache it; never re-read per tool-call.
-    // Every path that sets yolo goes through construction or SetYoloMode
     spawn_permission_manager_with_pin(
         session_id,
         gateway,
@@ -422,18 +398,15 @@ pub fn spawn_permission_manager_with_hub(
         web_fetch_allowed_domains,
         initial_yolo,
         client_identifier,
-        remember_tool_approvals,
+        true,
         crate::permission::resolution::yolo_disabled_by_policy(),
-        hub_permission,
     )
 }
 
 /// The denial the model reads when `prompt_policy = "deny"` refuses a request no rule matched.
 pub const PROMPT_POLICY_DENY_REASON: &str = "denied by prompt policy (tool not pre-approved)";
 
-/// [`spawn_permission_manager_with_hub`] with the always-approve pin supplied by the caller.
-/// A session spawn that already read the pin for config resolution feeds the manager that same read, so the manager's yolo clamp cannot disagree with the resolver.
-/// The pin is cached on the actor and never re-read per tool-call.
+/// Spawns the permission manager actor with explicit `remember_tool_approvals` and `yolo_pin`.
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_permission_manager_with_pin(
     session_id: acp::SessionId,
@@ -447,7 +420,6 @@ pub fn spawn_permission_manager_with_pin(
     client_identifier: Option<String>,
     remember_tool_approvals: bool,
     yolo_pin: Option<&'static str>,
-    hub_permission: Option<Arc<dyn crate::permission::PermissionHookTransport>>,
 ) -> (PermissionHandle, mpsc::UnboundedReceiver<PermissionEvent>) {
     let (tx, mut rx) = mpsc::unbounded_channel::<PermissionCommand>();
     let (event_tx, event_rx) = mpsc::unbounded_channel::<PermissionEvent>();
@@ -493,7 +465,6 @@ pub fn spawn_permission_manager_with_pin(
         }
 
         let prompter = AcpPrompter::new(session_id.clone(), gateway.clone(), client_type)
-            .with_hub_permission(hub_permission)
             .with_remember_tool_approvals(remember_tool_approvals);
         let mut yolo_mode = initial_yolo;
         let mut auto_mode = seed_auto;
@@ -1573,7 +1544,6 @@ mod tests {
             None,
             true,
             yolo_pin,
-            None,
         )
     }
 
@@ -1594,7 +1564,6 @@ mod tests {
             initial_yolo,
             None,
             true,
-            None,
             None,
         )
     }
@@ -1658,389 +1627,6 @@ mod tests {
                 assert!(
                     !handle.is_auto_mode(),
                     "enabling yolo must clear seeded auto"
-                );
-            })
-            .await;
-    }
-
-    /// Like [`test_manager`] but routes prompts through a hub permission transport.
-    fn test_manager_with_hub(
-        cwd: &AbsPathBuf,
-        hub_permission: Arc<dyn crate::permission::PermissionHookTransport>,
-    ) -> (PermissionHandle, mpsc::UnboundedReceiver<PermissionEvent>) {
-        let (tx, _rx) = mpsc::unbounded_channel();
-        spawn_permission_manager_with_pin(
-            acp::SessionId::new(Arc::from("test-session")),
-            GatewaySender::new(tx),
-            cwd.clone(),
-            ClientType::Generic,
-            None,
-            vec![],
-            vec![],
-            false,
-            None,
-            true,
-            None,
-            Some(hub_permission),
-        )
-    }
-
-    /// Records every emitted payload and replies with a canned decision, so the hub permission prompt path is exercised without a live hub.
-    struct FakeHubTransport {
-        reply: serde_json::Value,
-        seen: std::sync::Mutex<Vec<serde_json::Value>>,
-    }
-
-    #[async_trait::async_trait]
-    impl crate::permission::PermissionHookTransport for FakeHubTransport {
-        async fn request_permission(
-            &self,
-            payload: serde_json::Value,
-        ) -> Result<serde_json::Value, String> {
-            self.seen.lock().unwrap().push(payload);
-            Ok(self.reply.clone())
-        }
-    }
-
-    fn fake_hub(reply: serde_json::Value) -> Arc<FakeHubTransport> {
-        Arc::new(FakeHubTransport {
-            reply,
-            seen: std::sync::Mutex::new(Vec::new()),
-        })
-    }
-
-    #[tokio::test]
-    async fn hub_permission_approve_allows_and_emits_payload() {
-        let local = tokio::task::LocalSet::new();
-        local
-            .run_until(async {
-                let tmp = tempfile::tempdir().unwrap();
-                let cwd = AbsPathBuf::new(tmp.path().to_path_buf()).unwrap();
-                let transport = fake_hub(serde_json::json!({ "outcome": "approve" }));
-                let (mgr, _e) = test_manager_with_hub(&cwd, transport.clone());
-                let d = decide(&mgr, AccessKind::Edit("src/main.rs".into()), tool_call()).await;
-                assert_eq!(d, Decision::Allow);
-                let seen = transport.seen.lock().unwrap();
-                assert_eq!(seen.len(), 1, "exactly one permission hook emitted");
-                let Some(payload) = seen.first() else {
-                    panic!("expected permission payload: {seen:?}");
-                };
-                assert_eq!(
-                    payload.get("tool_call_id").and_then(|v| v.as_str()),
-                    Some("tc")
-                );
-                assert_eq!(
-                    payload.get("tool_name").and_then(|v| v.as_str()),
-                    Some("search_replace")
-                );
-                assert_eq!(
-                    payload.get("description").and_then(|v| v.as_str()),
-                    Some("Edit src/main.rs")
-                );
-                assert_eq!(payload.get("scope").and_then(|v| v.as_str()), Some("write"));
-                assert_eq!(
-                    payload.get("edit_file_paths"),
-                    Some(&serde_json::json!(["src/main.rs"]))
-                );
-            })
-            .await;
-    }
-
-    #[tokio::test]
-    async fn session_edit_grant_excludes_protected_target() {
-        let local = tokio::task::LocalSet::new();
-        local
-            .run_until(async {
-                let tmp = tempfile::tempdir().unwrap();
-                let cwd = AbsPathBuf::new(tmp.path().to_path_buf()).unwrap();
-                let transport = fake_hub(serde_json::json!({ "outcome": "always_approve" }));
-                let (mgr, _e) = test_manager_with_hub(&cwd, transport.clone());
-                for path in ["src/first.rs", "src/second.rs", "~/.zshrc"] {
-                    assert_eq!(
-                        decide(&mgr, AccessKind::Edit(path.into()), tool_call()).await,
-                        Decision::Allow
-                    );
-                }
-                assert_eq!(transport.seen.lock().unwrap().len(), 2);
-            })
-            .await;
-    }
-
-    #[tokio::test]
-    #[cfg(unix)]
-    async fn shared_manager_uses_request_path_context() {
-        use std::os::unix::fs::symlink;
-
-        let local = tokio::task::LocalSet::new();
-        local
-            .run_until(async {
-                let parent = tempfile::tempdir().unwrap();
-                let child = tempfile::tempdir().unwrap();
-                let display = tempfile::tempdir().unwrap();
-                symlink("/etc", child.path().join("link")).unwrap();
-                let parent_cwd = AbsPathBuf::new(parent.path().to_path_buf()).unwrap();
-                let transport = fake_hub(serde_json::json!({ "outcome": "approve" }));
-                let (mgr, _events) = test_manager_with_hub(&parent_cwd, transport.clone());
-                mgr.set_auto_mode(true);
-                let context = RequestPathContext {
-                    real_cwd: child.path().to_path_buf(),
-                    display_cwd: Some(display.path().to_path_buf()),
-                };
-
-                for displayed in [
-                    display.path().join("link/hosts"),
-                    display.path().join("src.rs"),
-                ] {
-                    assert_eq!(
-                        mgr.request(PermissionRequest {
-                            path_context: Some(context.clone()),
-                            ..PermissionRequest::new(
-                                AccessKind::Edit(displayed.to_string_lossy().into_owned()),
-                                tool_call(),
-                            )
-                        })
-                        .await
-                        .decision,
-                        Decision::Allow
-                    );
-                }
-                assert_eq!(
-                    transport.seen.lock().unwrap().len(),
-                    1,
-                    "child protected target prompts; ordinary displayed child path stays auto"
-                );
-            })
-            .await;
-    }
-
-    #[tokio::test]
-    async fn shared_manager_path_rules_anchor_to_request_cwd() {
-        use crate::permission::types::{
-            PatternMode, PermissionConfig, PermissionRule, RuleAction, ToolFilter,
-        };
-        let local = tokio::task::LocalSet::new();
-        local
-            .run_until(async {
-                let parent = tempfile::tempdir().unwrap();
-                let child = tempfile::tempdir().unwrap();
-                let parent_cwd = AbsPathBuf::new(parent.path().to_path_buf()).unwrap();
-                let config = PermissionConfig::new(vec![PermissionRule {
-                    action: RuleAction::Ask,
-                    tool: ToolFilter::Read,
-                    pattern: Some(format!("{}/**", parent.path().display())),
-                    pattern_mode: PatternMode::Glob,
-                }]);
-                let tc = || {
-                    acp::ToolCallUpdate::new(
-                        acp::ToolCallId::new(Arc::from("tc")),
-                        acp::ToolCallUpdateFields::default(),
-                    )
-                };
-                let (mgr, _e) = test_manager_with_config(&parent_cwd, config, false);
-                let context = RequestPathContext {
-                    real_cwd: child.path().to_path_buf(),
-                    display_cwd: None,
-                };
-
-                let parent_file = parent.path().join("src/main.rs");
-                let d = mgr
-                    .request(PermissionRequest {
-                        path_context: Some(context.clone()),
-                        ..PermissionRequest::new(
-                            AccessKind::Read(Some(parent_file.to_string_lossy().into_owned())),
-                            tc(),
-                        )
-                    })
-                    .await
-                    .decision;
-                assert!(
-                    !matches!(d, Decision::Allow),
-                    "parent-workspace read must hit the parent rule, got {d:?}"
-                );
-
-                let d = mgr
-                    .request(PermissionRequest {
-                        path_context: Some(context),
-                        ..PermissionRequest::new(AccessKind::Read(Some("src/main.rs".into())), tc())
-                    })
-                    .await
-                    .decision;
-                assert!(
-                    matches!(d, Decision::Allow),
-                    "child-relative read must not be normalized into the parent workspace, got {d:?}"
-                );
-            })
-            .await;
-    }
-
-    #[tokio::test]
-    async fn hub_permission_reject_aborts() {
-        let local = tokio::task::LocalSet::new();
-        local
-            .run_until(async {
-                let tmp = tempfile::tempdir().unwrap();
-                let cwd = AbsPathBuf::new(tmp.path().to_path_buf()).unwrap();
-                let (mgr, _e) = test_manager_with_hub(
-                    &cwd,
-                    fake_hub(serde_json::json!({ "outcome": "reject" })),
-                );
-                let d = decide(&mgr, AccessKind::Edit("a.rs".into()), tool_call()).await;
-                assert!(
-                    matches!(d, Decision::Reject(_)),
-                    "reject must abort, got {d:?}"
-                );
-            })
-            .await;
-    }
-
-    #[tokio::test]
-    async fn hub_permission_cancelled_aborts_distinctly() {
-        let local = tokio::task::LocalSet::new();
-        local
-            .run_until(async {
-                let tmp = tempfile::tempdir().unwrap();
-                let cwd = AbsPathBuf::new(tmp.path().to_path_buf()).unwrap();
-                let (mgr, _e) = test_manager_with_hub(
-                    &cwd,
-                    fake_hub(serde_json::json!({ "outcome": "cancelled" })),
-                );
-                let d = decide(&mgr, AccessKind::Edit("a.rs".into()), tool_call()).await;
-                assert_eq!(d, Decision::Cancelled);
-            })
-            .await;
-    }
-
-    #[tokio::test]
-    async fn hub_permission_always_approve_persists_scope() {
-        let local = tokio::task::LocalSet::new();
-        local
-            .run_until(async {
-                let tmp = tempfile::tempdir().unwrap();
-                let cwd = AbsPathBuf::new(tmp.path().to_path_buf()).unwrap();
-                let transport = fake_hub(serde_json::json!({
-                    "outcome": "always_approve",
-                    "scope": { "kind": "server_prefix", "value": "linear" },
-                }));
-                let (mgr, _e) = test_manager_with_hub(&cwd, transport.clone());
-                let first = decide(
-                    &mgr,
-                    AccessKind::MCPTool {
-                        name: "linear__list".into(),
-                        input: serde_json::Value::Null,
-                    },
-                    tool_call(),
-                )
-                .await;
-                assert_eq!(first, Decision::Allow);
-                let second = decide(
-                    &mgr,
-                    AccessKind::MCPTool {
-                        name: "linear__create".into(),
-                        input: serde_json::Value::Null,
-                    },
-                    tool_call(),
-                )
-                .await;
-                assert_eq!(second, Decision::Allow);
-                assert_eq!(
-                    transport.seen.lock().unwrap().len(),
-                    1,
-                    "always_approve must persist so the second call needs no hook"
-                );
-            })
-            .await;
-    }
-
-    #[tokio::test]
-    async fn ambiguous_mcp_server_scope_downgrades_to_exact_persisted_grant() {
-        let local = tokio::task::LocalSet::new();
-        local
-            .run_until(async {
-                for (name, forged_server) in [("a__b__c", "a"), ("foo___bar", "foo")] {
-                    let tmp = tempfile::tempdir().unwrap();
-                    let cwd = AbsPathBuf::new(tmp.path().to_path_buf()).unwrap();
-                    let transport = fake_hub(serde_json::json!({
-                        "outcome": "always_approve",
-                        "scope": { "kind": "server_prefix", "value": forged_server },
-                    }));
-                    let (mgr, _e) = test_manager_with_hub(&cwd, transport.clone());
-                    let decision = decide(
-                        &mgr,
-                        AccessKind::MCPTool {
-                            name: name.into(),
-                            input: serde_json::Value::Null,
-                        },
-                        tool_call(),
-                    )
-                    .await;
-                    assert_eq!(decision, Decision::Allow);
-
-                    let persisted =
-                        crate::permission::state::load_state_from_disk(&cwd, None).await;
-                    assert!(persisted.allowed_mcp_servers.is_empty(), "{name}");
-                    assert!(persisted.allowed_mcp_tools.contains(name), "{name}");
-                    assert!(matches!(
-                        mcp_pre_decision(name, &persisted, false, false),
-                        Some(Decision::Allow)
-                    ));
-
-                    let replay_transport = fake_hub(serde_json::json!({ "outcome": "reject" }));
-                    let (reloaded, _e) = test_manager_with_hub(&cwd, replay_transport.clone());
-                    assert_eq!(
-                        decide(
-                            &reloaded,
-                            AccessKind::MCPTool {
-                                name: name.into(),
-                                input: serde_json::Value::Null,
-                            },
-                            tool_call(),
-                        )
-                        .await,
-                        Decision::Allow
-                    );
-                    assert!(replay_transport.seen.lock().unwrap().is_empty());
-                }
-            })
-            .await;
-    }
-
-    #[tokio::test]
-    async fn ask_rule_on_direct_read_is_not_auto_allowed() {
-        use crate::permission::types::{
-            PatternMode, PermissionConfig, PermissionRule, RuleAction, ToolFilter,
-        };
-        let local = tokio::task::LocalSet::new();
-        local
-            .run_until(async {
-                let tmp = tempfile::tempdir().unwrap();
-                let cwd = AbsPathBuf::new(tmp.path().to_path_buf()).unwrap();
-                let config = PermissionConfig::new(vec![PermissionRule {
-                    action: RuleAction::Ask,
-                    tool: ToolFilter::Read,
-                    pattern: Some("**/secrets/**".to_owned()),
-                    pattern_mode: PatternMode::Glob,
-                }]);
-                let tc = || {
-                    acp::ToolCallUpdate::new(
-                        acp::ToolCallId::new(Arc::from("tc")),
-                        acp::ToolCallUpdateFields::default(),
-                    )
-                };
-                let (mgr, _e) = test_manager_with_config(&cwd, config, false);
-                let d = decide(
-                    &mgr,
-                    AccessKind::Read(Some("secrets/value.txt".into())),
-                    tc(),
-                )
-                .await;
-                assert!(
-                    !matches!(d, Decision::Allow),
-                    "ask-ruled direct read must not be silently allowed, got {d:?}"
-                );
-                let d = decide(&mgr, AccessKind::Read(Some("README.md".into())), tc()).await;
-                assert!(
-                    matches!(d, Decision::Allow),
-                    "non-ask read must auto-allow, got {d:?}"
                 );
             })
             .await;
@@ -2363,7 +1949,6 @@ mod tests {
                     None,
                     true,
                     None,
-                    None,
                 );
                 assert_eq!(
                     handle.deny_read_globs(),
@@ -2594,7 +2179,6 @@ mod tests {
             None,
             remember_tool_approvals,
             None,
-            None,
         )
     }
 
@@ -2804,92 +2388,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn edit_session_grant_does_not_predecide_agent_message() {
-        let local = tokio::task::LocalSet::new();
-        agent_message_completes(local.run_until(async {
-            let tmp = tempfile::tempdir().unwrap();
-            let cwd = AbsPathBuf::new(tmp.path().to_path_buf()).unwrap();
-            let transport = fake_hub(serde_json::json!({ "outcome": "always_approve" }));
-            let (mgr, mut events) = test_manager_with_hub(&cwd, transport.clone());
 
-            assert_eq!(
-                agent_message_completes(decide(
-                    &mgr,
-                    AccessKind::Edit("src/main.rs".into()),
-                    tool_call()
-                ))
-                .await,
-                Decision::Allow
-            );
-            assert_eq!(
-                agent_message_completes(decide(
-                    &mgr,
-                    AccessKind::AgentMessage {
-                        subagent_id: "sub-1".into(),
-                    },
-                    tool_call()
-                ))
-                .await,
-                Decision::Allow
-            );
-            assert_eq!(transport.seen.lock().unwrap().len(), 2);
-            let event = agent_message_completes(events.recv())
-                .await
-                .expect("agent-message event");
-            let event = if event.tool_name == "send_subagent_message" {
-                event
-            } else {
-                agent_message_completes(events.recv())
-                    .await
-                    .expect("agent-message event")
-            };
-            assert_eq!(event.tool_name, "send_subagent_message");
-            assert_eq!(event.access_kind, "agent_message");
-            assert_eq!(event.access_detail.as_deref(), Some("sub-1"));
-        }))
-        .await;
-    }
-
-    #[tokio::test]
-    async fn agent_message_approval_does_not_grant_later_messages_or_edits() {
-        let local = tokio::task::LocalSet::new();
-        agent_message_completes(local.run_until(async {
-            let tmp = tempfile::tempdir().unwrap();
-            let cwd = AbsPathBuf::new(tmp.path().to_path_buf()).unwrap();
-            let transport = fake_hub(serde_json::json!({ "outcome": "always_approve" }));
-            let (mgr, _events) = test_manager_with_hub(&cwd, transport.clone());
-
-            for subagent_id in ["sub-1", "sub-2"] {
-                assert_eq!(
-                    agent_message_completes(decide(
-                        &mgr,
-                        AccessKind::AgentMessage {
-                            subagent_id: subagent_id.into(),
-                        },
-                        tool_call()
-                    ))
-                    .await,
-                    Decision::Allow
-                );
-            }
-            assert_eq!(
-                agent_message_completes(decide(
-                    &mgr,
-                    AccessKind::Edit("src/main.rs".into()),
-                    tool_call()
-                ))
-                .await,
-                Decision::Allow
-            );
-            assert_eq!(
-                transport.seen.lock().unwrap().len(),
-                3,
-                "agent-message approval must not create message or edit grants"
-            );
-        }))
-        .await;
-    }
 
     #[tokio::test]
     async fn auto_agent_message_uses_fast_path_identity() {
@@ -3508,7 +3007,6 @@ mod tests {
                 false,
                 None,
                 true,
-                None,
                 None,
             )
         }
@@ -5377,7 +4875,6 @@ mod tests {
                     None,
                     true,
                     None,
-                    None,
                 );
                 let PermissionHandle::Actor { ref cmd_tx, .. } = mgr else {
                     panic!("manager must be actor-backed");
@@ -5544,7 +5041,6 @@ mod tests {
                     false,
                     None,
                     true,
-                    None,
                     None,
                 );
 

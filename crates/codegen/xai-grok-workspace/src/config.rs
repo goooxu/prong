@@ -1,7 +1,5 @@
 //! Workspace and session configuration types.
 use crate::capability::CapabilityMode;
-use crate::hub::HubConfig;
-use crate::permission::ToolApprovalGate;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -792,59 +790,31 @@ mod bind_config_tests {
 pub struct BindMcpConfig {
     servers: Arc<[agent_client_protocol::McpServer]>,
     discovery_timeout: Duration,
-    /// Server names designated first-party app endpoints — see
-    /// [`Self::with_first_party_servers`].
     first_party: std::sync::Arc<std::collections::HashSet<String>>,
-    /// The call gate for each server name, set with [`Self::with_call_gate`].
-    call_gates: Arc<crate::mcp::McpCallGates>,
 }
 impl BindMcpConfig {
     pub const DEFAULT_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(30);
-    /// Cap on how long a `session.bind` *waits* for the session's MCP convergence. The bind never blocks on MCP discovery — tools flow through dynamic registration and a slow convergence simply finishes after the bind — but waiting a short grace lets fast discovery land in the bind's own install, so the first turn usually sees the tools.
-    /// The cap keeps the wait well under the hub's bind ack window ([`xai_tool_protocol::SESSION_BIND_ACK_TIMEOUT`], which the hub's ws router uses as its bind timeout; `bind_mcp_config_tests` pins the headroom), so one stalling MCP endpoint can never turn into a hub-visible bind failure.
     pub const MAX_BIND_CONVERGE_GRACE: Duration = Duration::from_secs(8);
-    /// Headroom reserved out of the hub's bind-ack window for everything that is NOT the MCP converge wait: serializing the reply, the wire, and the hub's own handling.
-    /// The converge grace is budgeted as `SESSION_BIND_ACK_TIMEOUT − elapsed setup − this margin`, so the TOTAL bind stays under the ack window no matter how slow session create / remount / the bind-mount hook were.
     pub const BIND_ACK_SAFETY_MARGIN: Duration = Duration::from_secs(1);
-    /// Hard bound on configured servers. The config is externally influenced (a user-authored file on the desktop path), so its fan-out — child processes, connections, discovery work — carries an explicit cap; entries past it are dropped deterministically, in config order.
     pub const MAX_SERVERS: usize = 64;
     pub fn new(servers: impl IntoIterator<Item = agent_client_protocol::McpServer>) -> Self {
-        let mut servers: Vec<_> = servers.into_iter().collect();
-        crate::mcp::dedupe_servers_last_wins(&mut servers);
-        crate::mcp::cap_servers(&mut servers);
+        let servers: Vec<_> = servers.into_iter().take(Self::MAX_SERVERS).collect();
         Self {
             servers: servers.into(),
             discovery_timeout: Self::DEFAULT_DISCOVERY_TIMEOUT,
             first_party: std::sync::Arc::new(std::collections::HashSet::new()),
-            call_gates: Arc::default(),
         }
     }
     pub fn with_discovery_timeout(mut self, timeout: Duration) -> Self {
         self.discovery_timeout = timeout;
         self
     }
-    /// Mark servers (by configured name) as FIRST-PARTY app endpoints: local desktop processes addressed by agent id.
-    /// Only these receive the `X-Grok-Agent-ID` header (the bound session id) and the local-agent-endpoint transport posture (no OAuth probe, no proxy, no redirects).
-    /// Defaults OFF for every server — a user-configured third-party MCP server must never receive the session id or lose its OAuth/proxy path.
     pub fn with_first_party_servers(mut self, names: impl IntoIterator<Item = String>) -> Self {
         self.first_party = std::sync::Arc::new(names.into_iter().collect());
         self
     }
     pub fn first_party_servers(&self) -> &std::collections::HashSet<String> {
         &self.first_party
-    }
-    /// `gate` checks every tool call to the server named `server`, a host's own built-in server.
-    /// A server that started before this call keeps the gate it started with.
-    pub fn with_call_gate(
-        mut self,
-        server: impl Into<String>,
-        gate: Arc<dyn crate::mcp::McpCallGate>,
-    ) -> Self {
-        Arc::make_mut(&mut self.call_gates).insert(server.into(), gate);
-        self
-    }
-    pub fn call_gates(&self) -> &crate::mcp::McpCallGates {
-        &self.call_gates
     }
     pub fn servers(&self) -> &[agent_client_protocol::McpServer] {
         &self.servers
@@ -893,37 +863,18 @@ pub struct WorkspaceConfig {
     pub skills_config: crate::discovery::SkillsConfig,
     /// CLI plugin dirs, config paths, and disabled/enabled lists. Stored on `WorkspaceShared` for `discover_plugins` calls.
     pub plugin_discovery_config: crate::discovery::PluginDiscoveryConfig,
-    /// When `Some`, the workspace can connect to the server after construction via [`connect_hub`](crate::handle::WorkspaceHandle::connect_hub).
-    pub hub_config: Option<HubConfig>,
-    /// Auth provider for xAI service calls made from workspace-scoped code.
-    /// `None` for workspaces that do not configure service auth.
-    pub auth_provider: Option<xai_computer_hub_sdk::SharedAuthProvider>,
     /// Metadata attached to the tool server registration.
-    /// Propagated through the server to `ServerInfo.metadata` in `servers.list` responses.
-    /// Harness clients use it to identify the sandbox that started the tool server.
     pub server_metadata: Option<serde_json::Value>,
     /// Runtime-tunable timing/threshold config for the tool server.
     pub status_config: crate::status_config::StatusConfig,
     /// Folder-trust verdict for repo-local (project-scoped) LSP servers from `<cwd>/.grok/lsp.json`.
-    /// `false` drops them at load, `true` keeps them.
-    /// The shell caller resolves the verdict and threads it in; callers without a folder-trust decision pass `true`.
     pub project_lsp_trusted: bool,
     /// Fail `session.bind`s without an explicit toolset closed instead of widening to `default_tool_config`.
-    /// Set by sandbox-launched standalone servers; local/CLI embedders keep the default-catalog fallback.
     pub require_explicit_toolset: bool,
-    /// Confine `x.ai/fs/*` / `workspace.fs_*` resolution to the workspace root (reject `..`, absolute-outside-root, symlink escapes).
-    /// Default `false` (unconfined); set to `true` only by the workspace server on a remote sandbox, where the root is a real tenant boundary.
+    /// Confine `x.ai/fs/*` / `workspace.fs_*` resolution to the workspace root.
     pub confine_fs_to_workspace_root: bool,
-    /// MCP servers initialized for each admitted hub session bind.
+    /// MCP servers initialized for each session bind.
     pub bind_mcp: Option<BindMcpConfig>,
-    /// Whether hub tool calls wait for the session owner; resolved per host by
-    /// [`approval_gate_for`](crate::permission::approval_gate_for).
-    pub tool_approval: ToolApprovalGate,
-    /// Which host runs this server; decides whether the root's `FsChanged` producer is lit.
-    pub host_kind: crate::host_kind::WorkspaceHostKind,
-    /// The folder's per-command shell sandbox; `None` on hosts that do not sandbox commands (the
-    /// CLI, the remote sandbox server). The session factory must carry its launch hook.
-    pub sandbox: Option<Arc<crate::sandbox::WorkspaceSandbox>>,
 }
 /// Metadata a tool server announces so hub consumers can identify and route to it.
 /// Re-export of the protocol crate's single catalog of well-known registration-metadata keys; every field is optional and independently sourced.
@@ -953,42 +904,6 @@ pub fn merge_host_identity_metadata(
         ..Default::default()
     }
     .merge_into(metadata)
-}
-impl WorkspaceConfig {
-    /// Construct a minimal config suitable for proxy-mode workspaces where the workspace is used primarily as a ToolServer host.
-    pub fn new_for_proxy(
-        root_cwd: PathBuf,
-        session_factory: Arc<dyn SessionContextFactory>,
-        hub_config: HubConfig,
-        auth_provider: xai_computer_hub_sdk::SharedAuthProvider,
-        server_metadata: Option<serde_json::Value>,
-        status_config: crate::status_config::StatusConfig,
-        tool_config: ToolServerConfig,
-    ) -> Self {
-        Self {
-            root_cwd,
-            default_tool_config: tool_config,
-            respect_gitignore: false,
-            memory_config: None,
-            event_buffer_capacity: crate::config::DEFAULT_EVENT_BUFFER_CAPACITY,
-            session_factory,
-            hook_global_sources: vec![],
-            hook_project_sources: vec![],
-            skills_config: Default::default(),
-            plugin_discovery_config: Default::default(),
-            auth_provider: Some(auth_provider),
-            hub_config: Some(hub_config),
-            server_metadata,
-            project_lsp_trusted: true,
-            require_explicit_toolset: false,
-            confine_fs_to_workspace_root: false,
-            bind_mcp: None,
-            tool_approval: ToolApprovalGate::Off,
-            status_config,
-            host_kind: Default::default(),
-            sandbox: None,
-        }
-    }
 }
 /// Configuration for spawning a subagent session within a workspace.
 #[derive(Clone)]

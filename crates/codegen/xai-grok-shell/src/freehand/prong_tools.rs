@@ -217,7 +217,6 @@ pub async fn build_default_prong_tool_schemas(cwd: PathBuf, session_dir: PathBuf
             video_gen_config: Default::default(),
             app_builder_deployer_config: Default::default(),
             api_key_provider: None,
-            auth_provider: None,
             attribution_callback: None,
             system_reminder_tag: xai_grok_tools::reminders::DEFAULT_REMINDER_TAG,
         },
@@ -551,7 +550,6 @@ impl ProngToolkit {
                 video_gen_config: Default::default(),
                 app_builder_deployer_config: Default::default(),
                 api_key_provider: None,
-                auth_provider: None,
                 attribution_callback: None,
                 system_reminder_tag: xai_grok_tools::reminders::DEFAULT_REMINDER_TAG,
             },
@@ -975,7 +973,6 @@ async fn spawn_prong_permissions(
         None,
         crate::util::config::remember_tool_approvals_from_disk(),
         yolo_pin,
-        None,
     );
 
     if !yolo_mode {

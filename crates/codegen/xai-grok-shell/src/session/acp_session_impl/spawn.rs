@@ -430,32 +430,6 @@ pub(crate) async fn spawn_session_actor(
                 .as_ref()
                 .map(permission_resolution::deny_read_globs_from_config)
                 .unwrap_or_default();
-            let hub_permission = if xai_grok_workspace::permission::hitl_permission_live_enabled() {
-                let server = match workspace_ops.workspace_handle() {
-                    Some(handle) => handle.hub_server_blocking().await,
-                    None => None,
-                };
-                let transport = server
-                    .and_then(|server| xai_grok_workspace::permission::ToolServerPermissionTransport::from_session_id(
-                        server,
-                        session_info.id.0.as_ref(),
-                    ))
-                    .map(|t| {
-                        std::sync::Arc::new(t)
-                            as std::sync::Arc<
-                                dyn xai_grok_workspace::permission::PermissionHookTransport,
-                            >
-                    });
-                if transport.is_none() {
-                    tracing::debug!(
-                        session_id = %session_info.id.0,
-                        "hitl permission live enabled but no remote transport available; using local prompt"
-                    );
-                }
-                transport
-            } else {
-                None
-            };
             let (permissions, permission_events_rx) = xai_grok_workspace::permission::spawn_permission_manager_with_pin(
                 session_info.id.clone(),
                 gateway.clone(),
@@ -468,7 +442,6 @@ pub(crate) async fn spawn_session_actor(
                 session_client_identifier.clone(),
                 crate::util::config::remember_tool_approvals_from_disk(),
                 yolo_pin,
-                hub_permission,
             );
             if crate::util::config::auto_mode_session_active(
                 crate::util::config::auto_permission_mode_enabled_from_disk(),
@@ -1749,11 +1722,6 @@ pub(crate) async fn spawn_session_actor(
             enabled: background_workflows_enabled,
         },
     );
-    let obs_bridge = {
-        let sid = xai_tool_protocol::SessionId::new(&*session_info.id.0)
-            .unwrap_or_else(|_| xai_tool_protocol::SessionId::new("unknown").expect("valid"));
-        xai_computer_hub_sdk::ObservabilityBridge::new(None, sid)
-    };
     let config_load = spawn_step!("config_load");
     let mut effective_config = crate::config::load_effective_config()
         .ok()
@@ -2083,7 +2051,6 @@ pub(crate) async fn spawn_session_actor(
         events: crate::session::events::EventTracker::new(
             &crate::session::persistence::session_dir(&session_info),
         ),
-        observability_bridge: obs_bridge,
         current_turn_number: std::cell::Cell::new(0),
         turn_phases: std::sync::Arc::default(),
         last_recap_main_turn: std::cell::Cell::new(initial_last_recap_main_turn),
