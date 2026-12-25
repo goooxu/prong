@@ -178,44 +178,66 @@ fn default_bash_timeout_s() -> u64 {
     120
 }
 
+/// Trim surrounding whitespace and validate that a resolved API key / bearer token contains
+/// only printable non-whitespace ASCII characters before handing it to HTTP headers.
+/// Errors name only `source_label` and never include the secret value (aligned with upstream FreeHand #677).
+pub fn validate_bearer_token(raw: &str, source_label: &str) -> anyhow::Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| (0x21..=0x7E).contains(&b)) {
+        anyhow::bail!(
+            "Invalid API key from {source_label}; check the value for unexpected whitespace or non-ASCII characters."
+        );
+    }
+    Ok(trimmed.to_string())
+}
+
 impl FreehandEndpointConfig {
-    /// Resolve static bearer token synchronously (env/inline key; does not invoke `auth_provider`).
-    pub fn resolve_bearer(&self) -> Option<String> {
+    /// Resolve static bearer token and its diagnostic source label (without exposing the secret).
+    fn resolve_static_bearer_with_source(&self) -> Option<(String, String)> {
         if let Some(ref key) = self.api_key
             && !key.trim().is_empty()
         {
-            return Some(key.clone());
+            return Some((key.trim().to_string(), "api_key".to_string()));
         }
         if let Some(ref env_name) = self.api_key_env
             && let Ok(val) = std::env::var(env_name)
             && !val.trim().is_empty()
         {
-            return Some(val);
+            return Some((val.trim().to_string(), format!("env_key '{env_name}'")));
         }
         if self.auth_provider.is_none() && !self.is_custom_endpoint() {
             for candidate in ["OPENAI_API_KEY"] {
                 if let Ok(val) = std::env::var(candidate)
                     && !val.trim().is_empty()
                 {
-                    return Some(val);
+                    return Some((val.trim().to_string(), format!("env_key '{candidate}'")));
                 }
             }
         }
         None
     }
 
+    /// Resolve static bearer token synchronously (env/inline key; does not invoke `auth_provider`).
+    pub fn resolve_bearer(&self) -> Option<String> {
+        self.resolve_static_bearer_with_source()
+            .map(|(tok, _)| tok)
+    }
+
     /// Resolve active bearer token asynchronously, invoking `[auth_provider.<name>]`
     /// (with TTL cache) when configured and no static `api_key`/`env_key` shadows it.
     pub async fn resolve_bearer_async(&self) -> anyhow::Result<Option<String>> {
-        if let Some(static_key) = self.resolve_bearer() {
-            return Ok(Some(static_key));
+        if let Some((raw, source)) = self.resolve_static_bearer_with_source() {
+            return validate_bearer_token(&raw, &source).map(Some);
         }
         if let Some(ref provider) = self.auth_provider {
+            let source = format!("auth_provider '{}'", provider.name);
             match provider.ensure_fresh_token(None).await {
-                xai_grok_login::ProviderRefreshOutcome::Rotated(token) => return Ok(Some(token)),
+                xai_grok_login::ProviderRefreshOutcome::Rotated(token) => {
+                    return validate_bearer_token(&token, &source).map(Some);
+                }
                 xai_grok_login::ProviderRefreshOutcome::Unchanged => {
                     if let Some(tok) = provider.cached_token() {
-                        return Ok(Some(tok));
+                        return validate_bearer_token(&tok, &source).map(Some);
                     }
                     anyhow::bail!(
                         "auth_provider '{}' returned no cached token",
@@ -242,7 +264,8 @@ impl FreehandEndpointConfig {
     /// On HTTP 401, attempt a single re-mint via `[auth_provider.<name>]` (`GROK_AUTH_EXPIRED=1`).
     pub async fn recover_rejected_bearer(&self, rejected: &str) -> Option<String> {
         let provider = self.auth_provider.as_ref()?;
-        provider.recover_rejected_token(rejected).await
+        let fresh = provider.recover_rejected_token(rejected).await?;
+        validate_bearer_token(&fresh, &format!("auth_provider '{}'", provider.name)).ok()
     }
 
     /// True for self-hosted / custom endpoints that may run keyless.
