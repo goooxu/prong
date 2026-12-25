@@ -46,12 +46,6 @@ pub(crate) fn has_event_with(
     })
 }
 #[cfg(test)]
-pub(crate) fn noop_observability_bridge() -> xai_computer_hub_sdk::ObservabilityBridge {
-    xai_computer_hub_sdk::ObservabilityBridge::new(
-        None,
-        xai_tool_protocol::SessionId::new("test").expect("valid"),
-    )
-}
 #[cfg(test)]
 pub(crate) async fn test_agent_default() -> xai_grok_agent::Agent {
     test_agent_with_tools(vec![]).await
@@ -515,7 +509,6 @@ async fn create_test_actor_inner(
         plugin_registry: std::cell::RefCell::new(None),
         plugin_registry_handle: None,
         events: crate::session::events::EventTracker::new(std::path::Path::new("/tmp")),
-        observability_bridge: noop_observability_bridge(),
         current_turn_number: std::cell::Cell::new(0),
         turn_phases: std::sync::Arc::default(),
         last_recap_main_turn: std::cell::Cell::new(0),

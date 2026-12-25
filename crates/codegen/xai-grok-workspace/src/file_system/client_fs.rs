@@ -967,12 +967,15 @@ pub(crate) fn sweep_orphaned_staging(ws: &WorkspaceHandle) -> WorkspaceResult<us
 /// `None` when `WORKSPACE_CLIENT_FS_QUERIES` disables the client-fs ops: nothing is swept and no ticker runs.
 /// The GC task holds a `Weak` handle and exits when the workspace is dropped; the sweep holds a strong one for its bounded run.
 pub(crate) fn spawn_staged_upload_maintenance(
+    _ws: &WorkspaceHandle,
+) -> Option<(tokio::task::JoinHandle<usize>, tokio::task::JoinHandle<()>)> {
+    None
+}
+
+#[allow(dead_code)]
+fn _unused_staged_upload_placeholder(
     ws: &WorkspaceHandle,
 ) -> Option<(tokio::task::JoinHandle<usize>, tokio::task::JoinHandle<()>)> {
-    if !crate::hub_server::client_fs_queries_enabled() {
-        tracing::info!("client-fs staged upload maintenance disabled with the client-fs ops");
-        return None;
-    }
     let sweep_ws = ws.clone();
     let sweep = tokio::task::spawn_blocking(move || match sweep_orphaned_staging(&sweep_ws) {
         Ok(removed) => {

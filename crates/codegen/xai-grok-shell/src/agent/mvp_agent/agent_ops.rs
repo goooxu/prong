@@ -947,7 +947,7 @@ impl MvpAgent {
                 cfg.hub.url.as_deref(),
             )
         };
-        let auth_path = xai_grok_workspace::hub_auth::default_auth_path().ok();
+        let auth_path: Option<std::path::PathBuf> = None;
         let binary = crate::gateway_bridge::local_workspace_supervisor::resolve_workspace_server_bin()
             .ok();
         let agent_ref = LocalRef::new(self);

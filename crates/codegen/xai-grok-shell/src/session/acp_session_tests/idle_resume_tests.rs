@@ -328,7 +328,6 @@ async fn test_e2e_idle_resume_refreshes_model_metadata() {
                 plugin_registry: std::cell::RefCell::new(None),
                 plugin_registry_handle: None,
                 events: crate::session::events::EventTracker::new(std::path::Path::new("/tmp")),
-                observability_bridge: noop_observability_bridge(),
                 current_turn_number: std::cell::Cell::new(0),
                 turn_phases: std::sync::Arc::default(),
                 last_recap_main_turn: std::cell::Cell::new(0),

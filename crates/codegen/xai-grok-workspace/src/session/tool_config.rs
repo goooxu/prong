@@ -18,7 +18,6 @@ use xai_grok_tools::registry::types::{
 use xai_grok_tools::types::tool::ToolKind;
 /// Test helper: same as [`resolve_session_toolset_for_host`] with a default truncation config.
 /// Production binds go through `resolve_session_toolset_for_host` so a sandbox host can cap polls.
-#[cfg(test)]
 pub(crate) fn resolve_session_toolset(
     effective_tool_config: ToolServerConfig,
     capability_mode: CapabilityMode,
@@ -28,7 +27,7 @@ pub(crate) fn resolve_session_toolset(
     session_env: Arc<HashMap<String, String>>,
     session_id: &str,
     factory: &dyn SessionContextFactory,
-    local_registry: Option<xai_computer_hub_sdk::LocalRegistry>,
+    local_registry: Option<xai_grok_tools::registry::local_dispatch::LocalRegistry>,
     lsp: Option<std::sync::Arc<dyn xai_grok_tools::implementations::lsp::LspBackend>>,
     viewer_ctx: Option<xai_tool_runtime::WorkspaceViewerContext>,
     notification_handle: Option<xai_grok_tools::notification::types::ToolNotificationHandle>,
@@ -56,60 +55,6 @@ pub(crate) fn resolve_session_toolset(
     )?;
     Ok((effective, toolset, terminal_backend))
 }
-/// Same as [`resolve_session_toolset`], but a sandbox host caps task-output polls at 5k.
-/// Chat computer sessions are sandbox hosts. A CLI or desktop daemon keeps the 40k fallback.
-pub(crate) fn resolve_session_toolset_for_host(
-    effective_tool_config: ToolServerConfig,
-    capability_mode: CapabilityMode,
-    mcp_snapshot: &[ToolConfig],
-    hub_snapshot: &[ToolConfig],
-    cwd: PathBuf,
-    session_env: Arc<HashMap<String, String>>,
-    session_id: &str,
-    factory: &dyn SessionContextFactory,
-    local_registry: Option<xai_computer_hub_sdk::LocalRegistry>,
-    lsp: Option<std::sync::Arc<dyn xai_grok_tools::implementations::lsp::LspBackend>>,
-    viewer_ctx: Option<xai_tool_runtime::WorkspaceViewerContext>,
-    notification_handle: Option<xai_grok_tools::notification::types::ToolNotificationHandle>,
-    host_kind: crate::host_kind::WorkspaceHostKind,
-) -> WorkspaceResult<(
-    ToolServerConfig,
-    Arc<FinalizedToolset>,
-    crate::config::SessionTerminalBackend,
-)> {
-    let terminal_backend = factory.build_terminal_backend();
-    let (effective, toolset) = resolve_session_toolset_rebuild(
-        effective_tool_config,
-        capability_mode,
-        mcp_snapshot,
-        hub_snapshot,
-        cwd,
-        session_env,
-        session_id,
-        factory,
-        local_registry,
-        lsp,
-        viewer_ctx,
-        notification_handle,
-        terminal_backend.backend().clone(),
-        truncation_config_for_host(host_kind),
-    )?;
-    Ok((effective, toolset, terminal_backend))
-}
-/// `get_task_output` and `get_terminal_command_output` both look up this name.
-pub(crate) fn truncation_config_for_host(
-    host_kind: crate::host_kind::WorkspaceHostKind,
-) -> xai_grok_tools::types::context::TruncationConfig {
-    let mut truncation = xai_grok_tools::types::context::TruncationConfig::default();
-    if host_kind == crate::host_kind::WorkspaceHostKind::Sandbox {
-        truncation
-            .per_tool_max_output_bytes
-            .insert("get_command_or_subagent_output".to_string(), 5_000);
-    }
-    truncation
-}
-/// Toolset rebuild around an existing session-owned terminal backend. The backend is required so a resolve cannot orphan shell state by building a fresh one.
-/// Returns the unmodified baseline config; the finalized set is MCP/hub merge plus capability filter. External `kind: None` drops outside `All`; known baseline ids are backfilled first.
 pub(crate) fn resolve_session_toolset_rebuild(
     effective_tool_config: ToolServerConfig,
     capability_mode: CapabilityMode,
@@ -119,7 +64,7 @@ pub(crate) fn resolve_session_toolset_rebuild(
     session_env: Arc<HashMap<String, String>>,
     session_id: &str,
     factory: &dyn SessionContextFactory,
-    local_registry: Option<xai_computer_hub_sdk::LocalRegistry>,
+    local_registry: Option<xai_grok_tools::registry::local_dispatch::LocalRegistry>,
     lsp: Option<std::sync::Arc<dyn xai_grok_tools::implementations::lsp::LspBackend>>,
     viewer_ctx: Option<xai_tool_runtime::WorkspaceViewerContext>,
     notification_handle: Option<xai_grok_tools::notification::types::ToolNotificationHandle>,
@@ -339,16 +284,11 @@ static REGISTRY_TOOL_IDS: std::sync::LazyLock<Arc<std::collections::HashSet<Stri
 /// `state_path` is `<home>/sessions/<session_id>/` only when set; `session_folder` is `/tmp/sessions/…`, not the project cwd.
 /// The persistent-shell backend is built once per session and reused on every context build.
 pub struct WorkspaceSessionContextFactory {
-    auth: Option<xai_computer_hub_sdk::SharedAuthProvider>,
-    api_base_url: Option<String>,
     /// Resolved `$GROK_WORKSPACE_HOME` when tool-state persistence is enabled; `None` disables it.
-    /// Resolved once by the caller so the factory performs no per-build env reads.
     tool_state_home: Option<PathBuf>,
     /// The ids a pinned bind may name and this factory will serve.
     served_tool_ids: Arc<std::collections::HashSet<String>>,
-    /// The per-command sandbox seam (`xai_grok_tools::sandbox_launch`): handed to the terminal
-    /// backend and stored in `Resources` so every shell spawn goes through it. `None` runs
-    /// commands unwrapped.
+    /// Optional per-command sandbox seam.
     sandbox_launch: Option<xai_grok_tools::sandbox_launch::SandboxLaunchHook>,
 }
 impl Default for WorkspaceSessionContextFactory {
@@ -359,18 +299,6 @@ impl Default for WorkspaceSessionContextFactory {
 impl WorkspaceSessionContextFactory {
     pub fn new() -> Self {
         Self {
-            auth: None,
-            api_base_url: None,
-            tool_state_home: None,
-            served_tool_ids: REGISTRY_TOOL_IDS.clone(),
-            sandbox_launch: None,
-        }
-    }
-    /// Factory with auth: gen tools use the provider's live token.
-    pub fn with_auth(auth: xai_computer_hub_sdk::SharedAuthProvider, api_base_url: String) -> Self {
-        Self {
-            auth: Some(auth),
-            api_base_url: Some(api_base_url),
             tool_state_home: None,
             served_tool_ids: REGISTRY_TOOL_IDS.clone(),
             sandbox_launch: None,
@@ -456,58 +384,12 @@ impl SessionContextFactory for WorkspaceSessionContextFactory {
         let fs = Arc::new(xai_grok_tools::computer::local::LocalFs)
             as Arc<dyn xai_grok_tools::computer::types::AsyncFileSystem>;
         let notification_handle = xai_grok_tools::notification::ToolNotificationHandle::noop();
-        let (image_gen_config, video_gen_config, web_search_config, app_builder_deployer_config) =
-            if let (Some(auth), Some(url)) = (&self.auth, &self.api_base_url) {
-                let cred = auth.current();
-                match cred {
-                    xai_computer_hub_sdk::AuthCredential::Bearer { token, .. } => {
-                        let headers = build_proxy_headers(url);
-                        (
-                            ImageGenConfig::Enabled {
-                                api_key: Some(token.clone()),
-                                base_url: url.clone(),
-                                extra_headers: headers.clone(),
-                                image_gen_enabled: true,
-                                image_edit_enabled: true,
-                                model_override: None,
-                                edit_model_override: None,
-                                tier_restricted: false,
-                            },
-                            VideoGenConfig::Enabled {
-                                api_key: Some(token.clone()),
-                                base_url: url.clone(),
-                                extra_headers: headers.clone(),
-                                zdr_video_output_s3: None,
-                                tier_restricted: false,
-                                zdr_restricted: false,
-                            },
-                            WebSearchConfig::Enabled {
-                                api_key: token,
-                                base_url: url.clone(),
-                                model: default_web_search_model(),
-                                extra_headers: headers,
-                                alpha_test_key: None,
-                                allowed_domains: None,
-                                excluded_domains: None,
-                            },
-                            AppBuilderDeployerConfig::default(),
-                        )
-                    }
-                    _ => (
-                        ImageGenConfig::default(),
-                        VideoGenConfig::default(),
-                        WebSearchConfig::default(),
-                        AppBuilderDeployerConfig::default(),
-                    ),
-                }
-            } else {
-                (
-                    ImageGenConfig::default(),
-                    VideoGenConfig::default(),
-                    WebSearchConfig::default(),
-                    AppBuilderDeployerConfig::default(),
-                )
-            };
+        let (image_gen_config, video_gen_config, web_search_config, app_builder_deployer_config) = (
+            ImageGenConfig::default(),
+            VideoGenConfig::default(),
+            WebSearchConfig::default(),
+            AppBuilderDeployerConfig::default(),
+        );
         xai_grok_tools::registry::types::SessionContext {
             backend,
             fs,
@@ -528,7 +410,6 @@ impl SessionContextFactory for WorkspaceSessionContextFactory {
             video_gen_config,
             app_builder_deployer_config,
             api_key_provider: None,
-            auth_provider: self.auth.clone(),
             attribution_callback: None,
             system_reminder_tag: xai_grok_tools::reminders::DEFAULT_REMINDER_TAG,
         }
@@ -682,7 +563,6 @@ pub mod test_support {
                 video_gen_config: Default::default(),
                 app_builder_deployer_config: Default::default(),
                 api_key_provider: None,
-                auth_provider: None,
                 attribution_callback: None,
                 system_reminder_tag: xai_grok_tools::reminders::DEFAULT_REMINDER_TAG,
             }
@@ -800,6 +680,489 @@ mod tests {
         assert_eq!(HashMap::new(), caps);
     }
     #[tokio::test]
+    async fn resolve_session_toolset_empty_mcp_snapshot_is_noop_for_baseline() {
+        let factory = factory_for_test();
+        let cwd = PathBuf::from("/tmp");
+        let baseline = test_support::baseline_config();
+        let baseline_ids: Vec<String> = baseline.tools.iter().map(|t| t.id.clone()).collect();
+        let (eff, ts, _backend) = resolve_session_toolset(
+            baseline,
+            CapabilityMode::ReadWrite,
+            &[],
+            &[],
+            cwd,
+            empty_env(),
+            "main",
+            factory.as_ref(),
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("resolve");
+        assert_eq!(
+            eff.tools
+                .iter()
+                .map(|t| t.id.clone())
+                .collect::<Vec<String>>(),
+            baseline_ids
+        );
+        assert!(!ts.tool_definitions().is_empty());
+    }
+    #[tokio::test]
+    async fn resolve_session_toolset_mcp_merge_dedup_by_id_baseline_wins() {
+        let factory = factory_for_test();
+        let baseline = ToolServerConfig {
+            tools: vec![test_support::tc(
+                "GrokBuild:read_file",
+                Some(ToolKind::Read),
+            )],
+            behavior_preset: None,
+        };
+        let mut mcp_dup = test_support::tc("GrokBuild:read_file", Some(ToolKind::Read));
+        mcp_dup.name_override = Some("mcp_read".into());
+        let snapshot = vec![mcp_dup];
+        let (_eff, ts, _backend) = resolve_session_toolset(
+            baseline,
+            CapabilityMode::ReadWrite,
+            &snapshot,
+            &[],
+            PathBuf::from("/tmp"),
+            empty_env(),
+            "main",
+            factory.as_ref(),
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("resolve");
+        let defs = ts.tool_definitions();
+        let names: Vec<&str> = defs.iter().map(|d| d.function.name.as_str()).collect();
+        assert!(
+            names.contains(&"read_file"),
+            "baseline read_file must survive: {names:?}"
+        );
+        assert!(
+            !names.contains(&"mcp_read"),
+            "MCP duplicate must be skipped: {names:?}"
+        );
+    }
+    #[test]
+    fn backfill_tool_kinds_fills_known_kindless_ids_only() {
+        let kinds = HashMap::from([
+            ("GrokBuild:search_replace".to_owned(), ToolKind::Edit),
+            ("GrokBuild:read_file".to_owned(), ToolKind::Read),
+        ]);
+        let config = ToolServerConfig {
+            tools: vec![
+                test_support::tc("GrokBuild:search_replace", None),
+                test_support::tc("adhoc.opaque", None),
+                // Pre-set kinds must never be overwritten by the registry.
+                test_support::tc("GrokBuild:read_file", Some(ToolKind::Search)),
+            ],
+            behavior_preset: Some("current".to_owned()),
+        };
+        let backfilled = backfill_tool_kinds(&config, &kinds);
+        let kind_of = |id: &str| {
+            backfilled
+                .tools
+                .iter()
+                .find(|t| t.id == id)
+                .expect("tool present")
+                .kind
+        };
+        assert_eq!(kind_of("GrokBuild:search_replace"), Some(ToolKind::Edit));
+        assert_eq!(
+            kind_of("adhoc.opaque"),
+            None,
+            "ids unknown to the registry stay kind-less"
+        );
+        assert_eq!(
+            kind_of("GrokBuild:read_file"),
+            Some(ToolKind::Search),
+            "an explicit kind wins over the registry's"
+        );
+        assert_eq!(backfilled.behavior_preset.as_deref(), Some("current"));
+    }
+    /// Regression: pinned server-bind toolsets arrive kind-less (the gRPC `ToolConfigEntry` has no kind field).
+    /// Every baseline entry used to bypass the capability filter, so a `read_only` sub-agent kept edit and execute tools.
+    /// The registry backfill must restore the filter.
+    #[tokio::test]
+    async fn resolve_session_toolset_readonly_filters_kindless_pinned_tools() {
+        let factory = factory_for_test();
+        let baseline = ToolServerConfig {
+            tools: vec![
+                test_support::tc("GrokBuild:read_file", None),
+                test_support::tc("GrokBuild:grep", None),
+                test_support::tc("GrokBuild:list_dir", None),
+                test_support::tc("GrokBuild:search_replace", None),
+                test_support::tc("GrokBuild:run_terminal_cmd", None),
+            ],
+            behavior_preset: None,
+        };
+        let (eff, ts, _backend) = resolve_session_toolset(
+            baseline,
+            CapabilityMode::ReadOnly,
+            &[],
+            &[],
+            PathBuf::from("/tmp"),
+            empty_env(),
+            "main",
+            factory.as_ref(),
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("resolve");
+        assert!(eff.tools.iter().all(|t| t.kind.is_none()));
+        let names: Vec<String> = ts
+            .tool_definitions()
+            .into_iter()
+            .map(|d| d.function.name)
+            .collect();
+        for kept in ["read_file", "grep", "list_dir"] {
+            assert!(
+                names.iter().any(|n| n == kept),
+                "{kept} must survive ReadOnly: {names:?}"
+            );
+        }
+        for dropped in ["search_replace", "run_terminal_cmd"] {
+            assert!(
+                !names.iter().any(|n| n == dropped),
+                "{dropped} must be dropped under ReadOnly: {names:?}"
+            );
+        }
+    }
+    #[test]
+    fn resolve_session_toolset_mcp_edit_dropped_under_readonly() {
+        let baseline = ToolServerConfig {
+            tools: vec![test_support::tc(
+                "GrokBuild:read_file",
+                Some(ToolKind::Read),
+            )],
+            behavior_preset: None,
+        };
+        let mcp_edit = test_support::tc("mcp.editor", Some(ToolKind::Edit));
+        let filtered = merge_and_filter(
+            &baseline,
+            &[mcp_edit],
+            &[],
+            CapabilityMode::ReadOnly,
+            "test",
+        );
+        assert!(!filtered.tools.iter().any(|t| t.id == "mcp.editor"));
+    }
+    #[tokio::test]
+    async fn resolve_session_toolset_mcp_kind_none_dropped_under_readonly() {
+        let factory = factory_for_test();
+        let baseline = ToolServerConfig {
+            tools: vec![
+                test_support::tc("GrokBuild:read_file", Some(ToolKind::Read)),
+                test_support::tc("baseline.opaque", None),
+            ],
+            behavior_preset: None,
+        };
+        let mcp = vec![test_support::tc("mcp.opaque", None)];
+        let filtered = merge_and_filter(
+            &baseline,
+            &mcp,
+            &[],
+            CapabilityMode::ReadOnly,
+            "test_session",
+        );
+        let kept_ids: Vec<&str> = filtered.tools.iter().map(|t| t.id.as_str()).collect();
+        assert!(
+            kept_ids.contains(&"baseline.opaque"),
+            "baseline kind: None must survive ReadOnly: {kept_ids:?}"
+        );
+        assert!(
+            !kept_ids.contains(&"mcp.opaque"),
+            "MCP kind: None MUST be dropped under ReadOnly: {kept_ids:?}"
+        );
+        assert!(
+            kept_ids.contains(&"GrokBuild:read_file"),
+            "baseline Read kind must survive ReadOnly: {kept_ids:?}"
+        );
+        let _ = factory;
+    }
+    #[tokio::test]
+    async fn resolve_session_toolset_mcp_kind_none_kept_under_all() {
+        let baseline = ToolServerConfig {
+            tools: vec![],
+            behavior_preset: None,
+        };
+        let mcp = vec![test_support::tc("mcp.opaque", None)];
+        let filtered = merge_and_filter(&baseline, &mcp, &[], CapabilityMode::All, "test_session");
+        let kept_ids: Vec<&str> = filtered.tools.iter().map(|t| t.id.as_str()).collect();
+        assert!(
+            kept_ids.contains(&"mcp.opaque"),
+            "All mode keeps MCP kind: None: {kept_ids:?}"
+        );
+    }
+    #[tokio::test]
+    async fn resolve_session_toolset_mcp_name_override_collision_skipped() {
+        let baseline = ToolServerConfig {
+            tools: vec![],
+            behavior_preset: None,
+        };
+        let mut mcp_a = test_support::tc("mcp.tool_a", Some(ToolKind::Read));
+        mcp_a.name_override = Some("shared_name".into());
+        let mut mcp_b = test_support::tc("mcp.tool_b", Some(ToolKind::Read));
+        mcp_b.name_override = Some("shared_name".into());
+        let mcp = vec![mcp_a, mcp_b];
+        let filtered = merge_and_filter(
+            &baseline,
+            &mcp,
+            &[],
+            CapabilityMode::ReadOnly,
+            "test_session",
+        );
+        let ids: Vec<&str> = filtered.tools.iter().map(|t| t.id.as_str()).collect();
+        assert!(ids.contains(&"mcp.tool_a"), "first wins: {ids:?}");
+        assert!(
+            !ids.contains(&"mcp.tool_b"),
+            "duplicate name dropped: {ids:?}"
+        );
+    }
+    #[test]
+    fn hub_tool_merged_into_empty_baseline() {
+        let baseline = ToolServerConfig {
+            tools: vec![],
+            behavior_preset: None,
+        };
+        let hub = vec![test_support::tc("hub:remote_exec", None)];
+        let filtered = merge_and_filter(&baseline, &[], &hub, CapabilityMode::All, "test");
+        let ids: Vec<&str> = filtered.tools.iter().map(|t| t.id.as_str()).collect();
+        assert!(
+            ids.contains(&"hub:remote_exec"),
+            "remote tool should appear under All mode: {ids:?}"
+        );
+    }
+    #[test]
+    fn hub_tool_dropped_under_readonly_because_kind_none() {
+        let baseline = ToolServerConfig {
+            tools: vec![test_support::tc(
+                "GrokBuild:read_file",
+                Some(ToolKind::Read),
+            )],
+            behavior_preset: None,
+        };
+        let hub = vec![test_support::tc("hub:remote_exec", None)];
+        let filtered = merge_and_filter(&baseline, &[], &hub, CapabilityMode::ReadOnly, "test");
+        let ids: Vec<&str> = filtered.tools.iter().map(|t| t.id.as_str()).collect();
+        assert!(
+            !ids.contains(&"hub:remote_exec"),
+            "hub kind: None MUST be dropped under ReadOnly: {ids:?}"
+        );
+    }
+    #[test]
+    fn hub_tool_dedup_baseline_wins() {
+        let baseline = ToolServerConfig {
+            tools: vec![test_support::tc("hub:read_file", Some(ToolKind::Read))],
+            behavior_preset: None,
+        };
+        let hub = vec![test_support::tc("hub:read_file", None)];
+        let filtered = merge_and_filter(&baseline, &[], &hub, CapabilityMode::All, "test");
+        let count = filtered
+            .tools
+            .iter()
+            .filter(|t| t.id == "hub:read_file")
+            .count();
+        assert_eq!(count, 1, "duplicate should be deduped");
+    }
+    #[test]
+    fn hub_tool_dedup_mcp_wins_over_hub() {
+        let baseline = ToolServerConfig {
+            tools: vec![],
+            behavior_preset: None,
+        };
+        let mcp = vec![test_support::tc("hub:shared_tool", Some(ToolKind::Read))];
+        let hub = vec![test_support::tc("hub:shared_tool", None)];
+        let filtered = merge_and_filter(&baseline, &mcp, &hub, CapabilityMode::All, "test");
+        let count = filtered
+            .tools
+            .iter()
+            .filter(|t| t.id == "hub:shared_tool")
+            .count();
+        assert_eq!(count, 1, "MCP wins; hub duplicate skipped");
+        let tool = filtered
+            .tools
+            .iter()
+            .find(|t| t.id == "hub:shared_tool")
+            .unwrap();
+        assert_eq!(tool.kind, Some(ToolKind::Read));
+    }
+    #[test]
+    fn hub_tool_name_collision_with_baseline_skipped() {
+        let baseline = ToolServerConfig {
+            tools: vec![test_support::tc(
+                "GrokBuild:read_file",
+                Some(ToolKind::Read),
+            )],
+            behavior_preset: None,
+        };
+        let mut hub_tool = test_support::tc("hub:read_file_v2", None);
+        hub_tool.name_override = Some("read_file".into());
+        let hub = vec![hub_tool];
+        let filtered = merge_and_filter(&baseline, &[], &hub, CapabilityMode::All, "test");
+        let ids: Vec<&str> = filtered.tools.iter().map(|t| t.id.as_str()).collect();
+        assert!(
+            !ids.contains(&"hub:read_file_v2"),
+            "remote tool with colliding client name must be skipped: {ids:?}"
+        );
+    }
+    #[test]
+    fn empty_hub_snapshot_is_noop() {
+        let baseline = test_support::baseline_config();
+        let baseline_ids: Vec<String> = baseline.tools.iter().map(|t| t.id.clone()).collect();
+        let filtered = merge_and_filter(&baseline, &[], &[], CapabilityMode::ReadWrite, "test");
+        let filtered_ids: Vec<String> = filtered.tools.iter().map(|t| t.id.clone()).collect();
+        assert_eq!(filtered_ids, baseline_ids);
+    }
+    #[test]
+    fn tool_state_enabled_only_true_enables() {
+        let _guard = super::TOOL_STATE_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let var = "GROK_WORKSPACE_TOOL_STATE_ENABLED";
+        unsafe { std::env::remove_var(var) };
+        assert!(!tool_state_enabled(), "unset → disabled");
+        unsafe { std::env::set_var(var, "false") };
+        assert!(!tool_state_enabled(), "false → disabled");
+        unsafe { std::env::set_var(var, "1") };
+        assert!(!tool_state_enabled(), "1 → disabled (only \"true\")");
+        unsafe { std::env::set_var(var, "true") };
+        assert!(tool_state_enabled(), "true → enabled");
+        unsafe { std::env::remove_var(var) };
+    }
+    /// With a tool-state home set, state is rooted at `<home>/sessions/<session_id>/tool_state.json` and the dir is created.
+    #[test]
+    fn factory_resolves_session_keyed_state_path_when_home_set() {
+        let home = tempfile::TempDir::new().unwrap();
+        let factory =
+            WorkspaceSessionContextFactory::new().with_tool_state_home(home.path().to_path_buf());
+        let p = factory.resolve_state_path("sess-1");
+        assert_eq!(
+            p,
+            home.path()
+                .join("sessions")
+                .join("sess-1")
+                .join("tool_state.json")
+        );
+        assert!(
+            home.path().join("sessions").join("sess-1").is_dir(),
+            "the session dir must be created so the persistence writer can rename into it"
+        );
+    }
+    /// Without a tool-state home, `state_path` stays empty (legacy behavior).
+    #[test]
+    fn factory_state_path_empty_when_home_unset() {
+        let factory = WorkspaceSessionContextFactory::new();
+        assert_eq!(factory.resolve_state_path("sess-1"), PathBuf::new());
+    }
+    #[test]
+    fn factory_session_folder_is_tmp_sessions_not_project_cwd() {
+        let cwd = PathBuf::from("/workspace");
+        let folder = WorkspaceSessionContextFactory::resolve_session_folder("sess-1");
+        let expected = PathBuf::from("/tmp/sessions/sess-1");
+        assert_eq!(folder, expected);
+        assert!(folder.is_dir());
+        assert!(!folder.starts_with(&cwd));
+        assert_eq!(
+            folder.join("terminal").join("call-42.log"),
+            PathBuf::from("/tmp/sessions/sess-1/terminal/call-42.log")
+        );
+    }
+    #[test]
+    fn factory_session_folder_sanitizes_and_isolates_ids() {
+        let sessions = PathBuf::from("/tmp/sessions");
+        let hostile = WorkspaceSessionContextFactory::resolve_session_folder("../../etc");
+        assert!(hostile.starts_with(&sessions));
+        assert_eq!(hostile.parent(), Some(sessions.as_path()));
+        assert_ne!(hostile, sessions.join("etc"));
+        let a = WorkspaceSessionContextFactory::resolve_session_folder("sess/1");
+        let b = WorkspaceSessionContextFactory::resolve_session_folder("sess_1");
+        assert_ne!(a, b);
+        let empty = WorkspaceSessionContextFactory::resolve_session_folder("");
+        assert_eq!(empty.parent(), Some(sessions.as_path()));
+        assert!(
+            empty
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|s| s.starts_with("anon-"))
+        );
+        let uuid = "019f3c0a-e2c2-79a3-908d-e8a8f088fe52";
+        assert_eq!(
+            WorkspaceSessionContextFactory::resolve_session_folder(uuid),
+            sessions.join(uuid)
+        );
+    }
+    #[test]
+    fn ensure_session_dir_shared_by_state_and_session_folder() {
+        let home = tempfile::TempDir::new().unwrap();
+        let (under_home, ok) = ensure_session_dir(home.path(), "shared-id");
+        assert!(ok.is_ok());
+        assert_eq!(under_home, home.path().join("sessions").join("shared-id"));
+        assert!(under_home.is_dir());
+        let (under_tmp, ok) = ensure_session_dir(std::path::Path::new("/tmp"), "shared-id");
+        assert!(ok.is_ok());
+        assert_eq!(under_tmp, PathBuf::from("/tmp/sessions/shared-id"));
+        assert!(under_tmp.is_dir());
+    }
+    /// A hostile `session_id` (`../../etc`) is sanitized to a single safe segment and cannot traverse outside `<home>/sessions/`.
+    #[test]
+    fn factory_sanitizes_malicious_session_id_no_traversal() {
+        let home = tempfile::TempDir::new().unwrap();
+        let factory =
+            WorkspaceSessionContextFactory::new().with_tool_state_home(home.path().to_path_buf());
+        let sessions = home.path().join("sessions");
+        let p = factory.resolve_state_path("../../etc");
+        assert!(
+            p.starts_with(&sessions),
+            "state path escaped sessions/: {}",
+            p.display()
+        );
+        let session_dir = p.parent().expect("state path has a parent dir");
+        assert_eq!(
+            session_dir.parent(),
+            Some(sessions.as_path()),
+            "session dir must be a direct child of sessions/, got {}",
+            session_dir.display()
+        );
+        let seg = session_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .expect("segment is valid utf-8");
+        assert!(
+            seg.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'),
+            "sanitized segment must contain no path separators or dots: {seg:?}"
+        );
+        assert!(
+            session_dir.is_dir(),
+            "the confined session dir must be the only thing created"
+        );
+    }
+    /// Sanitization is injective: ids that substitute to the same base string still map to distinct directories (the appended digest differs).
+    /// Already-safe ids map to themselves.
+    #[test]
+    fn sanitize_session_id_is_injective() {
+        assert_eq!(super::sanitize_session_id("sess-1_a"), "sess-1_a");
+        assert_ne!(
+            super::sanitize_session_id("sess/1"),
+            super::sanitize_session_id("sess_1"),
+            "substitution collisions must be disambiguated"
+        );
+        assert_ne!(
+            super::sanitize_session_id("sess/1"),
+            super::sanitize_session_id("sess.1"),
+        );
+        assert!(super::sanitize_session_id("").starts_with("anon-"));
+    }
+    /// A toolset rebuilt for the SAME session rehydrates persisted state from disk; a DIFFERENT session_id cold-starts with no cross-contamination.
+        #[tokio::test]
     async fn resolve_session_toolset_empty_mcp_snapshot_is_noop_for_baseline() {
         let factory = factory_for_test();
         let cwd = PathBuf::from("/tmp");
