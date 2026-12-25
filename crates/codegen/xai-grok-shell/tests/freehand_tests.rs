@@ -881,6 +881,18 @@ async fn prong_default_mode_registers_all_17_grok_tools() {
 }
 
 #[test]
+fn reported_task_completions_state_tracks_consumed_background_tasks() {
+    use xai_grok_tools::reminders::task_completion::ReportedTaskCompletions;
+
+    let mut reported = ReportedTaskCompletions::default();
+    assert!(!reported.is_reported("call-bg-1"));
+    assert!(reported.mark_reported("call-bg-1"), "first mark should return true");
+    assert!(reported.is_reported("call-bg-1"), "consumed task must be detected as reported");
+    assert!(!reported.mark_reported("call-bg-1"), "second mark must be a no-op");
+    assert!(!reported.is_reported("call-bg-2"), "unconsumed sibling task must stay unreported");
+}
+
+#[test]
 fn prong_default_session_writes_17_tool_prompt_separate_from_freehand() {
     use xai_grok_shell::freehand::SessionMode;
     use xai_grok_shell::freehand::store::create_session_for_mode_in;
