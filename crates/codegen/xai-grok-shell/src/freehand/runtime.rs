@@ -394,15 +394,19 @@ impl FreehandAgent {
             }
             _ => String::new(),
         };
-        format!(
-            "[harness] turn {} | context {}{} | total in {} out {} | elapsed {}",
+        let base = format!(
+            "[harness] turn {} | context {}{} | total in {} out {}",
             self.meta.turn,
             format_compact_tokens(used),
             window_part,
             format_compact_tokens(self.meta.input_tokens),
             format_compact_tokens(self.meta.output_tokens),
-            format_compact_elapsed(self.elapsed_secs())
-        )
+        );
+        if self.mode == SessionMode::Prong {
+            base
+        } else {
+            format!("{base} | elapsed {}", format_compact_elapsed(self.elapsed_secs()))
+        }
     }
 
     /// Execute one full interactive/headless user turn (model <-> tool loop until

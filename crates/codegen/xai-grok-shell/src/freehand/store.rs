@@ -60,7 +60,7 @@ Security review: tool calls are checked against local permission rules and autom
 
 Your editable context lives at {transcript_path}. The harness saves it after every turn. If you edit it to prune or summarize stale context, your edited version is sent on the next call (invalid JSON or API rejections automatically roll back).
 
-After each turn the harness appends a single `[harness]` meter line with turn count, context size, token totals, and elapsed time. When finished, reply without calling a tool and clearly state what changed and where."#;
+After each turn the harness appends a single `[harness]` meter line with turn count, context size, and token totals. When finished, reply without calling a tool and clearly state what changed and where."#;
 
 /// Upstream-compatible `session.json` manifest.
 #[derive(Debug, Clone, Serialize, Deserialize)]
