@@ -90,7 +90,7 @@ When merging upstream commits, always preserve these Prong invariants:
   - Idle start + exit (even hard `SIGKILL`) across all 3 modes creates zero session files/dirs and zero `active_sessions.{json,lock}`.
   - `--grok` sessions materialize lazily on disk only on the first real user prompt.
   - Bare `prong -r` opens the cwd-scoped interactive session picker directly without allocating a `session_id` or touching disk; delete uses `d` (NFS-safe tombstone rename, `Ctrl+D` removed) and `Esc` exits cleanly.
-  - In-session `/resume`, `/new`, `/delete`, `Ctrl+N`, and session-picker `Ctrl+R` were physically deleted *(scrollback-only opt-in mouse-reporting toggle `Ctrl+R` / `/toggle-mouse-reporting` remains when configured)*.
+  - In-session `/resume`, `/new`, `/delete`, `Ctrl+N`, `Ctrl+R`, and dead Fullscreen `ToggleMouseCapture` / `/toggle-mouse-reporting` were physically deleted.
 - `crates/codegen/xai-grok-pager/src/views/modal.rs`: Pruned deleted features from `/help` (`default_palette_entries`) and retained `/fork`, `/rewind`, `/rename`, `/session-info`, `/copy`, `/compact`, `/context`, `/history`, `/recap`, `/model`, `/effort`, `/multiline` (plus `--grok`-only `/hooks`, `/skills`, `/config-agents`); `/context-window` and `/goal` are available as slash commands.
 
 ### 4.2 Single Permission Mode (Auto-Review) & Security Fixes

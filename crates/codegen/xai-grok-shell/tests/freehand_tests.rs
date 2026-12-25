@@ -1799,3 +1799,36 @@ fn journal_export_filters_rewound_turns_while_keeping_post_rewind_history() {
     assert!(!md.contains("bad turn to rewind"), "rewound turn must be excluded: {md}");
     assert!(!md.contains("bad reply"), "rewound reply must be excluded: {md}");
 }
+
+#[test]
+fn journal_export_preserves_conversation_across_files_only_rewind() {
+    use xai_grok_shell::freehand::SessionMode;
+    use xai_grok_shell::freehand::store::{
+        append_journal_event, create_session_for_mode_in, export_markdown_for_mode,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path().join("repo");
+    fs::create_dir_all(&cwd).unwrap();
+    let dir = create_session_for_mode_in(
+        SessionMode::Prong,
+        tmp.path(),
+        &cwd,
+        &sample_endpoint(),
+        true,
+        Some("files-only-rewind"),
+    )
+    .unwrap();
+
+    for ev in [
+        json!({"ts": 1.0, "turn": 0, "kind": "user", "text": "check repo"}),
+        json!({"ts": 2.0, "turn": 1, "kind": "assistant", "text": "all checked"}),
+        json!({"ts": 3.0, "turn": 1, "kind": "rewind", "mode": "FilesOnly", "users": 0}),
+    ] {
+        append_journal_event(&dir, &ev).unwrap();
+    }
+
+    let md = export_markdown_for_mode(&dir, SessionMode::Prong).unwrap();
+    assert!(md.contains("check repo"), "FilesOnly rewind must NOT drop user prompt: {md}");
+    assert!(md.contains("all checked"), "FilesOnly rewind must NOT drop assistant reply: {md}");
+}

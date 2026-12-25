@@ -1026,6 +1026,10 @@ pub fn filter_journal_after_rewinds(events: Vec<Value>) -> Vec<Value> {
     for ev in events {
         let kind = ev.get("kind").and_then(Value::as_str).unwrap_or("");
         if kind == "rewind" {
+            // A `FilesOnly` rewind restores workspace files without rolling back conversation history.
+            if ev.get("mode").and_then(Value::as_str) == Some("FilesOnly") {
+                continue;
+            }
             let keep = ev
                 .get("users")
                 .and_then(Value::as_u64)
@@ -1142,10 +1146,7 @@ pub fn export_markdown_for_mode(session_dir: &Path, mode: SessionMode) -> Result
                             "### Tool Call (`bash`)\n\n```sh\n$ {cmd}\n```\n\n"
                         ));
                     } else {
-                        let args = ev
-                            .get("args")
-                            .and_then(Value::as_str)
-                            .unwrap_or("{}");
+                        let args = ev.get("args").and_then(Value::as_str).unwrap_or("{}");
                         md.push_str(&format!(
                             "### Tool Call (`{tool}`)\n\n```json\n{args}\n```\n\n"
                         ));

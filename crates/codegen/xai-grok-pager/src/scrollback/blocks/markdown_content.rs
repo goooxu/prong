@@ -284,6 +284,7 @@ impl MarkdownContent {
             let state = self.state.get_mut();
             state.renderer.set_pretty(!raw);
             state.renderer.render(Some(get_syntect()));
+            state.render_dirty = false;
             // set_pretty resets renderer frozen state
             state.frozen_pre_wrap_count = 0;
             state.frozen_wrapped_count = 0;

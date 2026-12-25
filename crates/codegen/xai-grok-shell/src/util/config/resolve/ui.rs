@@ -93,58 +93,6 @@ pub fn resolve_collapsed_edit_blocks(
     )
 }
 
-/// When enabled, the pager registers `Ctrl+R` (scrollback-focused only) so the user can flip terminal mouse capture. Turning capture off hands selection back to the terminal for native click-drag copy/paste.
-/// Precedence: `GROK_MOUSE_REPORTING_TOGGLE` env > `[ui] mouse_reporting_toggle` > the parsed [`UiConfig`] field > default (`false`). The [`UiConfig`] fallback defends against a partial deserialize.
-/// [`UiConfig`]: crate::agent::config::UiConfig
-pub fn resolve_mouse_reporting_toggle(
-    effective_config: Option<&TomlValue>,
-    _ui: &crate::agent::config::UiConfig,
-) -> crate::agent::config::Resolved<bool> {
-    use crate::agent::config::BoolFlag;
-    let from_effective = effective_config
-        .and_then(|c| c.get("ui"))
-        .and_then(|ui| ui.get("mouse_reporting_toggle"))
-        .and_then(|v| v.as_bool());
-    BoolFlag::env("GROK_MOUSE_REPORTING_TOGGLE")
-        .config(from_effective)
-        .resolve()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    // Assumes GROK_MOUSE_REPORTING_TOGGLE is unset in the test env.
-    #[test]
-    fn resolve_mouse_reporting_toggle_defaults_off() {
-        use crate::agent::config::{ConfigSource, UiConfig};
-        let resolved = resolve_mouse_reporting_toggle(None, &UiConfig::default());
-        assert!(!resolved.value);
-        assert_eq!(resolved.source, ConfigSource::Default);
-    }
-
-    #[test]
-    fn resolve_mouse_reporting_toggle_reads_effective_config() {
-        use crate::agent::config::{ConfigSource, UiConfig};
-        let effective: TomlValue = toml::from_str("[ui]\nmouse_reporting_toggle = true\n").unwrap();
-        let resolved = resolve_mouse_reporting_toggle(Some(&effective), &UiConfig::default());
-        assert!(resolved.value);
-        assert_eq!(resolved.source, ConfigSource::Config);
-    }
-
-    #[test]
-    fn resolve_mouse_reporting_toggle_falls_back_to_ui_struct() {
-        use crate::agent::config::UiConfig;
-        let ui = UiConfig {
-            mouse_reporting_toggle: Some(true),
-            ..UiConfig::default()
-        };
-        // With no effective config, the parsed struct field is the fallback layer
-        let resolved = resolve_mouse_reporting_toggle(None, &ui);
-        assert!(resolved.value);
-    }
-}
-
 #[cfg(test)]
 mod show_thinking_blocks_tests {
     use super::*;

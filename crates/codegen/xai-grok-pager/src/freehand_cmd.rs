@@ -28,7 +28,11 @@ pub fn run_export(args: ExportArgs) -> Result<()> {
             md.len()
         );
     } else {
-        io::stdout().write_all(md.as_bytes())?;
+        if let Err(err) = io::stdout().write_all(md.as_bytes())
+            && err.kind() != io::ErrorKind::BrokenPipe
+        {
+            return Err(err.into());
+        }
     }
     Ok(())
 }

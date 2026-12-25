@@ -78,8 +78,14 @@ pub fn run(args: ExportArgs) -> Result<()> {
             lines
         );
     } else {
-        std::io::stdout().write_all(md.as_bytes())?;
-        std::io::stdout().write_all(b"\n")?;
+        let mut stdout = std::io::stdout();
+        if let Err(err) = stdout
+            .write_all(md.as_bytes())
+            .and_then(|()| stdout.write_all(b"\n"))
+            && err.kind() != std::io::ErrorKind::BrokenPipe
+        {
+            return Err(err.into());
+        }
     }
 
     Ok(())
