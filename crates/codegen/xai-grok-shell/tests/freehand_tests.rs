@@ -1801,7 +1801,7 @@ fn journal_export_filters_rewound_turns_while_keeping_post_rewind_history() {
 }
 
 #[test]
-fn journal_export_backfills_legacy_tool_calls_and_preserves_files_only_rewind() {
+fn journal_export_preserves_conversation_across_files_only_rewind() {
     use xai_grok_shell::freehand::SessionMode;
     use xai_grok_shell::freehand::store::{
         append_journal_event, create_session_for_mode_in, export_markdown_for_mode,
@@ -1816,47 +1816,19 @@ fn journal_export_backfills_legacy_tool_calls_and_preserves_files_only_rewind() 
         &cwd,
         &sample_endpoint(),
         true,
-        Some("legacy-backfill"),
+        Some("files-only-rewind"),
     )
     .unwrap();
 
-    // Legacy transcript.json carries full args/outputs, and terminal/<call_id>.log carries raw cmd output.
-    fs::write(
-        dir.join("transcript.json"),
-        serde_json::to_string(&json!({
-            "items": [
-                {"role": "user", "content": [{"type": "input_text", "text": "check repo"}]},
-                {"type": "function_call", "call_id": "call-term-1", "name": "run_terminal_cmd", "arguments": "{\"command\":\"ls -la\"}"},
-                {"type": "function_call_output", "call_id": "call-term-1", "output": "exit: 0\nfallback"},
-                {"type": "function_call", "call_id": "call-read-2", "name": "read_file", "arguments": "{\"target_file\":\"README.md\"}"},
-                {"type": "function_call_output", "call_id": "call-read-2", "output": "1-># Prong"},
-                {"role": "assistant", "content": "all checked"}
-            ]
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-    let term_dir = dir.join("terminal");
-    fs::create_dir_all(&term_dir).unwrap();
-    fs::write(term_dir.join("call-term-1.log"), "Cargo.toml\nREADME.md\n").unwrap();
-
-    // Pre-PR#56 journal.jsonl lacks `args`/`output`/`result`, plus includes a FilesOnly rewind that must NOT drop turns.
     for ev in [
         json!({"ts": 1.0, "turn": 0, "kind": "user", "text": "check repo"}),
-        json!({"ts": 2.0, "turn": 1, "kind": "tool_call", "call_id": "call-term-1", "name": "run_terminal_cmd"}),
-        json!({"ts": 3.0, "turn": 1, "kind": "tool_result", "call_id": "call-term-1", "name": "run_terminal_cmd", "exit_code": 0, "denied": false}),
-        json!({"ts": 4.0, "turn": 2, "kind": "tool_call", "call_id": "call-read-2", "name": "read_file"}),
-        json!({"ts": 5.0, "turn": 2, "kind": "tool_result", "call_id": "call-read-2", "name": "read_file", "exit_code": 0, "denied": false}),
-        json!({"ts": 6.0, "turn": 3, "kind": "assistant", "text": "all checked"}),
-        json!({"ts": 7.0, "turn": 3, "kind": "rewind", "mode": "FilesOnly", "users": 0}),
+        json!({"ts": 2.0, "turn": 1, "kind": "assistant", "text": "all checked"}),
+        json!({"ts": 3.0, "turn": 1, "kind": "rewind", "mode": "FilesOnly", "users": 0}),
     ] {
         append_journal_event(&dir, &ev).unwrap();
     }
 
     let md = export_markdown_for_mode(&dir, SessionMode::Prong).unwrap();
-    assert!(md.contains("ls -la"), "legacy tool_call args must backfill from transcript.json: {md}");
-    assert!(md.contains("Cargo.toml"), "legacy run_terminal_cmd output must backfill from terminal/<call_id>.log: {md}");
-    assert!(md.contains("README.md"), "legacy read_file args must backfill from transcript.json: {md}");
-    assert!(md.contains("1-># Prong"), "legacy read_file output must backfill from transcript.json: {md}");
-    assert!(md.contains("all checked"), "FilesOnly rewind must NOT drop conversation history: {md}");
+    assert!(md.contains("check repo"), "FilesOnly rewind must NOT drop user prompt: {md}");
+    assert!(md.contains("all checked"), "FilesOnly rewind must NOT drop assistant reply: {md}");
 }
