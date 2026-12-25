@@ -9,7 +9,7 @@ This document maps Prong's `--freehand` session mode and default `prong` session
 - **Upstream repository:** `https://github.com/microsoft/FreeHand`
 - **Initial migration baseline:** `3a712af82a5a` (`2026-12-18`, `main`)
 - **Latest audited upstream commit:** `d1b0e38f9e0e` (`2026-12-24`, `main`; ported applicable fixes `#676`, `#677` in PR #54)
-- **Prong branch snapshot:** `main` + PR #56 (PRs #1–#56)
+- **Prong branch snapshot:** `main` (`v0.1.8`, PRs #1–#61 merged)
 - **Upstream license:** MIT License (`Copyright (c) Microsoft Corporation`) — reproduced in [`THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md)
 - **Implementation language:** Upstream is Python (`src/freehand/`); Prong's port is 100% pure Rust inside `xai-grok-shell::freehand` with zero new Cargo dependencies.
 

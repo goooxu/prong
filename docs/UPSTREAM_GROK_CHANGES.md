@@ -8,7 +8,7 @@ This document tracks every structural, behavioral, and file-level divergence bet
 
 - **Upstream repository:** `https://github.com/xai-org/grok-build` (`origin`)
 - **Base commit:** `2bdd1d6a6369` (`Synced from monorepo`)
-- **Prong branch snapshot:** `main` + PR #55 (PRs #1–#55)
+- **Prong branch snapshot:** `main` (`v0.1.8`, PRs #1–#61 merged)
 - **Overall delta (`origin/main..main`):** ~1,800 files changed, ~-674k net lines; workspace members reduced from 107 → 82 (25 removed); `xai-grok-pager-bin` dependency graph trimmed of all `xai-computer-hub-*`, `xai-grok-egress-proxy`, and remote workspace client crates (zero `protoc`, zero C Git/SQLite/GUI/OTEL libraries).
 
 ---
@@ -136,7 +136,7 @@ Internal `xai-grok-*` crate names are intentionally kept unchanged to minimize u
 | Default `prong` session dir | *(none)* | `$PRONG_HOME/sessions/` (default `~/.prong/sessions/`) | `xai-grok-shell/src/freehand/mod.rs` |
 | `--grok` session dir | `~/.grok/sessions/` | `$GROK_HOME/sessions/` (default `~/.grok/sessions/`, or `$PRONG_HOME/grok/sessions/` when only `PRONG_HOME` set) | `xai-grok-shell/src/freehand/mod.rs` (`grok_session_home`), `session/{persistence.rs,fork.rs,usage_file.rs,storage/jsonl/mod.rs,storage/search.rs}`, `extensions/{repair.rs,prompt_history.rs,suggest/history_provider.rs}` |
 | Terminal logo & title | Grok ring (`logo05.txt`/`logo07.txt`), title `grok` | 3-mode colored Pronghorn Antelope braille art + `assets/icon.svg`, title `prong` | `xai-grok-pager/assets/logo/logo0{5,7}.txt`, `xai-grok-pager-minimal/src/welcome.rs`, `notifications/title.rs`, `app/mod.rs` |
-| Package version | `1.0.45` | `0.1.7` | `Cargo.toml` in `xai-grok-version`, `xai-grok-shell`, `xai-grok-pager`, `xai-grok-pager-bin` |
+| Package version | `1.0.45` | `0.1.8` | `Cargo.toml` in `xai-grok-version`, `xai-grok-shell`, `xai-grok-pager`, `xai-grok-pager-bin` |
 | Attribution | `LICENSE` only | `LICENSE` + `THIRD_PARTY_NOTICES.md` | repo root |
 
 ---
