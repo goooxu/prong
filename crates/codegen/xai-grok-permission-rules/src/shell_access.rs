@@ -763,8 +763,17 @@ pub enum ScriptCwdChange {
 /// relative write operands can be resolved against known literal target directories.
 pub fn script_cwd_change(root: Node<'_>, src: &str) -> ScriptCwdChange {
     let mut nodes: Vec<(usize, Node<'_>)> = Vec::new();
+    let mut sets_cdpath = false;
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
+        if node.kind() == "variable_assignment"
+            && node
+                .child_by_field_name("name")
+                .and_then(|name| name.utf8_text(src.as_bytes()).ok())
+                == Some("CDPATH")
+        {
+            sets_cdpath = true;
+        }
         if node.kind() == "command"
             && node
                 .child_by_field_name("name")
@@ -825,6 +834,11 @@ pub fn script_cwd_change(root: Node<'_>, src: &str) -> ScriptCwdChange {
         }
         let target = &positional[0];
         if target.is_empty() || target.starts_with('~') {
+            return ScriptCwdChange::Unresolved;
+        }
+        // If the script sets `CDPATH=...`, bare relative `cd` targets (not starting with `/` or `.`)
+        // can jump outside cwd -> fail closed.
+        if sets_cdpath && !target.starts_with('/') && !target.starts_with('.') {
             return ScriptCwdChange::Unresolved;
         }
         targets.push(target.clone());

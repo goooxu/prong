@@ -101,6 +101,7 @@ async fn literal_cd_into_workspace_reaches_auto_review_while_sensitive_and_dynam
                 "cd - && touch foo",
                 "cd ~/.ssh && touch config",
                 "pushd /etc && touch hosts",
+                "CDPATH=/etc cd init.d && touch evil",
             ];
             for (idx, cmd) in sensitive_cmds.iter().enumerate() {
                 let d = check((*cmd).to_string()).await;

@@ -837,13 +837,13 @@ pub(crate) fn protected_target(
             edit_target_protection(&resolved)
         }
         (AccessKind::Bash(_), context) => bash_evaluation.and_then(|e| {
+            let initial_base = context.map_or(cwd, |ctx| ctx.real_cwd.as_path());
             let resolve_against = |base: &Path, path: &str| match context {
-                Some(ctx) if base == cwd => {
+                Some(ctx) if base == initial_base => {
                     resolve_model_path(&ctx.real_cwd, ctx.display_cwd.as_deref(), path)
                 }
                 _ => resolve_model_path(base, None, path),
             };
-            let initial_base = context.map_or(cwd, |ctx| ctx.real_cwd.as_path());
             let mut candidate_bases: Vec<std::path::PathBuf> = vec![initial_base.to_path_buf()];
 
             match &e.cwd_change {
