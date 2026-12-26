@@ -1,4 +1,4 @@
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::num::NonZeroU64;
 
@@ -46,152 +46,6 @@ impl Clone for Box<dyn TraceContext> {
 }
 
 /// `null` deserializes to the default value, so a `null` `Vec<T>` field becomes `vec![]`.
-fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
-where
-    D: Deserializer<'de>,
-    T: Default + Deserialize<'de>,
-{
-    Option::<T>::deserialize(deserializer).map(|opt| opt.unwrap_or_default())
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone)]
-pub struct ChatCompletionRequest {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
-    pub messages: Vec<ChatRequestMessage>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub temperature: Option<f32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub max_tokens: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub top_p: Option<f32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub frequency_penalty: Option<f32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub presence_penalty: Option<f32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub user: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub tools: Option<Vec<ToolDefinition>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub tool_choice: Option<ToolChoice>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub search_parameters: Option<SearchParameters>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub response_format: Option<crate::rs::ResponseFormat>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub reasoning_effort: Option<ReasoningEffort>,
-
-    /// custom headers
-    #[serde(skip)]
-    pub x_grok_conv_id: Option<String>,
-    #[serde(skip)]
-    pub x_grok_req_id: Option<String>,
-    #[serde(skip)]
-    pub x_grok_session_id: Option<String>,
-    #[serde(skip)]
-    pub x_grok_turn_idx: Option<String>,
-    #[serde(skip)]
-    pub x_grok_transient_retry: Option<String>,
-    #[serde(skip)]
-    pub x_grok_agent_id: Option<String>,
-    #[serde(skip)]
-    pub x_grok_deployment_id: Option<String>,
-    #[serde(skip)]
-    pub x_grok_user_id: Option<String>,
-
-    /// Optional opaque tracing context (e.g., where to persist the finalized request payload).
-    /// Consumers downcast via `trace.as_ref().unwrap().as_any().downcast_ref::<T>()`.
-    #[serde(skip)]
-    pub trace: Option<Box<dyn TraceContext>>,
-    /// Caller span's W3C `traceparent`; see [`crate::ConversationRequest::traceparent`].
-    #[serde(skip)]
-    pub traceparent: Option<String>,
-}
-
-impl ChatCompletionRequest {
-    pub fn new(model: impl Into<String>, messages: Vec<ChatRequestMessage>) -> Self {
-        Self {
-            model: Some(model.into()),
-            messages,
-            temperature: None,
-            max_tokens: None,
-            top_p: None,
-            frequency_penalty: None,
-            presence_penalty: None,
-            user: None,
-            tools: None,
-            tool_choice: None,
-            search_parameters: None,
-            response_format: None,
-            reasoning_effort: None,
-            x_grok_conv_id: None,
-            x_grok_req_id: None,
-            x_grok_session_id: None,
-            x_grok_turn_idx: None,
-            x_grok_transient_retry: None,
-            x_grok_agent_id: None,
-            x_grok_deployment_id: None,
-            x_grok_user_id: None,
-            trace: None,
-            traceparent: None,
-        }
-    }
-
-    pub fn from_messages(messages: Vec<ChatRequestMessage>) -> Self {
-        Self {
-            model: None,
-            messages,
-            temperature: None,
-            max_tokens: None,
-            top_p: None,
-            frequency_penalty: None,
-            presence_penalty: None,
-            user: None,
-            tools: None,
-            tool_choice: None,
-            search_parameters: None,
-            response_format: None,
-            reasoning_effort: None,
-            x_grok_conv_id: None,
-            x_grok_req_id: None,
-            x_grok_session_id: None,
-            x_grok_turn_idx: None,
-            x_grok_transient_retry: None,
-            x_grok_agent_id: None,
-            x_grok_deployment_id: None,
-            x_grok_user_id: None,
-            trace: None,
-            traceparent: None,
-        }
-    }
-
-    pub fn with_tools(mut self, tools: Vec<ToolDefinition>) -> Self {
-        self.tools = Some(tools);
-        self
-    }
-
-    pub fn with_tool_choice(mut self, tool_choice: ToolChoice) -> Self {
-        self.tool_choice = Some(tool_choice);
-        self
-    }
-
-    pub fn set_max_tokens(mut self, max_tokens: u32) -> Self {
-        self.max_tokens = Some(max_tokens);
-        self
-    }
-
-    pub fn with_temperature(mut self, temperature: f32) -> Self {
-        self.temperature = Some(temperature);
-        self
-    }
-
-    pub fn with_top_p(mut self, top_p: f32) -> Self {
-        self.top_p = Some(top_p);
-        self
-    }
-}
-
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 pub struct ImageUrl {
     pub url: String,
@@ -452,27 +306,6 @@ impl ToolCallRequest {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone)]
-pub struct ChatCompletionResponse {
-    pub id: String,
-    pub object: String,
-    pub created: u64,
-    pub model: String,
-    pub choices: Vec<ChatChoice>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub usage: Option<Usage>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub citations: Option<Vec<String>>,
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone)]
-pub struct ChatChoice {
-    pub index: u32,
-    pub message: ChatResponseMessage,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub finish_reason: Option<FinishReason>,
-}
-
 #[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum FinishReason {
@@ -481,21 +314,6 @@ pub enum FinishReason {
     ToolCalls,
     ContentFilter,
     FunctionCall,
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone)]
-pub struct ChatResponseMessage {
-    pub role: Role,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub content: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub reasoning_content: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub tool_calls: Vec<ToolCallResponse>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub tool_call_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub citations: Option<Vec<String>>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -562,81 +380,6 @@ pub struct CompletionTokensDetails {
     #[serde(default)]
     pub rejected_prediction_tokens: u32,
 }
-// ============ Streaming types ============
-
-#[derive(Debug, Serialize, Deserialize, Clone)]
-pub struct ChatCompletionChunk {
-    pub id: String,
-    pub object: String,
-    pub created: u64,
-    pub model: String,
-    pub choices: Vec<ChatChunkChoice>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub usage: Option<Usage>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::serde_helpers::empty_string_as_none"
-    )]
-    pub system_fingerprint: Option<String>,
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone)]
-pub struct ChatChunkChoice {
-    pub index: u32,
-    pub delta: ChatChunkDelta,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub finish_reason: Option<FinishReason>,
-}
-
-/// The first chunk carries `id`, `type`, `index`, `function.name`, and the start of `arguments`; Subsequent chunks only
-/// carry `index` and a `function.arguments` fragment (no `id`, no `name`). All fields except `index` are therefore
-/// optional so we can deserialize every chunk.
-#[derive(Debug, Serialize, Deserialize, Clone, Default)]
-pub struct ToolCallDelta {
-    /// The positional index that correlates delta chunks of the same tool call.
-    #[serde(default)]
-    pub index: u32,
-    /// Only present in the first chunk for this tool call.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub id: Option<String>,
-    /// Only present in the first chunk (usually "function").
-    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
-    pub kind: Option<String>,
-    /// The function name and/or argument fragment.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub function: Option<ToolCallFunctionDelta>,
-}
-
-/// `name` is only present in the first chunk; `arguments` may arrive across many chunks.
-#[derive(Debug, Serialize, Deserialize, Clone, Default)]
-pub struct ToolCallFunctionDelta {
-    /// Only present in the first chunk for this tool call.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    /// Argument fragment (may be empty or partial JSON).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub arguments: Option<String>,
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone, Default)]
-pub struct ChatChunkDelta {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub role: Option<Role>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub content: Option<String>,
-    pub reasoning_content: Option<String>,
-    /// A JSON `null` deserializes as an empty vec.
-    #[serde(
-        default,
-        skip_serializing_if = "Vec::is_empty",
-        deserialize_with = "deserialize_null_default"
-    )]
-    pub tool_calls: Vec<ToolCallDelta>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub tool_call_id: Option<String>,
-}
-
 /// Parameters to control realtime data.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct SearchParameters {
@@ -794,12 +537,6 @@ impl ReasoningEffort {
         }
     }
 
-    pub fn to_messages_api(self) -> Option<&'static str> {
-        match self {
-            Self::None | Self::Minimal => None,
-            _ => Some(self.into()),
-        }
-    }
 }
 
 impl std::fmt::Display for ReasoningEffort {
@@ -1102,36 +839,26 @@ pub fn context_window_meta_value(window: NonZeroU64) -> Value {
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApiBackend {
-    /// Legacy Chat Completions API (disabled; Responses API only)
-    ChatCompletions,
-    /// OpenAI Responses API (/v1/responses) — sole active backend
+    /// OpenAI Responses API (`/v1/responses`) — sole inference protocol.
     #[default]
+    #[serde(alias = "chat_completions", alias = "messages")]
     Responses,
-    /// Anthropic Messages API (disabled; Responses API only)
-    Messages,
 }
 
 impl ApiBackend {
-    /// Whether the backend enforces a response JSON schema natively alongside tool calls.
-    /// The Messages API does not (a schema there blocks tool use), so structured output there goes through the StructuredOutput tool.
+    /// OpenAI Responses API supports native structured-output JSON schemas alongside tool calls.
     pub fn supports_native_schema(&self) -> bool {
-        matches!(self, Self::ChatCompletions | Self::Responses)
+        true
     }
 
-    /// Whether [`ConversationRequest::prompt_cache_key`] reaches the wire. Only the Responses mapping sends it, so a key set elsewhere is inert.
-    ///
-    /// [`ConversationRequest::prompt_cache_key`]: crate::conversation::ConversationRequest::prompt_cache_key
+    /// OpenAI Responses API forwards `prompt_cache_key` on the wire.
     pub fn forwards_prompt_cache_key(&self) -> bool {
-        matches!(self, Self::Responses)
+        true
     }
 
-    /// Request-body cap the hosts speaking this protocol enforce; the budget when a model sets no `max_request_bytes`.
-    /// The xAI inference proxy rejects bodies over 50 MiB (nginx `proxy-body-size`); Messages API hosts reject bodies over 30 MB.
+    /// Default request-body ceiling (50 MiB) when a model sets no `max_request_bytes`.
     pub const fn default_max_request_bytes(&self) -> NonZeroU64 {
-        match self {
-            Self::ChatCompletions | Self::Responses => NonZeroU64::new(50 * 1024 * 1024).unwrap(),
-            Self::Messages => NonZeroU64::new(30_000_000).unwrap(),
-        }
+        NonZeroU64::new(50 * 1024 * 1024).unwrap()
     }
 }
 
@@ -1307,72 +1034,6 @@ impl CreateResponseWrapper {
 
 impl From<crate::rs::CreateResponse> for CreateResponseWrapper {
     fn from(inner: crate::rs::CreateResponse) -> Self {
-        Self::new(inner)
-    }
-}
-
-// ============ Messages API wrapper ============
-
-/// Wrapper around `MessagesRequest` that adds custom header fields for xAI request tracking, analogous to `CreateResponseWrapper`.
-#[derive(Debug, Clone, Default)]
-pub struct MessagesRequestWrapper {
-    /// The inner Messages API request.
-    pub inner: crate::messages::MessagesRequest,
-
-    /// Custom header: conversation ID for tracking.
-    pub x_grok_conv_id: Option<String>,
-
-    /// Custom header: request ID for tracking.
-    pub x_grok_req_id: Option<String>,
-
-    pub x_grok_session_id: Option<String>,
-    pub x_grok_turn_idx: Option<String>,
-    pub x_grok_transient_retry: Option<String>,
-    pub x_grok_agent_id: Option<String>,
-    pub x_grok_deployment_id: Option<String>,
-    pub x_grok_user_id: Option<String>,
-
-    /// Optional tracing context (e.g., where to persist the finalized request payload).
-    pub trace: Option<Box<dyn TraceContext>>,
-    /// Caller span's W3C `traceparent`; see [`crate::ConversationRequest::traceparent`].
-    pub traceparent: Option<String>,
-}
-
-impl MessagesRequestWrapper {
-    pub fn new(inner: crate::messages::MessagesRequest) -> Self {
-        Self {
-            inner,
-            x_grok_conv_id: None,
-            x_grok_req_id: None,
-            x_grok_session_id: None,
-            x_grok_turn_idx: None,
-            x_grok_transient_retry: None,
-            x_grok_agent_id: None,
-            x_grok_deployment_id: None,
-            x_grok_user_id: None,
-            trace: None,
-            traceparent: None,
-        }
-    }
-
-    pub fn with_conv_id(mut self, conv_id: impl Into<String>) -> Self {
-        self.x_grok_conv_id = Some(conv_id.into());
-        self
-    }
-
-    pub fn with_req_id(mut self, req_id: impl Into<String>) -> Self {
-        self.x_grok_req_id = Some(req_id.into());
-        self
-    }
-
-    pub fn with_trace(mut self, trace: impl TraceContext + 'static) -> Self {
-        self.trace = Some(Box::new(trace));
-        self
-    }
-}
-
-impl From<crate::messages::MessagesRequest> for MessagesRequestWrapper {
-    fn from(inner: crate::messages::MessagesRequest) -> Self {
         Self::new(inner)
     }
 }
@@ -1633,30 +1294,6 @@ mod tests {
     }
 
     #[test]
-    fn test_chat_chunk_delta_deserialize_with_null_tool_calls() {
-        let delta_json = r#"{
-            "reasoning": null,
-            "reasoning_details": [],
-            "content": "",
-            "function_call": null,
-            "refusal": null,
-            "role": "assistant",
-            "tool_calls": null
-        }"#;
-
-        let result = serde_json::from_str::<ChatChunkDelta>(delta_json);
-        assert!(result.is_ok(), "Failed to deserialize: {:?}", result.err());
-
-        let delta = result.unwrap();
-        assert_eq!(delta.role, Some(Role::Assistant));
-        assert_eq!(delta.content, Some("".to_string()));
-        assert!(delta.tool_calls.is_empty());
-    }
-
-    /// Regression test: cloning `Box<dyn TraceContext>` must not infinitely recurse. Without the dereference in `Clone for
-    /// Box<dyn TraceContext>`, `self.clone_box()` resolves to the blanket impl's method via auto-deref. That skips vtable
-    /// dispatch, so `clone()` calls `clone_box()` calls `clone()` until the stack overflows.
-    #[test]
     fn clone_box_dyn_trace_context_does_not_recurse() {
         #[derive(Debug, Clone)]
         struct TestTrace(String);
@@ -1677,21 +1314,4 @@ mod tests {
         assert_eq!(original.0, cloned_inner.0);
     }
 
-    /// Verify that cloning a `ChatCompletionRequest` with a trace does not recurse.
-    #[test]
-    fn clone_chat_completion_request_with_trace() {
-        #[derive(Debug, Clone)]
-        struct TestTrace(String);
-
-        let mut request = ChatCompletionRequest::new("test-model", vec![]);
-        request.trace = Some(Box::new(TestTrace("trace-data".into())));
-
-        let cloned = request.clone();
-        assert!(cloned.trace.is_some());
-
-        let cloned_trace = cloned.trace.unwrap();
-        let inner: &dyn TraceContext = &*cloned_trace;
-        let downcast = inner.as_any().downcast_ref::<TestTrace>().unwrap();
-        assert_eq!(downcast.0, "trace-data");
-    }
 }

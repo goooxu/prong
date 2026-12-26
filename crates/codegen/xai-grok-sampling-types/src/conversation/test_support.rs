@@ -1,25 +1,5 @@
 use super::*;
 
-pub(super) fn count_cache_control(value: &serde_json::Value) -> usize {
-    match value {
-        serde_json::Value::Object(map) => {
-            usize::from(map.contains_key("cache_control"))
-                + map.values().map(count_cache_control).sum::<usize>()
-        }
-        serde_json::Value::Array(items) => items.iter().map(count_cache_control).sum(),
-        _ => 0,
-    }
-}
-
-pub(super) fn marker_on_last_block(message: &serde_json::Value) -> Option<&str> {
-    message
-        .get("content")?
-        .as_array()?
-        .last()?
-        .pointer("/cache_control/type")?
-        .as_str()
-}
-
 pub(super) fn agent_turn(n: usize) -> Vec<ConversationItem> {
     let id = format!("call_{n}");
     vec![
@@ -30,20 +10,6 @@ pub(super) fn agent_turn(n: usize) -> Vec<ConversationItem> {
         }]),
         ConversationItem::tool_result(id, "fn main() {}"),
     ]
-}
-
-pub(super) fn agent_request(turns: usize) -> serde_json::Value {
-    let mut items = vec![
-        ConversationItem::system("You are a helpful assistant."),
-        ConversationItem::user("Fix the bug"),
-    ];
-    for n in 0..turns {
-        items.extend(agent_turn(n));
-    }
-    serde_json::to_value(build_messages_request(
-        &ConversationRequest::from_items(items).with_model("messages-compatible-model"),
-    ))
-    .unwrap()
 }
 
 pub(super) fn btw_prepare_items(mut items: Vec<ConversationItem>) -> Vec<ConversationItem> {

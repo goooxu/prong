@@ -3,12 +3,71 @@
 //! The types here capture a superset of what the backends accept, so a caller can switch between them by configuration.
 //! Each backend owns its own wire conversion in a sibling module.
 
-mod chat_completions;
-mod messages;
 mod responses;
 
-pub use chat_completions::{conversation_item_to_chat_message, conversation_to_chat_messages};
-pub use messages::build_messages_request;
+/// Lossy upgrade from legacy v0 JSONL `ChatRequestMessage` records when resuming older `~/.grok/sessions`.
+impl From<ChatRequestMessage> for ConversationItem {
+    fn from(msg: ChatRequestMessage) -> Self {
+        use crate::types::ChatContentBlock;
+        match msg.role {
+            Role::System => ConversationItem::System(SystemItem {
+                content: Arc::<str>::from(msg.text_content()),
+                synthetic_reason: SyntheticReason::Primary,
+            }),
+            Role::User => {
+                let parts = msg
+                    .content
+                    .blocks()
+                    .into_iter()
+                    .map(|block| match block {
+                        ChatContentBlock::Text { text } => ContentPart::Text {
+                            text: Arc::<str>::from(text),
+                        },
+                        ChatContentBlock::ImageUrl { image_url } => ContentPart::Image {
+                            url: Arc::<str>::from(image_url.url),
+                        },
+                    })
+                    .collect();
+                ConversationItem::User(UserItem {
+                    content: parts,
+                    synthetic_reason: SyntheticReason::Human,
+                    cwd_generation: None,
+                    prior_turn_interrupt: None,
+                    prompt_index: None,
+                })
+            }
+            Role::Assistant => {
+                let content = msg.text_content();
+                let model_id = msg.model_id;
+                let tool_calls: Vec<ToolCall> = msg
+                    .tool_calls
+                    .into_iter()
+                    .map(|tc| ToolCall {
+                        id: Arc::<str>::from(tc.id.unwrap_or_default()),
+                        name: tc.function.name,
+                        arguments: Arc::<str>::from(tc.function.arguments),
+                    })
+                    .collect();
+                ConversationItem::Assistant(AssistantItem {
+                    content: Arc::<str>::from(content),
+                    tool_calls,
+                    model_id,
+                    model_fingerprint: None,
+                    reasoning_effort: None,
+                })
+            }
+            Role::Tool => {
+                let content = msg.text_content();
+                ConversationItem::ToolResult(ToolResultItem {
+                    tool_call_id: msg.tool_call_id.unwrap_or_default(),
+                    content: Arc::<str>::from(content),
+                    images: Vec::new(),
+                })
+            }
+        }
+    }
+}
+
 pub use responses::{
     extra_tool_entries, patch_reasoning_text_types, response_to_conversation_items,
 };
@@ -2266,39 +2325,16 @@ mod tests {
             ..Default::default()
         };
 
-        for backend in [
-            crate::ApiBackend::ChatCompletions,
-            crate::ApiBackend::Responses,
-            crate::ApiBackend::Messages,
-        ] {
-            let on_wire = match backend {
-                crate::ApiBackend::Responses => {
-                    rs::CreateResponse::from(&request())
-                        .prompt_cache_key
-                        .as_deref()
-                        == Some("cache-key-1")
-                }
-                crate::ApiBackend::ChatCompletions => {
-                    let mapped = ChatCompletionRequest::from(request());
-                    serde_json::to_value(&mapped)
-                        .expect("chat request serializes")
-                        .get("prompt_cache_key")
-                        .is_some()
-                }
-                crate::ApiBackend::Messages => {
-                    let mapped = super::messages::build_messages_request(&request());
-                    serde_json::to_value(&mapped)
-                        .expect("messages request serializes")
-                        .get("prompt_cache_key")
-                        .is_some()
-                }
-            };
-            assert_eq!(
-                on_wire,
-                backend.forwards_prompt_cache_key(),
-                "{backend:?}: forwards_prompt_cache_key() disagrees with the mapping"
-            );
-        }
+        let backend = crate::ApiBackend::Responses;
+        let on_wire = rs::CreateResponse::from(&request())
+            .prompt_cache_key
+            .as_deref()
+            == Some("cache-key-1");
+        assert_eq!(
+            on_wire,
+            backend.forwards_prompt_cache_key(),
+            "{backend:?}: forwards_prompt_cache_key() disagrees with the mapping"
+        );
     }
 
     #[test]
@@ -2488,23 +2524,6 @@ mod tests {
         let req = ConversationRequest::from_items(vec![ConversationItem::user("Summarize")])
             .with_json_schema(schema.clone());
 
-        // Chat Completions: json_schema becomes response_format
-        let chat_req: ChatCompletionRequest = req.clone().into();
-        let fmt = serde_json::to_value(chat_req.response_format.unwrap()).unwrap();
-        assert_eq!(fmt.get("type"), Some(&serde_json::json!("json_schema")));
-        assert_eq!(
-            fmt.get("json_schema").and_then(|v| v.get("name")),
-            Some(&serde_json::json!(STRUCTURED_OUTPUT_SCHEMA_NAME))
-        );
-        assert_eq!(
-            fmt.get("json_schema").and_then(|v| v.get("strict")),
-            Some(&serde_json::json!(true))
-        );
-        assert_eq!(
-            fmt.get("json_schema").and_then(|v| v.get("schema")),
-            Some(&schema)
-        );
-
         // Responses API: json_schema becomes text.format
         let resp: rs::CreateResponse = (&req).into();
         let rs::TextResponseFormatConfiguration::JsonSchema(f) = resp.text.unwrap().format else {
@@ -2512,73 +2531,9 @@ mod tests {
         };
         assert_eq!(f.name, STRUCTURED_OUTPUT_SCHEMA_NAME);
         assert_eq!(f.strict, Some(true));
-        assert_eq!(f.schema, Some(schema.clone()));
-
-        // Messages API: json_schema becomes output_config.format
-        let msgs_req = build_messages_request(&req);
-        let output_config = msgs_req.output_config.expect("output_config should be set");
-        let fmt = output_config.format.expect("format should be set");
-        let crate::messages::OutputFormat::JsonSchema { schema: s } = fmt;
-        assert_eq!(s, schema);
-        assert!(msgs_req.thinking.is_none());
-        assert!(output_config.effort.is_none());
+        assert_eq!(f.schema, Some(schema));
     }
 
-    #[test]
-    fn test_messages_request_cache_breakpoint_placement() {
-        let json = agent_request(2);
-        let Some(messages) = json.get("messages").and_then(|v| v.as_array()) else {
-            panic!("expected messages array: {json:#}");
-        };
-
-        assert_eq!(
-            json.pointer("/system/0/cache_control/type")
-                .and_then(|v| v.as_str()),
-            Some("ephemeral"),
-            "{json:#}",
-        );
-        let Some(last_msg) = messages.last() else {
-            panic!("expected last message: {json:#}");
-        };
-        assert_eq!(
-            marker_on_last_block(last_msg),
-            Some("ephemeral"),
-            "tip: {json:#}"
-        );
-        assert_eq!(
-            last_msg
-                .get("content")
-                .and_then(|c| c.as_array())
-                .and_then(|b| b.last())
-                .and_then(|b| b.get("type"))
-                .and_then(|t| t.as_str()),
-            Some("tool_result"),
-        );
-
-        let Some(previous_user) = messages
-            .len()
-            .checked_sub(1)
-            .and_then(|n| messages.get(..n))
-            .and_then(|prefix| {
-                prefix
-                    .iter()
-                    .rposition(|m| m.get("role").and_then(|r| r.as_str()) == Some("user"))
-            })
-        else {
-            panic!("previous user: {json:#}");
-        };
-        let Some(prev) = messages.get(previous_user) else {
-            panic!("previous user index: {json:#}");
-        };
-        assert_eq!(
-            marker_on_last_block(prev),
-            Some("ephemeral"),
-            "previous turn's tip: {json:#}",
-        );
-        assert_eq!(count_cache_control(&json), 3, "{json:#}");
-    }
-
-    /// truncate_bytes must not panic on a multi-byte char boundary.
     #[test]
     fn test_truncate_bytes_non_ascii() {
         // "路径" is 6 bytes (2 CJK chars × 3 bytes each).
@@ -4501,139 +4456,6 @@ mod tests {
             .filter(|i| matches!(i, ConversationItem::BackendToolCall(_)))
             .count();
         assert_eq!(bt_count, 3);
-    }
-
-    #[test]
-    fn conversation_to_chat_messages_folds_reasoning_into_following_assistant() {
-        let items = vec![
-            ConversationItem::user("hi"),
-            ConversationItem::Reasoning(rs::ReasoningItem {
-                id: "r1".to_string(),
-                summary: vec![rs::SummaryPart::SummaryText(rs::SummaryTextContent {
-                    text: "thinking step 1".to_string(),
-                })],
-                content: None,
-                encrypted_content: None,
-                status: None,
-            }),
-            ConversationItem::Reasoning(rs::ReasoningItem {
-                id: "r2".to_string(),
-                summary: vec![rs::SummaryPart::SummaryText(rs::SummaryTextContent {
-                    text: "thinking step 2".to_string(),
-                })],
-                content: None,
-                encrypted_content: None,
-                status: None,
-            }),
-            ConversationItem::assistant("answer"),
-        ];
-
-        let msgs = conversation_to_chat_messages(items);
-        let [user, assistant] = msgs.as_slice() else {
-            panic!("expected user + assistant: {msgs:?}");
-        };
-        assert_eq!(user.role, Role::User);
-        assert_eq!(assistant.role, Role::Assistant);
-        assert_eq!(assistant.text_content(), "answer");
-        assert_eq!(
-            assistant.reasoning_content.as_deref(),
-            Some("thinking step 1\nthinking step 2"),
-            "reasoning text joined and attached to the assistant"
-        );
-    }
-
-    #[test]
-    fn conversation_to_chat_messages_drops_trailing_reasoning() {
-        let items = vec![
-            ConversationItem::user("hi"),
-            ConversationItem::Reasoning(rs::ReasoningItem {
-                id: "r1".to_string(),
-                summary: vec![rs::SummaryPart::SummaryText(rs::SummaryTextContent {
-                    text: "abandoned thinking".to_string(),
-                })],
-                content: None,
-                encrypted_content: None,
-                status: None,
-            }),
-        ];
-        let msgs = conversation_to_chat_messages(items);
-        assert_eq!(
-            msgs.len(),
-            1,
-            "trailing reasoning has no assistant to attach to"
-        );
-        assert_eq!(msgs.first().map(|m| m.role), Some(Role::User));
-    }
-
-    #[test]
-    fn conversation_to_chat_messages_folds_reasoning_across_backend_tool_call() {
-        // The canonical post-tool-call ordering is `[..., Reasoning, BackendToolCall, Assistant]`.
-        // The BackendToolCall is emitted as its own synthetic assistant message, but it must NOT drop the pending reasoning
-        let items = vec![
-            ConversationItem::user("hi"),
-            reasoning_sibling("r1", "thinking before search", None),
-            ConversationItem::BackendToolCall(BackendToolCallItem {
-                kind: BackendToolKind::WebSearch(rs::WebSearchToolCall {
-                    id: "ws_1".to_string(),
-                    status: rs::WebSearchToolCallStatus::Completed,
-                    action: rs::WebSearchToolCallAction::Search(rs::WebSearchActionSearch {
-                        query: "capybaras".to_string(),
-                        sources: Some(vec![]),
-                    }),
-                }),
-            }),
-            ConversationItem::assistant("answer"),
-        ];
-
-        let msgs = conversation_to_chat_messages(items);
-
-        let [user, btc, assistant] = msgs.as_slice() else {
-            panic!("expected user + synthetic BTC assistant + assistant: {msgs:?}");
-        };
-        assert_eq!(user.role, Role::User);
-        // BackendToolCall becomes a synthetic assistant carrying its summary; it does not itself carry the reasoning
-        assert_eq!(btc.role, Role::Assistant);
-        assert_eq!(btc.text_content(), "[backend web_search] search: capybaras");
-        assert_eq!(
-            btc.reasoning_content.as_deref(),
-            None,
-            "reasoning lands on the real assistant, not the synthetic BTC message"
-        );
-        // The real assistant turn keeps the reasoning that preceded the backend tool call
-        assert_eq!(assistant.role, Role::Assistant);
-        assert_eq!(assistant.text_content(), "answer");
-        assert_eq!(
-            assistant.reasoning_content.as_deref(),
-            Some("thinking before search"),
-            "reasoning preceding a BackendToolCall folds onto the following \
-             assistant rather than being dropped"
-        );
-    }
-
-    #[test]
-    fn conversation_item_to_chat_message_backend_tool_call_is_synthetic_assistant() {
-        // A BackendToolCall has no Chat Completions equivalent
-        // It is emitted as a synthetic assistant message carrying its human-readable `text_summary()`
-        let item = ConversationItem::BackendToolCall(BackendToolCallItem {
-            kind: BackendToolKind::WebSearch(rs::WebSearchToolCall {
-                id: "ws_1".to_string(),
-                status: rs::WebSearchToolCallStatus::Completed,
-                action: rs::WebSearchToolCallAction::Search(rs::WebSearchActionSearch {
-                    query: "capybaras".to_string(),
-                    sources: Some(vec![]),
-                }),
-            }),
-        });
-
-        let msg = conversation_item_to_chat_message(item);
-
-        assert_eq!(msg.role, Role::Assistant);
-        assert_eq!(msg.text_content(), "[backend web_search] search: capybaras");
-        assert!(
-            msg.tool_calls.is_empty(),
-            "synthetic assistant carries no tool calls"
-        );
-        assert_eq!(msg.reasoning_content.as_deref(), None);
     }
 
     // upgrade_legacy_reasoning: legacy in-memory reconstruction

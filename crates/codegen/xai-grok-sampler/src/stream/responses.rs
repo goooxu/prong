@@ -15,7 +15,7 @@ use futures_util::stream::{BoxStream, Stream};
 
 use xai_grok_sampling_types::{
     ConversationItem, ConversationResponse, ResponseModelMetadata, SamplingError, StopReason,
-    TokenUsage, messages as messages_types, rs,
+    TokenUsage, rs,
 };
 
 use crate::doom_loop_recovery::FailedResponseCapture;
@@ -648,22 +648,18 @@ pub(crate) fn stream_responses_tracked<'a>(
             _ => false,
         });
 
-        // The single classification of an Incomplete response: the collapsed [`StopReason`] plus the typed raw reason carried to consumers
-        // The Responses wire strings never leave this module; the raw reason reuses the Messages wire strings so the shell speaks one vocabulary
-        // Only the strings match: the xAI Messages backend itself reports a context cut as `max_tokens`, and only this mapping splits it
-        let incomplete_classification: Option<(StopReason, Option<messages_types::StopReason>)> =
+        let incomplete_classification: Option<(StopReason, Option<&'static str>)> =
             if matches!(status, Status::Incomplete) {
                 Some(match incomplete_reason.as_deref() {
                     // A moderation cut ("content_filter") maps to ContentFilter, not Length
                     // A filter-cut response must never be salvaged and continued by `LengthPolicy`
                     Some(INCOMPLETE_REASON_CONTENT_FILTER) => (StopReason::ContentFilter, None),
-                    Some(INCOMPLETE_REASON_MAX_OUTPUT_TOKENS) => (
-                        StopReason::Length,
-                        Some(messages_types::StopReason::MaxTokens),
-                    ),
+                    Some(INCOMPLETE_REASON_MAX_OUTPUT_TOKENS) => {
+                        (StopReason::Length, Some("max_tokens"))
+                    }
                     Some(INCOMPLETE_REASON_MAX_PROMPT_TOKENS) => (
                         StopReason::Length,
-                        Some(messages_types::StopReason::ModelContextWindowExceeded),
+                        Some("model_context_window_exceeded"),
                     ),
                     // A time-limit cut is a Length cut with no Messages vocabulary word
                     // Log it because the truncation notice the user sees says "output limit"
@@ -705,7 +701,7 @@ pub(crate) fn stream_responses_tracked<'a>(
             match status {
                 Status::Completed => (Some(StopReason::Stop), None),
                 Status::Incomplete => match incomplete_classification {
-                    Some((stop, raw)) => (Some(stop), raw.map(|r| r.wire_str())),
+                    Some((stop, raw)) => (Some(stop), raw.map(str::to_owned)),
                     None => (None, None),
                 },
                 _ => (None, None),

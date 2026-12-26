@@ -13,18 +13,10 @@ pub use xai_grok_auth::bearer_fragment::BEARER_SUFFIX_LEN;
 /// This covers sampler endpoints only; tool clients use `xai_grok_tools::ToolConsumer`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SamplingConsumer {
-    /// `chat_completion_stream`: OpenAI-compatible streaming OpenAI Chat Completions API.
-    ChatCompletionsStream,
-    /// `chat_completion`: OpenAI-compatible non-streaming OpenAI Chat Completions API.
-    ChatCompletions,
     /// `create_response_stream`: Responses API streaming.
     ResponsesStream,
     /// `create_response`: Responses API non-streaming.
     Responses,
-    /// `messages_stream`: Anthropic Messages API streaming.
-    MessagesStream,
-    /// `messages`: Anthropic Messages API non-streaming.
-    Messages,
 }
 
 impl SamplingConsumer {
@@ -32,12 +24,8 @@ impl SamplingConsumer {
     /// Callbacks typically combine this with a fixed prefix (e.g. the client type) when building the consumer field of the attribution event.
     pub fn as_endpoint(self) -> &'static str {
         match self {
-            Self::ChatCompletionsStream => "chat_completions_stream",
-            Self::ChatCompletions => "chat_completions",
             Self::ResponsesStream => "responses_stream",
             Self::Responses => "responses",
-            Self::MessagesStream => "messages_stream",
-            Self::Messages => "messages",
         }
     }
 }
