@@ -70,7 +70,7 @@ impl RetryPolicy {
     /// cert never clears on its own, unlike the transient 520–524/530 pages.
     pub const fn edge_client() -> Self {
         Self {
-            retryable: &[429],
+            retryable: &[408, 429],
             auth_refresh: &[],
             terminal: &[525, 526],
             default: Disposition::Terminal,
