@@ -404,9 +404,17 @@ async fn apply_retry_decision(
                 false
             }
         }
-        RetryDecision::RetryWithBackoff { backoff, .. } => {
+        RetryDecision::RetryWithBackoff {
+            backoff,
+            is_rate_limited,
+        } => {
             *retry_count += 1;
-            emit_retrying(event_tx, request_id, *retry_count, max_retries, err);
+            let retry_cap = if is_rate_limited {
+                rate_limit_threshold.saturating_sub(1)
+            } else {
+                max_retries
+            };
+            emit_retrying(event_tx, request_id, *retry_count, retry_cap, err);
             if sleep_or_cancel(backoff, cancel_token, *retry_count, parent).await {
                 true
             } else {
@@ -472,7 +480,7 @@ async fn apply_retry_decision(
             let server_said_stop = matches!(err.should_retry_header(), Some(false));
             let budget_exhausted = !server_said_stop
                 && if err.is_rate_limited() {
-                    next_attempt >= max_retries.min(rate_limit_threshold)
+                    next_attempt >= rate_limit_threshold
                 } else {
                     err.is_retryable() && next_attempt >= max_retries
                 };

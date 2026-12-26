@@ -893,6 +893,8 @@ impl SamplingClient {
                 ));
             }
             let message = user_facing_api_error_message(status, bytes.as_ref());
+            let retry_after_secs = retry_after_secs
+                .or_else(|| crate::retry::extract_retry_after_from_body(&message));
             return Err(SamplingError::Api {
                 status,
                 message,
@@ -1146,6 +1148,8 @@ impl SamplingClient {
                 model_id = %model_id,
                 "chat/completions API error"
             );
+            let retry_after_secs = retry_after_secs
+                .or_else(|| crate::retry::extract_retry_after_from_body(&message));
             return Err(SamplingError::Api {
                 status,
                 message,
@@ -1362,6 +1366,8 @@ impl SamplingClient {
                 model_id = %model_id,
                 "responses API error"
             );
+            let retry_after_secs = retry_after_secs
+                .or_else(|| crate::retry::extract_retry_after_from_body(&message));
             return Err(SamplingError::Api {
                 status,
                 message,
@@ -1578,6 +1584,8 @@ impl SamplingClient {
                 model_id = %model_id,
                 "responses API error"
             );
+            let retry_after_secs = retry_after_secs
+                .or_else(|| crate::retry::extract_retry_after_from_body(&message));
             return Err(SamplingError::Api {
                 status,
                 message,
@@ -1766,6 +1774,8 @@ impl SamplingClient {
                 model_id = %model_id,
                 "messages API error"
             );
+            let retry_after_secs = retry_after_secs
+                .or_else(|| crate::retry::extract_retry_after_from_body(&message));
             return Err(SamplingError::Api {
                 status,
                 message,
@@ -1905,6 +1915,8 @@ impl SamplingClient {
                 model_id = %model_id,
                 "messages API error"
             );
+            let retry_after_secs = retry_after_secs
+                .or_else(|| crate::retry::extract_retry_after_from_body(&message));
             return Err(SamplingError::Api {
                 status,
                 message,

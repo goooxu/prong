@@ -91,11 +91,76 @@ struct BashExecResult {
 
 #[derive(Debug)]
 enum ApiCallError {
-    Http { status: u16, body: String },
-    Transport(anyhow::Error),
+    Http {
+        status: u16,
+        body: String,
+        retry_after_secs: Option<u64>,
+        should_retry: Option<bool>,
+    },
+    Stream {
+        message: String,
+    },
+    Transport {
+        err: anyhow::Error,
+        retryable: bool,
+        cancelled: bool,
+    },
+}
+
+fn extract_retry_after_header(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .map(|s| s.min(xai_grok_sampler::MAX_RETRY_AFTER_SECS))
+}
+
+fn extract_should_retry_header(headers: &reqwest::header::HeaderMap) -> Option<bool> {
+    headers
+        .get("x-should-retry")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| {
+            let trimmed = s.trim();
+            if trimmed.eq_ignore_ascii_case("true") {
+                Some(true)
+            } else if trimmed.eq_ignore_ascii_case("false") {
+                Some(false)
+            } else {
+                None
+            }
+        })
+}
+
+fn is_per_minute_request_too_large(body: &str) -> bool {
+    let lower = body.to_ascii_lowercase();
+    lower.contains("request too large") && lower.contains("tokens per min")
 }
 
 impl ApiCallError {
+    fn cancelled() -> Self {
+        Self::Transport {
+            err: anyhow::anyhow!("cancelled by user"),
+            retryable: false,
+            cancelled: true,
+        }
+    }
+
+    fn non_retryable_transport(err: anyhow::Error) -> Self {
+        Self::Transport {
+            err,
+            retryable: false,
+            cancelled: false,
+        }
+    }
+
+    fn retryable_transport(err: anyhow::Error) -> Self {
+        Self::Transport {
+            err,
+            retryable: true,
+            cancelled: false,
+        }
+    }
+
     fn is_bad_request(&self) -> bool {
         matches!(self, Self::Http { status: 400 | 422, .. })
     }
@@ -107,18 +172,64 @@ impl ApiCallError {
     fn is_streaming_disabled(&self) -> bool {
         matches!(
             self,
-            Self::Http { status: 400, body }
+            Self::Http { status: 400, body, .. }
                 if body.to_ascii_lowercase().contains("streaming is disabled")
                     || body.to_ascii_lowercase().contains("stream is not supported")
         )
     }
 
+    /// Classify retry eligibility using the same rules as `--grok` (`xai-grok-sampler::retry`).
+    /// Returns `Some((is_rate_limited, is_transport_error, retry_after_secs, summary))` when retryable.
+    fn retry_class(&self) -> Option<(bool, bool, Option<u64>, String)> {
+        match self {
+            Self::Http {
+                status,
+                body,
+                retry_after_secs,
+                should_retry,
+            } => {
+                if *should_retry == Some(false)
+                    || xai_grok_sampling_types::is_context_length_error(body)
+                {
+                    return None;
+                }
+                if *status == 429 {
+                    if retry_after_secs.is_none() && is_per_minute_request_too_large(body) {
+                        return None;
+                    }
+                    return Some((true, false, *retry_after_secs, "HTTP 429 rate limited".into()));
+                }
+                let ok_status = reqwest::StatusCode::from_u16(*status)
+                    .is_ok_and(xai_grok_sampling_types::is_retryable_api_status);
+                if ok_status {
+                    return Some((false, false, *retry_after_secs, format!("HTTP {status}")));
+                }
+                None
+            }
+            Self::Stream { message } => {
+                if xai_grok_sampling_types::is_context_length_error(message) {
+                    return None;
+                }
+                Some((false, false, None, "stream interrupted".into()))
+            }
+            Self::Transport {
+                retryable: true,
+                cancelled: false,
+                ..
+            } => Some((false, true, None, "connection error".into())),
+            Self::Transport { .. } => None,
+        }
+    }
+
     fn into_anyhow(self) -> anyhow::Error {
         match self {
-            Self::Http { status, body } => {
+            Self::Http { status, body, .. } => {
                 anyhow::anyhow!("Responses API error (HTTP {status}): {body}")
             }
-            Self::Transport(err) => err,
+            Self::Stream { message } => {
+                anyhow::anyhow!("Responses API stream error: {message}")
+            }
+            Self::Transport { err, .. } => err,
         }
     }
 }
@@ -1035,42 +1146,101 @@ impl FreehandAgent {
         cancel: &CancellationToken,
         on_event: &mut impl FnMut(FreehandEvent),
     ) -> std::result::Result<ApiResponse, ApiCallError> {
-        let bearer = self
+        let mut bearer = self
             .endpoint
             .resolve_bearer_async()
             .await
-            .map_err(ApiCallError::Transport)?;
+            .map_err(ApiCallError::non_retryable_transport)?;
+        let mut refreshed_auth = false;
 
-        let res = self
-            .send_responses_with_stream_fallback(
-                instructions,
-                items,
-                include_bash_tool,
-                bearer.as_deref(),
-                cancel,
-                on_event,
-            )
-            .await;
+        let max_retries = xai_grok_sampler::resolve_max_retries(self.endpoint.max_retries);
+        let rate_limit_threshold = self
+            .endpoint
+            .rate_limit_retry_threshold
+            .unwrap_or(xai_grok_sampler::RATE_LIMIT_RETRY_THRESHOLD);
+        let mut rate_limit_retries: u32 = 0;
+        let mut transient_retries: u32 = 0;
 
-        match res {
-            Ok(resp) => Ok(resp),
-            Err(err) if err.is_unauthorized() && self.endpoint.auth_provider.is_some() => {
-                let rejected = bearer.as_deref().unwrap_or("");
-                if let Some(fresh) = self.endpoint.recover_rejected_bearer(rejected).await {
-                    return self
-                        .send_responses_with_stream_fallback(
-                            instructions,
-                            items,
-                            include_bash_tool,
-                            Some(fresh.as_str()),
-                            cancel,
-                            on_event,
-                        )
-                        .await;
-                }
+        loop {
+            let res = self
+                .send_responses_with_stream_fallback(
+                    instructions,
+                    items,
+                    include_bash_tool,
+                    bearer.as_deref(),
+                    cancel,
+                    on_event,
+                )
+                .await;
+
+            match res {
+                Ok(resp) => return Ok(resp),
                 Err(err)
+                    if !refreshed_auth
+                        && err.is_unauthorized()
+                        && self.endpoint.auth_provider.is_some() =>
+                {
+                    refreshed_auth = true;
+                    let rejected = bearer.as_deref().unwrap_or("");
+                    if let Some(fresh) = self.endpoint.recover_rejected_bearer(rejected).await {
+                        bearer = Some(fresh);
+                        continue;
+                    }
+                    return Err(err);
+                }
+                Err(err) => {
+                    if max_retries == 0 {
+                        return Err(err);
+                    }
+                    let Some((is_rate_limited, is_transport, retry_after_secs, summary)) =
+                        err.retry_class()
+                    else {
+                        return Err(err);
+                    };
+
+                    let (next_attempt, max_display, backoff) = if is_rate_limited {
+                        let next = rate_limit_retries + 1;
+                        if next >= rate_limit_threshold {
+                            return Err(err);
+                        }
+                        rate_limit_retries = next;
+                        let delay = retry_after_secs
+                            .map(Duration::from_secs)
+                            .unwrap_or_else(|| xai_grok_sampler::retry_backoff_with_jitter(next));
+                        (next, rate_limit_threshold.saturating_sub(1), delay)
+                    } else {
+                        let next = transient_retries + 1;
+                        if next >= max_retries {
+                            return Err(err);
+                        }
+                        transient_retries = next;
+                        let delay = if next == 1 && is_transport {
+                            xai_grok_sampler::jitter_backoff(
+                                xai_grok_sampler::TRANSPORT_REBUILD_BACKOFF,
+                            )
+                        } else {
+                            xai_grok_sampler::retry_after_or_backoff(next, retry_after_secs)
+                        };
+                        (next, max_retries.saturating_sub(1), delay)
+                    };
+
+                    let wait_label = if backoff.as_secs() >= 1 {
+                        format!("{}s", backoff.as_secs())
+                    } else {
+                        format!("{}ms", backoff.as_millis())
+                    };
+                    on_event(FreehandEvent::HarnessNote(format!(
+                        "[harness] {summary}; retrying in {wait_label} ({next_attempt}/{max_display})…"
+                    )));
+
+                    tokio::select! {
+                        _ = cancel.cancelled() => {
+                            return Err(ApiCallError::cancelled());
+                        }
+                        _ = tokio::time::sleep(backoff) => {}
+                    }
+                }
             }
-            Err(err) => Err(err),
         }
     }
 
@@ -1176,19 +1346,32 @@ impl FreehandAgent {
         let stream_start_ms = Utc::now().timestamp_millis();
         let resp = tokio::select! {
             _ = cancel.cancelled() => {
-                return Err(ApiCallError::Transport(anyhow::anyhow!("cancelled by user")));
+                return Err(ApiCallError::cancelled());
             }
             r = req.send() => {
-                r.map_err(|e| ApiCallError::Transport(anyhow::anyhow!("HTTP request to {url} failed: {e}")))?
+                r.map_err(|e| {
+                    let retryable = xai_grok_sampling_types::error::is_retryable_reqwest(&e);
+                    ApiCallError::Transport {
+                        err: anyhow::anyhow!("HTTP request to {url} failed: {e}"),
+                        retryable,
+                        cancelled: false,
+                    }
+                })?
             }
         };
 
         let status = resp.status();
+        let header_retry_after = extract_retry_after_header(resp.headers());
+        let should_retry = extract_should_retry_header(resp.headers());
         if !status.is_success() {
             let text = resp.text().await.unwrap_or_default();
+            let retry_after_secs = header_retry_after
+                .or_else(|| xai_grok_sampler::extract_retry_after_from_body(&text));
             return Err(ApiCallError::Http {
                 status: status.as_u16(),
                 body: text,
+                retry_after_secs,
+                should_retry,
             });
         }
 
@@ -1196,9 +1379,10 @@ impl FreehandAgent {
             let text = resp
                 .text()
                 .await
-                .map_err(|e| ApiCallError::Transport(e.into()))?;
-            let val: Value = serde_json::from_str(&text)
-                .map_err(|e| ApiCallError::Transport(anyhow::anyhow!("invalid JSON response: {e}")))?;
+                .map_err(|e| ApiCallError::retryable_transport(e.into()))?;
+            let val: Value = serde_json::from_str(&text).map_err(|e| {
+                ApiCallError::non_retryable_transport(anyhow::anyhow!("invalid JSON response: {e}"))
+            })?;
             let parsed = parse_responses_object(&val);
             if !parsed.assistant_text.is_empty() {
                 on_event(FreehandEvent::TextDelta(parsed.assistant_text.clone()));
@@ -1218,11 +1402,11 @@ impl FreehandAgent {
 
         while let Some(chunk) = tokio::select! {
             _ = cancel.cancelled() => {
-                return Err(ApiCallError::Transport(anyhow::anyhow!("cancelled by user")));
+                return Err(ApiCallError::cancelled());
             }
             c = byte_stream.next() => c,
         } {
-            let bytes = chunk.map_err(|e| ApiCallError::Transport(e.into()))?;
+            let bytes = chunk.map_err(|e| ApiCallError::retryable_transport(e.into()))?;
             buf.extend_from_slice(&bytes);
             while let Some(idx) = buf.iter().position(|&b| b == b'\n') {
                 let line_bytes: Vec<u8> = buf.drain(..=idx).collect();
@@ -1509,10 +1693,40 @@ fn process_sse_line(
             }
         }
         "response.failed" | "error" => {
-            return Err(ApiCallError::Http {
-                status: 400,
-                body: ev.to_string(),
-            });
+            let body = ev.to_string();
+            let err_obj = ev
+                .get("error")
+                .or_else(|| ev.get("response").and_then(|r| r.get("error")));
+            let err_code = err_obj
+                .and_then(|e| e.get("code").or_else(|| e.get("type")))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let err_msg = err_obj
+                .and_then(|e| e.get("message"))
+                .and_then(Value::as_str)
+                .unwrap_or(&body);
+            let msg_lower = err_msg.to_ascii_lowercase();
+            if err_code.contains("rate_limit") || msg_lower.contains("rate limit") {
+                return Err(ApiCallError::Http {
+                    status: 429,
+                    retry_after_secs: xai_grok_sampler::extract_retry_after_from_body(err_msg),
+                    should_retry: None,
+                    body,
+                });
+            }
+            if err_code.contains("invalid_request")
+                || err_code.contains("bad_request")
+                || xai_grok_sampling_types::is_context_length_error(err_msg)
+            {
+                return Err(ApiCallError::Http {
+                    status: 400,
+                    retry_after_secs: None,
+                    should_retry: None,
+                    body,
+                });
+            }
+            return Err(ApiCallError::Stream { message: body });
         }
         _ => {}
     }
@@ -2020,6 +2234,8 @@ mod tests {
             context_window: Some(128_000),
             bash_timeout_s: 30,
             extra_headers: vec![],
+            max_retries: None,
+            rate_limit_retry_threshold: None,
             extra: std::collections::BTreeMap::new(),
         }
     }
