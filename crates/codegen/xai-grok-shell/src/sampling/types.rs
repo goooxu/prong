@@ -1,7 +1,7 @@
 // This re-export keeps all existing `crate::sampling::types::*` imports working
 pub use xai_grok_sampling_types::types::*;
 
-// `CreateResponseWrapper` and `MessagesRequestWrapper` live in `xai-grok-sampling-types::types`, re-exported above via the wildcard
+// `CreateResponseWrapper` lives in `xai-grok-sampling-types::types`, re-exported above via the wildcard
 // That placement lets the `xai-grok-sampler` crate reference them without a circular dep on `xai-grok-shell`
 
 // Tests for the types live in the xai-grok-sampling-types crate

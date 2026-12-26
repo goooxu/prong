@@ -15,7 +15,7 @@ const TOOL_IMAGE_COMPACT_NOTE: &str = "[One or more images from this tool result
 
 /// Hard request-body ceiling enforced by the inference proxy; the budget for a config that never passed model resolution.
 /// Larger bodies are rejected with HTTP 413 or a connection reset. Inline image `data:` URLs dominate.
-const MAX_REQUEST_BYTES: usize = ApiBackend::ChatCompletions
+const MAX_REQUEST_BYTES: usize = ApiBackend::Responses
     .default_max_request_bytes()
     .get() as usize;
 
@@ -434,20 +434,8 @@ mod tests {
     fn backend_defaults_scale_the_limits() {
         assert_eq!(
             image_budget_limits(None),
-            image_budget_limits(Some(
-                ApiBackend::ChatCompletions.default_max_request_bytes()
-            )),
-            "the resolved proxy default matches the unresolved fallback"
-        );
-        assert_eq!(
             image_budget_limits(Some(ApiBackend::Responses.default_max_request_bytes())),
-            image_budget_limits(Some(
-                ApiBackend::ChatCompletions.default_max_request_bytes()
-            ))
-        );
-        assert_eq!(
-            (30_000_000 - TRIGGER_HEADROOM_BYTES, 15_000_000),
-            image_budget_limits(Some(ApiBackend::Messages.default_max_request_bytes()))
+            "the resolved proxy default matches the unresolved fallback"
         );
     }
 

@@ -3611,10 +3611,7 @@ impl ConfigModelOverride {
         if let Some(v) = self.supports_reasoning_effort {
             entry.info.supports_reasoning_effort = v;
         } else if !entry.info.supports_reasoning_effort
-            && matches!(
-                entry.info.api_backend,
-                ApiBackend::Messages | ApiBackend::Responses
-            )
+            && matches!(entry.info.api_backend, ApiBackend::Responses)
             && !had_base
         {
             entry.info.supports_reasoning_effort = true;
