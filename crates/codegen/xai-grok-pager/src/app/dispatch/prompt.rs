@@ -1479,6 +1479,21 @@ pub(super) fn handle_prompt_response(
 
         agent.session.finish_turn(&mut agent.scrollback);
 
+        // Defense-in-depth: retire any lingering optimistic echo for this completed prompt so
+        // `agent.shared_queue` can never strand subsequent user messages behind a ghost row.
+        if let Some(finished_pid) = response_pid.as_deref().or(prompt_id.as_deref())
+            && let Some(sid) = agent.session.session_id.as_ref().map(|s| s.0.to_string())
+        {
+            retire_optimistic_echo(
+                &mut app.optimistic_prompt_echoes,
+                &mut app.shared_prompt_queues,
+                &sid,
+                finished_pid,
+            );
+            agent.shared_queue.retain(|e| e.id != finished_pid);
+            agent.note_queue_echo_retired(finished_pid);
+        }
+
         // Insert the session event message (skip TurnCompleted for bash-mode, which has no agent turn)
         let event = match (&result, was_cancelling) {
             (Ok(_), false) if agent.bash_turn => None,

@@ -1,9 +1,8 @@
 use std::path::{Component, Path};
 
 use crate::sampling::{
-    ApiBackend, ChatCompletionRequest, ChatRequestMessage, Client as OaiCompatClient,
-    ConversationRequest, ConversationToolChoice, HostedTool, SamplingError, ToolChoice,
-    ToolDefinition, ToolSpec, conversation_to_chat_messages,
+    ApiBackend, ChatRequestMessage, Client as OaiCompatClient, ConversationRequest,
+    ConversationToolChoice, HostedTool, SamplingError, ToolChoice, ToolDefinition, ToolSpec,
 };
 use agent_client_protocol as acp;
 use async_openai::types::responses::ResponseStreamEvent;

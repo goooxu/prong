@@ -161,6 +161,12 @@ pub struct FreehandEndpointConfig {
     pub bash_timeout_s: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra_headers: Vec<(String, String)>,
+    /// Optional model/global general retry ceiling (total attempts; aligns with `--grok` `max_retries`).
+    #[serde(skip)]
+    pub max_retries: Option<u32>,
+    /// Optional model/global HTTP 429 total-attempt ceiling (aligns with `--grok` `rate_limit_retry_threshold`).
+    #[serde(skip)]
+    pub rate_limit_retry_threshold: Option<u32>,
     /// Preserve any additional upstream FreeHand `config.json` fields losslessly.
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
@@ -378,6 +384,8 @@ pub fn resolve_endpoint_config_with_catalog(
         context_window,
         bash_timeout_s: default_bash_timeout_s(),
         extra_headers,
+        max_retries: entry.info.max_retries,
+        rate_limit_retry_threshold: entry.info.rate_limit_retry_threshold,
         extra: BTreeMap::new(),
     }
 }

@@ -2,7 +2,8 @@ use std::time::Duration;
 
 use xai_grok_sampling_types::{SamplingError, is_retryable_api_status};
 
-pub const RATE_LIMIT_RETRY_THRESHOLD: u32 = 2;
+/// Default total-attempt ceiling for HTTP 429 rate-limited requests (1 initial attempt + 50 retries).
+pub const RATE_LIMIT_RETRY_THRESHOLD: u32 = 51;
 
 pub const RATE_LIMIT_RETRY_DISABLED: u32 = 1;
 
@@ -10,7 +11,84 @@ pub const DEFAULT_MAX_RETRIES: u32 = 15;
 
 pub const MAX_RETRY_BACKOFF: Duration = Duration::from_secs(30);
 
+pub const MAX_RETRY_AFTER_SECS: u64 = 120;
+
 pub const TRANSPORT_REBUILD_BACKOFF: Duration = Duration::from_millis(200);
+
+/// Extract a retry delay (in whole seconds, capped at `MAX_RETRY_AFTER_SECS`) from an error
+/// response body when the HTTP `Retry-After` header is absent.
+///
+/// Recognizes common gateway/provider phrasings such as:
+/// - `Retry after 34 s` / `Retry after 34s` / `Retry after 34 seconds`
+/// - `retry-after: 34`
+/// - `try again in 12.5s` / `try again in 500ms` / `try again in 2 minutes`
+/// - `please wait 15s`
+pub fn extract_retry_after_from_body(body: &str) -> Option<u64> {
+    let lower = body.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    const CUES: &[(&str, bool)] = &[
+        ("retry after", true),
+        ("retry-after", true),
+        ("try again in", false),
+        ("retry in", false),
+        ("please wait", false),
+    ];
+
+    for &(cue, unit_optional) in CUES {
+        let mut search_from = 0usize;
+        while let Some(rel) = lower[search_from..].find(cue) {
+            let mut pos = search_from + rel + cue.len();
+            search_from = pos;
+            while pos < bytes.len()
+                && matches!(bytes[pos], b' ' | b'\t' | b':' | b'=' | b'\r' | b'\n')
+            {
+                pos += 1;
+            }
+            let num_start = pos;
+            while pos < bytes.len() && bytes[pos].is_ascii_digit() {
+                pos += 1;
+            }
+            if pos == num_start {
+                continue;
+            }
+            if pos < bytes.len() && bytes[pos] == b'.' {
+                let frac_start = pos + 1;
+                let mut frac_end = frac_start;
+                while frac_end < bytes.len() && bytes[frac_end].is_ascii_digit() {
+                    frac_end += 1;
+                }
+                if frac_end > frac_start {
+                    pos = frac_end;
+                }
+            }
+            let Ok(num) = lower[num_start..pos].parse::<f64>() else {
+                continue;
+            };
+            if !num.is_finite() || num <= 0.0 {
+                continue;
+            }
+
+            while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t') {
+                pos += 1;
+            }
+            let unit_start = pos;
+            while pos < bytes.len() && bytes[pos].is_ascii_alphabetic() {
+                pos += 1;
+            }
+            let unit = &lower[unit_start..pos];
+            let secs_f64 = match unit {
+                "ms" | "msec" | "msecs" | "millisecond" | "milliseconds" => num / 1000.0,
+                "s" | "sec" | "secs" | "second" | "seconds" => num,
+                "m" | "min" | "mins" | "minute" | "minutes" => num * 60.0,
+                "" if unit_optional => num,
+                _ => continue,
+            };
+            let secs = (secs_f64.ceil() as u64).clamp(1, MAX_RETRY_AFTER_SECS);
+            return Some(secs);
+        }
+    }
+    None
+}
 
 pub(crate) fn resolve_max_retries_with_env(
     env_override: Option<&str>,
@@ -129,7 +207,7 @@ pub fn classify_error(
 
     if err.is_rate_limited() {
         let next_attempt = retry_count + 1;
-        if next_attempt >= max_retries.min(rate_limit_threshold) {
+        if next_attempt >= rate_limit_threshold {
             return RetryDecision::Fatal(clone_error(err));
         }
         let backoff = err
@@ -620,12 +698,53 @@ mod tests {
     #[test]
     fn classify_rate_limited_capped_at_threshold() {
         let err = api_err(StatusCode::TOO_MANY_REQUESTS, "slow");
-        match classify_error(&err, 1, 5, RATE_LIMIT_RETRY_THRESHOLD) {
+        // Retries up to RATE_LIMIT_RETRY_THRESHOLD - 1 (default 50 retries) even when max_retries < threshold.
+        assert!(matches!(
+            classify_error(&err, RATE_LIMIT_RETRY_THRESHOLD - 2, 15, RATE_LIMIT_RETRY_THRESHOLD),
+            RetryDecision::RetryWithBackoff {
+                is_rate_limited: true,
+                ..
+            }
+        ));
+        match classify_error(
+            &err,
+            RATE_LIMIT_RETRY_THRESHOLD - 1,
+            15,
+            RATE_LIMIT_RETRY_THRESHOLD,
+        ) {
             RetryDecision::Fatal(SamplingError::Api { status, .. }) => {
                 assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
             }
             other => panic!("expected Fatal at threshold, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn extract_retry_after_from_body_parses_common_gateway_messages() {
+        assert_eq!(
+            extract_retry_after_from_body(
+                "Rate limit exceeded: openai/gpt-6.2-sol is over its 10,000,000 tokens per minute limit. Retry after 34 s, or ask your org admin to raise the limit."
+            ),
+            Some(34)
+        );
+        assert_eq!(
+            extract_retry_after_from_body("Please try again in 12.2s."),
+            Some(13)
+        );
+        assert_eq!(
+            extract_retry_after_from_body("Rate limited; try again in 500ms"),
+            Some(1)
+        );
+        assert_eq!(
+            extract_retry_after_from_body("Retry-After: 200"),
+            Some(MAX_RETRY_AFTER_SECS)
+        );
+        assert_eq!(
+            extract_retry_after_from_body(
+                "Request too large for model: Limit 30000, Requested 50000 tokens per min"
+            ),
+            None
+        );
     }
 
     #[test]
