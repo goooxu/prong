@@ -51,6 +51,33 @@ struct PendingFreehandSession {
     permission_mode_hint: Option<String>,
 }
 
+/// Broadcast `x.ai/queue/changed` for flat-session modes (`prong` / `--freehand`) so the TUI
+/// promotes or retires optimistic `shared_queue` / `running_wake_turn` entries cleanly when
+/// prompts or background wakes start and finish (matching `--grok`).
+async fn broadcast_freehand_queue_changed(
+    gw: &impl acp::Client,
+    sid: &acp::SessionId,
+    running_prompt_id: Option<String>,
+    running_text: Option<String>,
+    running_kind: Option<String>,
+) {
+    let payload = crate::session::prompt_queue::QueueChanged {
+        session_id: sid.0.to_string(),
+        entries: Vec::new(),
+        running_prompt_id,
+        running_text,
+        running_kind,
+        running_combined_texts: None,
+    };
+    if let Ok(raw) = serde_json::value::to_raw_value(&payload) {
+        let ext = acp::ExtNotification::new(
+            crate::session::prompt_queue::QUEUE_CHANGED_METHOD,
+            raw.into(),
+        );
+        let _ = gw.ext_notification(ext).await;
+    }
+}
+
 async fn send_harness_note_ext(
     gw: &impl acp::Client,
     session_id: &acp::SessionId,
@@ -229,6 +256,14 @@ impl FreehandSessionHost {
                 active_cancels
                     .borrow_mut()
                     .insert(sid_key.clone(), turn_cancel.clone());
+                broadcast_freehand_queue_changed(
+                    &gw,
+                    &sid,
+                    Some(wake.prompt_id.clone()),
+                    None,
+                    Some("prompt".to_string()),
+                )
+                .await;
 
                 let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<FreehandEvent>();
                 let gw_pump = gw.clone();
@@ -319,6 +354,7 @@ impl FreehandSessionHost {
                     let ext = acp::ExtNotification::new("x.ai/session/update", raw.into());
                     let _ = gw.ext_notification(ext).await;
                 }
+                broadcast_freehand_queue_changed(&gw, &sid, None, None, None).await;
             }
         });
     }
@@ -1089,6 +1125,14 @@ pub(crate) async fn handle_prompt(
 
     let turn_res = {
         let mut fh_guard = handle.lock().await;
+        broadcast_freehand_queue_changed(
+            &agent.gateway,
+            &sid,
+            prompt_id.clone(),
+            Some(user_text.clone()),
+            Some("prompt".to_string()),
+        )
+        .await;
         fh_guard
             .run_user_turn(&user_text, max_rounds, cancel.clone(), |ev| {
                 let _ = ev_tx.send(ev);
@@ -1102,6 +1146,7 @@ pub(crate) async fn handle_prompt(
         .active_cancels
         .borrow_mut()
         .remove(sid.0.as_ref());
+    broadcast_freehand_queue_changed(&agent.gateway, &sid, None, None, None).await;
 
     match turn_res {
         Ok(outcome) => {
@@ -1116,11 +1161,16 @@ pub(crate) async fn handle_prompt(
                 let fh_guard = handle.lock().await;
                 build_prompt_usage(&fh_guard)
             };
-            let meta = json!({
+            let mut meta = json!({
                 "usage": usage,
                 "sessionMode": mode.as_str(),
                 "transcriptEdits": outcome.transcript_edits,
             });
+            if let Some(ref pid) = prompt_id
+                && let Some(obj) = meta.as_object_mut()
+            {
+                obj.insert("promptId".to_string(), json!(pid));
+            }
             Ok(acp::PromptResponse::new(stop).meta(meta.as_object().cloned()))
         }
         Err(err) => Err(acp::Error::internal_error().data(err.to_string())),
