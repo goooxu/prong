@@ -1701,8 +1701,9 @@ fn format_tool_title(name: &str, args: &Value) -> String {
             } else if let Some(ids) = args.get("task_ids").and_then(Value::as_array) {
                 match ids.len() {
                     0 => name.to_string(),
-                    1 => ids[0]
-                        .as_str()
+                    1 => ids
+                        .first()
+                        .and_then(Value::as_str)
                         .map(|id| format!("{name} {}", truncate_utf8(id, 48)))
                         .unwrap_or_else(|| name.to_string()),
                     n => format!("{name} ({n} tasks)"),

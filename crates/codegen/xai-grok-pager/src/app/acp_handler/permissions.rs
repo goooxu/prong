@@ -338,11 +338,18 @@ fn task_args_lines(req: &acp::RequestPermissionRequest) -> Vec<String> {
     } else {
         lines.push(format!("Subagent: {subagent}"));
     }
+    let acp_title = req
+        .tool_call
+        .fields
+        .title
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("");
     if let Some(desc) = raw
         .get("description")
         .and_then(|v| v.as_str())
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty() && *s != acp_title)
     {
         lines.push(format!("Task: {desc}"));
     }
@@ -600,8 +607,7 @@ mod tests {
         );
         let lines = permission_description_lines(&req, None);
         assert_eq!(lines[0], "Subagent: general-purpose (background)");
-        assert_eq!(lines[1], "Task: Solve problem 1");
-        assert_eq!(lines[2], "Prompt: Write kernel 1");
-        assert_eq!(lines[3], "  Benchmark on GPU");
+        assert_eq!(lines[1], "Prompt: Write kernel 1");
+        assert_eq!(lines[2], "  Benchmark on GPU");
     }
 }
