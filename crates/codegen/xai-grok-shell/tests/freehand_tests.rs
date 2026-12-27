@@ -1844,14 +1844,14 @@ async fn rate_limit_429_retries_past_default_max_retries_and_honors_body_retry_a
     use tokio_util::sync::CancellationToken;
     use xai_grok_shell::freehand::runtime::{FreehandAgent, FreehandEvent};
 
-    // 16 consecutive 429s (> DEFAULT_MAX_RETRIES = 15) + 1x 408 + 1x 503, then 200 OK.
+    // 16 consecutive 429s (> DEFAULT_MAX_RETRIES = 15) + 1x 408 + 1x body-only 429 + 1x empty 200 SSE stream, then 200 OK.
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let hits = Arc::new(AtomicUsize::new(0));
     let hits_srv = Arc::clone(&hits);
 
     let srv = tokio::spawn(async move {
-        for _ in 0..19 {
+        for _ in 0..20 {
             let (mut sock, _) = listener.accept().await.unwrap();
             let mut req_buf = vec![0u8; 8192];
             let _ = sock.read(&mut req_buf).await;
@@ -1870,6 +1870,10 @@ async fn rate_limit_429_retries_past_default_max_retries_and_honors_body_retry_a
                     body.len(),
                     body
                 )
+            } else if n == 18 {
+                // Empty HTTP 200 SSE stream (proxy dropped immediately) -> retried like --grok EmptyResponse.
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_string()
             } else {
                 let sse = concat!(
                     "data: {\"type\":\"response.output_text.delta\",\"delta\":\"recovered\"}\n\n",
@@ -1908,7 +1912,7 @@ async fn rate_limit_429_retries_past_default_max_retries_and_honors_body_retry_a
 
     let _ = srv.await;
     assert_eq!(out.reply, "recovered");
-    assert_eq!(hits.load(Ordering::SeqCst), 19);
+    assert_eq!(hits.load(Ordering::SeqCst), 20);
     assert!(
         notes.iter().any(|n| n.contains("HTTP 429 rate limited") && n.contains("(16/50)")),
         "expected 429 retry note past 15 with /50 cap: {notes:?}"

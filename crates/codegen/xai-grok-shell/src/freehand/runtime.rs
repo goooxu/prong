@@ -99,11 +99,13 @@ enum ApiCallError {
     },
     Stream {
         message: String,
+        partial_output: bool,
     },
     Transport {
         err: anyhow::Error,
         retryable: bool,
         cancelled: bool,
+        partial_output: bool,
     },
 }
 
@@ -142,6 +144,7 @@ impl ApiCallError {
             err: anyhow::anyhow!("cancelled by user"),
             retryable: false,
             cancelled: true,
+            partial_output: false,
         }
     }
 
@@ -150,14 +153,16 @@ impl ApiCallError {
             err,
             retryable: false,
             cancelled: false,
+            partial_output: false,
         }
     }
 
-    fn retryable_transport(err: anyhow::Error) -> Self {
+    fn retryable_transport(err: anyhow::Error, partial_output: bool) -> Self {
         Self::Transport {
             err,
             retryable: true,
             cancelled: false,
+            partial_output,
         }
     }
 
@@ -206,17 +211,33 @@ impl ApiCallError {
                 }
                 None
             }
-            Self::Stream { message } => {
+            Self::Stream {
+                message,
+                partial_output,
+            } => {
                 if xai_grok_sampling_types::is_context_length_error(message) {
                     return None;
                 }
-                Some((false, false, None, "stream interrupted".into()))
+                let summary = if *partial_output {
+                    "stream interrupted mid-response; discarding partial output"
+                } else {
+                    "stream interrupted"
+                };
+                Some((false, false, None, summary.into()))
             }
             Self::Transport {
                 retryable: true,
                 cancelled: false,
+                partial_output,
                 ..
-            } => Some((false, true, None, "connection error".into())),
+            } => {
+                let summary = if *partial_output {
+                    "connection dropped mid-response; discarding partial output"
+                } else {
+                    "connection error"
+                };
+                Some((false, true, None, summary.into()))
+            }
             Self::Transport { .. } => None,
         }
     }
@@ -226,7 +247,7 @@ impl ApiCallError {
             Self::Http { status, body, .. } => {
                 anyhow::anyhow!("Responses API error (HTTP {status}): {body}")
             }
-            Self::Stream { message } => {
+            Self::Stream { message, .. } => {
                 anyhow::anyhow!("Responses API stream error: {message}")
             }
             Self::Transport { err, .. } => err,
@@ -1355,6 +1376,7 @@ impl FreehandAgent {
                         err: anyhow::anyhow!("HTTP request to {url} failed: {e}"),
                         retryable,
                         cancelled: false,
+                        partial_output: false,
                     }
                 })?
             }
@@ -1379,7 +1401,7 @@ impl FreehandAgent {
             let text = resp
                 .text()
                 .await
-                .map_err(|e| ApiCallError::retryable_transport(e.into()))?;
+                .map_err(|e| ApiCallError::retryable_transport(e.into(), false))?;
             let val: Value = serde_json::from_str(&text).map_err(|e| {
                 ApiCallError::non_retryable_transport(anyhow::anyhow!("invalid JSON response: {e}"))
             })?;
@@ -1406,7 +1428,9 @@ impl FreehandAgent {
             }
             c = byte_stream.next() => c,
         } {
-            let bytes = chunk.map_err(|e| ApiCallError::retryable_transport(e.into()))?;
+            let had_partial = !streamed_text.is_empty() || !streamed_reasoning.is_empty();
+            let bytes = chunk
+                .map_err(|e| ApiCallError::retryable_transport(e.into(), had_partial))?;
             buf.extend_from_slice(&bytes);
             while let Some(idx) = buf.iter().position(|&b| b == b'\n') {
                 let line_bytes: Vec<u8> = buf.drain(..=idx).collect();
@@ -1443,6 +1467,14 @@ impl FreehandAgent {
                 parsed.reasoning_text = streamed_reasoning;
             }
             Ok(parsed)
+        } else if fallback_items.is_empty()
+            && streamed_text.is_empty()
+            && streamed_reasoning.is_empty()
+        {
+            Err(ApiCallError::Stream {
+                message: "empty response from model (SSE stream ended without output)".into(),
+                partial_output: false,
+            })
         } else {
             if fallback_items.is_empty() && !streamed_text.is_empty() {
                 fallback_items.push(json!({
@@ -1726,7 +1758,10 @@ fn process_sse_line(
                     body,
                 });
             }
-            return Err(ApiCallError::Stream { message: body });
+            return Err(ApiCallError::Stream {
+                message: body,
+                partial_output: !streamed_text.is_empty() || !streamed_reasoning.is_empty(),
+            });
         }
         _ => {}
     }
