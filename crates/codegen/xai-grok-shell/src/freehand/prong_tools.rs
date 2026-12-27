@@ -38,13 +38,13 @@ use xai_grok_tools::implementations::grok_build::task::backend::{
     ChannelBackend, SubagentBackendResource,
 };
 use xai_grok_tools::implementations::grok_build::task::coordinator::{
-    ChildCompletion, ChildControl, ChildRunOutput, ChildRunRequest, ChildRunner, CoordinatorConfig,
-    SubagentCoordinator, SubagentProgress,
+    ActiveMessageAdmission, ChildCompletion, ChildControl, ChildRunOutput, ChildRunRequest,
+    ChildRunner, CoordinatorConfig, SendBoxFuture, SubagentCoordinator, SubagentProgress,
 };
 use xai_grok_tools::implementations::grok_build::task::root_control::NoRootControl;
 use xai_grok_tools::implementations::grok_build::task::types::{
-    SessionIdResource, SubagentDepthCounter, SubagentDescribeOutcome, SubagentResult,
-    SubagentValidateTypeOutcome,
+    ActiveAgentMessageDelivery, SessionIdResource, SubagentDepthCounter, SubagentDescribeOutcome,
+    SubagentResult, SubagentValidateTypeOutcome,
 };
 use xai_grok_tools::implementations::grok_build::update_goal::{
     GoalUpdateHandle, RejectReason, UpdateGoalAck, UpdateGoalEnvelope,
@@ -524,7 +524,10 @@ impl ProngToolkit {
             SubagentCoordinator::from_channel(sub_rx, runner, coord_cfg).run(),
         );
         let subagent_resources = SubagentSessionResources {
-            backend: SubagentBackendResource(Arc::new(ChannelBackend::from_coordinator(sub_sender))),
+            backend: SubagentBackendResource(Arc::new(ChannelBackend::for_coordinator_session(
+                sub_sender,
+                opts.session_id.0.to_string(),
+            ))),
             event_sender: sub_event_tx,
             depth: SubagentDepthCounter(opts.subagent_depth),
             session_id: SessionIdResource(opts.session_id.0.to_string()),
@@ -1101,21 +1104,90 @@ fn wire_responses_auto_classifier(
 }
 
 // ---------------------------------------------------------------------------
-// Subagent ChildRunner for Prong default mode (`task` / `wait_tasks` / etc.)
+// Subagent ChildRunner for Prong default mode (`task` / `send_subagent_message` / `wait_tasks`)
 // ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct ChildInboxState {
+    closed: bool,
+    messages: Vec<String>,
+}
+
+/// Thread-safe active-message inbox shared between [`ProngChildControl`] (coordinator side)
+/// and the running child [`FreehandAgent`].
+#[derive(Clone, Default)]
+pub(crate) struct ChildMessageInbox {
+    inner: Arc<parking_lot::Mutex<ChildInboxState>>,
+}
+
+impl ChildMessageInbox {
+    pub(crate) fn admit(&self, delivery: ActiveAgentMessageDelivery) -> ActiveMessageAdmission {
+        let mut state = self.inner.lock();
+        if state.closed {
+            return ActiveMessageAdmission::ChannelClosed;
+        }
+        let msg = delivery.message();
+        let formatted = format!(
+            "<parent_agent_message message_id=\"{}\" sender=\"{}\">\n{}\n</parent_agent_message>",
+            msg.message_id, msg.sender_session_id, msg.text
+        );
+        match delivery.commit_admission(|| {
+            state.messages.push(formatted);
+        }) {
+            Some(()) => ActiveMessageAdmission::Admitted,
+            None => ActiveMessageAdmission::Rejected,
+        }
+    }
+
+    pub(crate) fn drain(&self) -> Vec<String> {
+        let mut state = self.inner.lock();
+        std::mem::take(&mut state.messages)
+    }
+
+    /// Atomically close the inbox if empty; otherwise drain and return the remaining messages
+    /// so no admitted message is lost right as the child is finishing its last round.
+    pub(crate) fn close_if_empty(&self) -> Option<Vec<String>> {
+        let mut state = self.inner.lock();
+        if state.messages.is_empty() {
+            state.closed = true;
+            None
+        } else {
+            Some(std::mem::take(&mut state.messages))
+        }
+    }
+
+    pub(crate) fn close(&self) {
+        self.inner.lock().closed = true;
+    }
+}
 
 struct ProngChildControl {
     cancel: CancellationToken,
+    inbox: ChildMessageInbox,
+    live_stats: Arc<parking_lot::Mutex<ChildLiveStats>>,
 }
 
 impl ChildControl for ProngChildControl {
     type ProgressFuture = std::future::Ready<SubagentProgress>;
 
     fn progress(&self) -> Self::ProgressFuture {
-        std::future::ready(SubagentProgress::default())
+        let s = self.live_stats.lock();
+        std::future::ready(SubagentProgress {
+            tool_call_count: s.tool_calls,
+            ..SubagentProgress::default()
+        })
+    }
+
+    fn send_active_message(
+        &self,
+        delivery: ActiveAgentMessageDelivery,
+    ) -> SendBoxFuture<ActiveMessageAdmission> {
+        let admission = self.inbox.admit(delivery);
+        Box::pin(std::future::ready(admission))
     }
 
     fn cancel(&self) {
+        self.inbox.close();
         self.cancel.cancel();
     }
 }
@@ -1172,9 +1244,11 @@ impl ChildRunner for ProngChildRunner {
             let subagent_type = req.request.subagent_type.clone();
             let description = req.request.description.clone();
             let attempt_id = Some(req.attempt_id.to_string());
-            let child_sid = format!("sub-{subagent_id}");
+            let child_sid = subagent_id.clone();
             let cancel = req.cancellation.clone();
             let context_window_tokens = ep.context_window.unwrap_or(0);
+            let inbox = ChildMessageInbox::default();
+            let live_stats = Arc::new(parking_lot::Mutex::new(ChildLiveStats::default()));
 
             let _ = req
                 .reporter
@@ -1189,6 +1263,8 @@ impl ChildRunner for ProngChildRunner {
                         definition_background: false,
                         control: ProngChildControl {
                             cancel: cancel.clone(),
+                            inbox: inbox.clone(),
+                            live_stats: live_stats.clone(),
                         },
                     },
                 )
@@ -1300,7 +1376,6 @@ impl ChildRunner for ProngChildRunner {
                 };
 
             child_agent.disable_snapshots("subagent");
-            let live_stats = Arc::new(parking_lot::Mutex::new(ChildLiveStats::default()));
             let mut toolkit = match ProngToolkit::new(ProngToolkitOptions {
                 session_id: acp::SessionId::new(child_sid.clone()),
                 cwd: cwd.clone(),
@@ -1329,6 +1404,7 @@ impl ChildRunner for ProngChildRunner {
             };
             toolkit.set_live_stats(live_stats.clone());
             child_agent.attach_prong_toolkit(toolkit);
+            child_agent.attach_child_inbox(inbox.clone());
 
             // Periodic `SubagentProgress` publisher so elapsed time and tool-call counters tick live in Minimal TUI.
             let progress_stop = CancellationToken::new();
@@ -1381,6 +1457,7 @@ impl ChildRunner for ProngChildRunner {
             let turn_res = child_agent
                 .run_user_turn(&prompt, Some(32), cancel.clone(), |_| {})
                 .await;
+            inbox.close();
 
             progress_stop.cancel();
             if let Some(task) = progress_task {
