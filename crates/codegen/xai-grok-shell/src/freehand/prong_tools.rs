@@ -139,26 +139,36 @@ pub(crate) struct ProngToolkit {
 
 /// Build the `ToolServerConfig` enabling all 17 pure-local Grok tools.
 pub(crate) fn build_seventeen_tool_server_config() -> ToolServerConfig {
+    build_tool_server_config_for_session(false)
+}
+
+/// Build the `ToolServerConfig` for a root or child-subagent Prong session.
+/// Mirrors `--grok`: child subagents never receive `ask_user_question` (they report
+/// missing information back to the parent session instead of opening concurrent user modals).
+pub(crate) fn build_tool_server_config_for_session(is_subagent: bool) -> ToolServerConfig {
+    let mut tools = vec![
+        ToolConfig::for_tool::<grok_build::BashTool>(),
+        ToolConfig::for_tool::<grok_build::ReadFileTool>(),
+        ToolConfig::for_tool::<grok_build::SearchReplaceTool>(),
+        ToolConfig::for_tool::<opencode::OpenCodeWriteTool>(),
+        ToolConfig::for_tool::<grok_build::ListDirTool>(),
+        ToolConfig::for_tool::<grok_build::GrepTool>(),
+        ToolConfig::for_tool::<grok_build::KillTaskTool>(),
+        ToolConfig::for_tool::<grok_build::KillTerminalCommandTool>(),
+        ToolConfig::for_tool::<grok_build::TodoWriteTool>(),
+        ToolConfig::for_tool::<grok_build::UpdateGoalTool>(),
+        ToolConfig::for_tool::<grok_build::TaskOutputTool>(),
+        ToolConfig::for_tool::<grok_build::GetTerminalCommandOutputTool>(),
+        ToolConfig::for_tool::<grok_build::WaitTasksTool>(),
+        ToolConfig::for_tool::<grok_build::TaskTool>(),
+        ToolConfig::for_tool::<grok_build::SendSubagentMessageTool>(),
+        ToolConfig::for_tool::<grok_build::MonitorTool>(),
+    ];
+    if !is_subagent {
+        tools.push(ToolConfig::for_tool::<grok_build::AskUserQuestionTool>());
+    }
     ToolServerConfig {
-        tools: vec![
-            ToolConfig::for_tool::<grok_build::BashTool>(),
-            ToolConfig::for_tool::<grok_build::ReadFileTool>(),
-            ToolConfig::for_tool::<grok_build::SearchReplaceTool>(),
-            ToolConfig::for_tool::<opencode::OpenCodeWriteTool>(),
-            ToolConfig::for_tool::<grok_build::ListDirTool>(),
-            ToolConfig::for_tool::<grok_build::GrepTool>(),
-            ToolConfig::for_tool::<grok_build::KillTaskTool>(),
-            ToolConfig::for_tool::<grok_build::KillTerminalCommandTool>(),
-            ToolConfig::for_tool::<grok_build::TodoWriteTool>(),
-            ToolConfig::for_tool::<grok_build::UpdateGoalTool>(),
-            ToolConfig::for_tool::<grok_build::TaskOutputTool>(),
-            ToolConfig::for_tool::<grok_build::GetTerminalCommandOutputTool>(),
-            ToolConfig::for_tool::<grok_build::WaitTasksTool>(),
-            ToolConfig::for_tool::<grok_build::TaskTool>(),
-            ToolConfig::for_tool::<grok_build::SendSubagentMessageTool>(),
-            ToolConfig::for_tool::<grok_build::AskUserQuestionTool>(),
-            ToolConfig::for_tool::<grok_build::MonitorTool>(),
-        ],
+        tools,
         behavior_preset: None,
     }
 }
@@ -538,12 +548,12 @@ impl ProngToolkit {
             session_id: SessionIdResource(opts.session_id.0.to_string()),
         };
 
-        // 4. Finalize ToolBridge with all 17 Grok pure-local tools
+        // 4. Finalize ToolBridge with all pure-local Grok tools (omitting `ask_user_question` on subagents, matching `--grok`)
         let terminal_backend = Arc::new(LocalTerminalBackend::new_local(Default::default()));
         let state_path = opts.session_dir.join(".state").join("tool_state.json");
         let bridge = ToolBridge::finalize_builder(
             ToolBridge::get_builder(),
-            build_seventeen_tool_server_config(),
+            build_tool_server_config_for_session(is_subagent),
             SessionContext {
                 backend: terminal_backend,
                 fs: Arc::new(LocalFs),
@@ -584,8 +594,8 @@ impl ProngToolkit {
             });
         }
 
-        // 5. Wire interactive `ask_user_question` reverse-RPC over ACP when gateway is present
-        if let Some(gw) = opts.gateway.clone() {
+        // 5. Wire interactive `ask_user_question` reverse-RPC over ACP for root sessions only
+        if !is_subagent && let Some(gw) = opts.gateway.clone() {
             let (q_tx, mut q_rx) = mpsc::unbounded_channel::<UserQuestionRequest>();
             bridge.update_resource(UserQuestionSender(q_tx)).await;
             let sid = opts.session_id.clone();

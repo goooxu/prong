@@ -1858,6 +1858,8 @@ fn prong_send_subagent_message_delivers_live_to_running_background_subagent() {
         let msg_sent_srv = Arc::clone(&msg_sent);
         let child_saw_parent_msg = Arc::new(AtomicBool::new(false));
         let child_saw_srv = Arc::clone(&child_saw_parent_msg);
+        let child_exposed_ask_user = Arc::new(AtomicBool::new(false));
+        let child_ask_srv = Arc::clone(&child_exposed_ask_user);
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1869,6 +1871,9 @@ fn prong_send_subagent_message_delivers_live_to_running_background_subagent() {
                 let mut buf = vec![0u8; 65536];
                 let n = sock.read(&mut buf).await.unwrap_or(0);
                 let req_text = String::from_utf8_lossy(&buf[..n]).to_string();
+                if req_text.contains("\"ask_user_question\"") {
+                    child_ask_srv.store(true, Ordering::SeqCst);
+                }
                 child_round += 1;
                 if child_round == 1 {
                     child_started_srv.notify_one();
@@ -1989,6 +1994,10 @@ fn prong_send_subagent_message_delivers_live_to_running_background_subagent() {
             )
             .await;
         let _ = srv.await;
+        assert!(
+            !child_exposed_ask_user.load(Ordering::SeqCst),
+            "child subagent must not advertise ask_user_question (aligned with --grok)"
+        );
         assert!(
             child_saw_parent_msg.load(Ordering::SeqCst),
             "child subagent's second model call must contain MAGIC_GUIDANCE_42"
