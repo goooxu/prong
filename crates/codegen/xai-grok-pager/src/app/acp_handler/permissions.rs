@@ -294,6 +294,9 @@ fn permission_description_lines(
     hook_ask: Option<&xai_grok_workspace::permission::HookAsk>,
 ) -> Vec<String> {
     let mut lines = mcp_args_lines(req);
+    if lines.is_empty() {
+        lines = task_args_lines(req);
+    }
     if is_edit_permission(req)
         && let Some(desc) = protected_edit_description(req)
     {
@@ -301,6 +304,72 @@ fn permission_description_lines(
     }
     if let Some(ask) = hook_ask {
         lines.insert(0, ask.ask_line());
+    }
+    lines
+}
+
+/// Extract readable summary lines for a subagent `task` permission prompt (used in Ask mode or when
+/// a policy/hook explicitly requires confirmation), so the modal is never blank.
+fn task_args_lines(req: &acp::RequestPermissionRequest) -> Vec<String> {
+    let Some(raw) = req.tool_call.fields.raw_input.as_ref() else {
+        return Vec::new();
+    };
+    let is_task_variant = raw.get("variant").and_then(|v| v.as_str()) == Some("Task");
+    let has_task_shape = raw.get("prompt").and_then(|v| v.as_str()).is_some()
+        && (is_task_variant
+            || raw.get("subagent_type").and_then(|v| v.as_str()).is_some()
+            || raw.get("description").and_then(|v| v.as_str()).is_some());
+    if !has_task_shape {
+        return Vec::new();
+    }
+    let mut lines = Vec::new();
+    let subagent = raw
+        .get("subagent_type")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("general-purpose");
+    let bg = raw
+        .get("run_in_background")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if bg {
+        lines.push(format!("Subagent: {subagent} (background)"));
+    } else {
+        lines.push(format!("Subagent: {subagent}"));
+    }
+    if let Some(desc) = raw
+        .get("description")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        lines.push(format!("Task: {desc}"));
+    }
+    if let Some(prompt) = raw
+        .get("prompt")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        const MAX_PREVIEW_LINES: usize = 6;
+        const MAX_LINE_CHARS: usize = 160;
+        let all_lines: Vec<&str> = prompt.lines().collect();
+        for (idx, line) in all_lines.iter().take(MAX_PREVIEW_LINES).enumerate() {
+            let trimmed = line.trim_end();
+            let clipped = match trimmed.char_indices().nth(MAX_LINE_CHARS) {
+                Some((byte_idx, _)) => format!("{}…", &trimmed[..byte_idx]),
+                None => trimmed.to_owned(),
+            };
+            if idx == 0 {
+                lines.push(format!("Prompt: {clipped}"));
+            } else {
+                lines.push(format!("  {clipped}"));
+            }
+        }
+        if all_lines.len() > MAX_PREVIEW_LINES {
+            lines.push(format!("  … (+{} more lines)", all_lines.len() - MAX_PREVIEW_LINES));
+        }
     }
     lines
 }
@@ -509,5 +578,30 @@ mod tests {
             qualify_permission_title_for_local_workspace("Allow Edit?".into(), true),
             "Allow Edit (on your machine)?"
         );
+    }
+
+    #[test]
+    fn task_permission_description_lines_render_subagent_and_prompt() {
+        let req = acp::RequestPermissionRequest::new(
+            acp::SessionId::new("s1"),
+            acp::ToolCallUpdate::new(
+                acp::ToolCallId::new("call-1"),
+                acp::ToolCallUpdateFields::new()
+                    .title("Solve problem 1")
+                    .kind(acp::ToolKind::Other)
+                    .raw_input(serde_json::json!({
+                        "description": "Solve problem 1",
+                        "subagent_type": "general-purpose",
+                        "run_in_background": true,
+                        "prompt": "Write kernel 1\nBenchmark on GPU"
+                    })),
+            ),
+            vec![],
+        );
+        let lines = permission_description_lines(&req, None);
+        assert_eq!(lines[0], "Subagent: general-purpose (background)");
+        assert_eq!(lines[1], "Task: Solve problem 1");
+        assert_eq!(lines[2], "Prompt: Write kernel 1");
+        assert_eq!(lines[3], "  Benchmark on GPU");
     }
 }
