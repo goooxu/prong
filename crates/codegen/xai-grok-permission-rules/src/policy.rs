@@ -356,9 +356,12 @@ impl CompiledPolicy {
         }
         let narrow_only = scope == AllowRuleScope::NarrowOnly;
         // An exec-vehicle head makes any rule effectively a code-execution grant (`Bash(python:*)` is one `-c` away from arbitrary code)
-        // It never counts as narrow, so the classifier stays in the loop
+        // It never counts as narrow, so the classifier stays in the loop — except for an explicit
+        // host-scoped SSH allow rule (e.g. `--allow 'Bash(ssh *10.85.120.13*)'`), where the user
+        // deliberately pinned a specific dev host.
         // The `-c` shells are also floored by `shell_dash_c_script`; this list covers the vehicles that floor does not model
-        if narrow_only && head_is_exec_vehicle(words) {
+        let is_ssh = normalized_command_head(words).as_deref() == Some("ssh");
+        if narrow_only && head_is_exec_vehicle(words) && !is_ssh {
             return false;
         }
         let cmd = words.join(" ");
@@ -369,6 +372,12 @@ impl CompiledPolicy {
             .zip(&self.catchall)
             .any(|((rule, matcher), catchall)| {
                 !(narrow_only && *catchall)
+                    && !(narrow_only
+                        && is_ssh
+                        && !rule
+                            .pattern
+                            .as_deref()
+                            .is_some_and(ssh_rule_is_host_scoped))
                     && matches!(rule.action, RuleAction::Allow)
                     && matches!(rule.tool, ToolFilter::Bash | ToolFilter::Any)
                     && bash_allow_pattern_matches(&cmd, rule, matcher.as_ref())
@@ -693,6 +702,38 @@ fn bash_allow_pattern_matches(
 /// `*` matches everything; blank after trim matches nothing.
 pub fn bash_pattern_matches_command(pattern: &str, command: &str) -> bool {
     bash_command_matches_pattern(command, pattern, None)
+}
+
+/// Whether a `Bash(...)` allow pattern for `ssh` explicitly pins a concrete target host/IP
+/// (e.g. `ssh *10.85.120.13*`, `ssh 10.85.120.13:*`, `ssh dev@gpu-box *`) rather than granting
+/// blanket SSH (`ssh*`, `ssh:*`, `ssh *`, `ssh -o *`).
+pub fn ssh_rule_is_host_scoped(pattern: &str) -> bool {
+    let trimmed = pattern.trim();
+    let body = trimmed.strip_suffix(":*").unwrap_or(trimmed).trim();
+    let mut tokens = body.split_whitespace();
+    let Some(head) = tokens.next() else {
+        return false;
+    };
+    let head_base = head
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(head)
+        .to_ascii_lowercase();
+    let head_norm = head_base.strip_suffix(".exe").unwrap_or(&head_base);
+    if head_norm != "ssh" {
+        return false;
+    }
+    // Require at least one non-flag token containing a concrete literal host/IP fragment (>= 2 non-wildcard chars).
+    tokens.any(|tok| {
+        if tok.starts_with('-') {
+            return false;
+        }
+        let literal_len = tok
+            .chars()
+            .filter(|c| !matches!(c, '*' | '?' | '[' | ']'))
+            .count();
+        literal_len >= 2
+    })
 }
 
 /// Whether a pattern grants an unscoped range of commands, for the editor's non-blocking "very broad" warning.

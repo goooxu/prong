@@ -1832,3 +1832,46 @@ fn journal_export_preserves_conversation_across_files_only_rewind() {
     assert!(md.contains("check repo"), "FilesOnly rewind must NOT drop user prompt: {md}");
     assert!(md.contains("all checked"), "FilesOnly rewind must NOT drop assistant reply: {md}");
 }
+
+#[test]
+fn host_scoped_ssh_allow_rule_bypasses_classifier_while_broad_ssh_stays_gated() {
+    use xai_grok_workspace::permission::CompiledPolicy;
+    use xai_grok_workspace::permission::types::{
+        AccessKind, PatternMode, PermissionConfig, PermissionRule, RuleAction, ToolFilter,
+    };
+
+    let bash_allow = |pat: &str| PermissionRule {
+        action: RuleAction::Allow,
+        tool: ToolFilter::Bash,
+        pattern: Some(pat.to_string()),
+        pattern_mode: PatternMode::Glob,
+    };
+
+    let scoped = CompiledPolicy::new(PermissionConfig {
+        rules: vec![bash_allow("ssh *10.85.120.13*")],
+        ..Default::default()
+    });
+    let allowed_cmd = AccessKind::Bash(
+        "ssh -o BatchMode=yes 10.85.120.13 'nvidia-smi --query-gpu=name --format=csv'".into(),
+    );
+    let other_host_cmd = AccessKind::Bash("ssh -o BatchMode=yes 10.99.99.99 'id'".into());
+    assert!(
+        scoped.narrow_allow_authorizes(&allowed_cmd),
+        "explicit host-scoped ssh allow rule must authorize matching dev host"
+    );
+    assert!(
+        !scoped.narrow_allow_authorizes(&other_host_cmd),
+        "host-scoped ssh allow rule must NOT authorize a different host"
+    );
+
+    for broad_pat in ["ssh*", "ssh:*", "ssh *", "ssh -o *"] {
+        let broad = CompiledPolicy::new(PermissionConfig {
+            rules: vec![bash_allow(broad_pat)],
+            ..Default::default()
+        });
+        assert!(
+            !broad.narrow_allow_authorizes(&allowed_cmd),
+            "broad pattern {broad_pat} must NOT bypass Auto-review classifier"
+        );
+    }
+}
