@@ -1740,10 +1740,88 @@ fn format_tool_title(name: &str, args: &Value) -> String {
         "list_dir" => {
             let p = args
                 .get("path")
+                .or_else(|| args.get("target_directory"))
                 .or_else(|| args.get("relative_workspace_path"))
                 .and_then(Value::as_str)
                 .unwrap_or(".");
             format!("list_dir {p}")
+        }
+        "task" => {
+            let desc = args
+                .get("description")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let subagent = args
+                .get("subagent_type")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != "general-purpose");
+            match (desc, subagent) {
+                (Some(d), Some(st)) => format!("task ({st}): {}", truncate_utf8(d, 72)),
+                (Some(d), None) => truncate_utf8(d, 80),
+                (None, Some(st)) => format!("task ({st})"),
+                (None, None) => "task".to_string(),
+            }
+        }
+        "web_fetch" => {
+            let url = args
+                .get("url")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if url.is_empty() {
+                "web_fetch".to_string()
+            } else {
+                format!("web_fetch {}", truncate_utf8(url, 72))
+            }
+        }
+        "send_subagent_message" => {
+            let id = args
+                .get("subagent_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if id.is_empty() {
+                "send_subagent_message".to_string()
+            } else {
+                format!("send_subagent_message {}", truncate_utf8(id, 48))
+            }
+        }
+        "get_task_output" | "kill_task" | "wait_tasks" => {
+            let single = args
+                .get("task_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(id) = single {
+                format!("{name} {}", truncate_utf8(id, 48))
+            } else if let Some(ids) = args.get("task_ids").and_then(Value::as_array) {
+                match ids.len() {
+                    0 => name.to_string(),
+                    1 => ids
+                        .first()
+                        .and_then(Value::as_str)
+                        .map(|id| format!("{name} {}", truncate_utf8(id, 48)))
+                        .unwrap_or_else(|| name.to_string()),
+                    n => format!("{name} ({n} tasks)"),
+                }
+            } else {
+                name.to_string()
+            }
+        }
+        "delete_file" => {
+            let p = args
+                .get("target_file")
+                .or_else(|| args.get("file_path"))
+                .or_else(|| args.get("path"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if p.is_empty() {
+                "delete_file".to_string()
+            } else {
+                format!("delete_file {p}")
+            }
         }
         _ => name.to_string(),
     }

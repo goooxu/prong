@@ -33,6 +33,8 @@ fn sample_endpoint() -> FreehandEndpointConfig {
         context_window: Some(128_000),
         bash_timeout_s: 30,
         extra_headers: vec![],
+        max_retries: None,
+        rate_limit_retry_threshold: None,
         extra: BTreeMap::new(),
     }
 }
@@ -1831,6 +1833,318 @@ fn journal_export_preserves_conversation_across_files_only_rewind() {
     let md = export_markdown_for_mode(&dir, SessionMode::Prong).unwrap();
     assert!(md.contains("check repo"), "FilesOnly rewind must NOT drop user prompt: {md}");
     assert!(md.contains("all checked"), "FilesOnly rewind must NOT drop assistant reply: {md}");
+}
+
+#[tokio::test]
+async fn rate_limit_429_retries_past_default_max_retries_and_honors_body_retry_after() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio_util::sync::CancellationToken;
+    use xai_grok_shell::freehand::runtime::{FreehandAgent, FreehandEvent};
+
+    // 16 consecutive 429s (> DEFAULT_MAX_RETRIES = 15) + 1x 408 + 1x body-only 429 + 1x empty 200 SSE stream, then 200 OK.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = Arc::clone(&hits);
+
+    let srv = tokio::spawn(async move {
+        for _ in 0..20 {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req_buf = vec![0u8; 8192];
+            let _ = sock.read(&mut req_buf).await;
+            let n = hits_srv.fetch_add(1, Ordering::SeqCst);
+            let resp = if n < 16 {
+                "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Type: application/json\r\nContent-Length: 42\r\nConnection: close\r\n\r\n{\"error\":{\"message\":\"rate limit exceeded\"}}"
+                    .to_string()
+            } else if n == 16 {
+                "HTTP/1.1 408 Request Timeout\r\nRetry-After: 0\r\nContent-Type: text/plain\r\nContent-Length: 7\r\nConnection: close\r\n\r\ntimeout"
+                    .to_string()
+            } else if n == 17 {
+                // Body-only Retry-After ("Retry after 1 s") without HTTP Retry-After header.
+                let body = "Rate limit exceeded: model over tokens per minute limit. Retry after 1 s.";
+                format!(
+                    "HTTP/1.1 429 Too Many Requests\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+            } else if n == 18 {
+                // Empty HTTP 200 SSE stream (proxy dropped immediately) -> retried like --grok EmptyResponse.
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_string()
+            } else {
+                let sse = concat!(
+                    "data: {\"type\":\"response.output_text.delta\",\"delta\":\"recovered\"}\n\n",
+                    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_ok\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"recovered\"}]}],\"usage\":{\"input_tokens\":10,\"output_tokens\":2,\"total_tokens\":12}}}\n\n",
+                    "data: [DONE]\n\n"
+                );
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    sse.len(),
+                    sse
+                )
+            };
+            let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.shutdown().await;
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path().join("repo");
+    fs::create_dir_all(&cwd).unwrap();
+    let mut ep = sample_endpoint();
+    ep.base_url = format!("http://{addr}/v1");
+    let dir = create_session_in(tmp.path(), &cwd, &ep, true, Some("retry-429-test")).unwrap();
+    let mut agent = FreehandAgent::open(dir, ep).unwrap();
+
+    let mut notes = Vec::new();
+    let cancel = CancellationToken::new();
+    let out = agent
+        .run_user_turn("hello", None, cancel, |ev| {
+            if let FreehandEvent::HarnessNote(n) = ev {
+                notes.push(n);
+            }
+        })
+        .await
+        .unwrap();
+
+    let _ = srv.await;
+    assert_eq!(out.reply, "recovered");
+    assert_eq!(hits.load(Ordering::SeqCst), 20);
+    assert!(
+        notes.iter().any(|n| n.contains("HTTP 429 rate limited") && n.contains("(16/50)")),
+        "expected 429 retry note past 15 with /50 cap: {notes:?}"
+    );
+    assert!(
+        notes.iter().any(|n| n.contains("HTTP 408")),
+        "expected 408 retry note: {notes:?}"
+    );
+    assert!(
+        notes.iter().any(|n| n.contains("retrying in 1s (17/50)")),
+        "expected body Retry after 1 s to be parsed: {notes:?}"
+    );
+}
+
+#[tokio::test]
+async fn rate_limit_retry_wait_cancels_immediately_and_respects_should_retry_false() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio_util::sync::CancellationToken;
+    use xai_grok_shell::freehand::runtime::FreehandAgent;
+
+    // Part A: x-should-retry: false must fail fast on first 429 (1 hit only).
+    let listener_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr_a = listener_a.local_addr().unwrap();
+    let hits_a = Arc::new(AtomicUsize::new(0));
+    let hits_a_srv = Arc::clone(&hits_a);
+    let srv_a = tokio::spawn(async move {
+        if let Ok((mut sock, _)) = listener_a.accept().await {
+            let mut buf = vec![0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            hits_a_srv.fetch_add(1, Ordering::SeqCst);
+            let resp = "HTTP/1.1 429 Too Many Requests\r\nx-should-retry: false\r\nRetry-After: 0\r\nContent-Length: 4\r\nConnection: close\r\n\r\nstop";
+            let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.shutdown().await;
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path().join("repo");
+    fs::create_dir_all(&cwd).unwrap();
+    let mut ep_a = sample_endpoint();
+    ep_a.base_url = format!("http://{addr_a}/v1");
+    let dir_a = create_session_in(tmp.path(), &cwd, &ep_a, true, Some("veto-test")).unwrap();
+    let mut agent_a = FreehandAgent::open(dir_a, ep_a).unwrap();
+    let err = agent_a
+        .run_user_turn("hello", None, CancellationToken::new(), |_| {})
+        .await
+        .unwrap_err();
+    let _ = srv_a.await;
+    assert_eq!(hits_a.load(Ordering::SeqCst), 1, "x-should-retry: false must not retry");
+    assert!(err.to_string().contains("HTTP 429"), "{err}");
+
+    // Part B: cancellation during a 60s Retry-After wait aborts promptly.
+    let listener_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr_b = listener_b.local_addr().unwrap();
+    let srv_b = tokio::spawn(async move {
+        if let Ok((mut sock, _)) = listener_b.accept().await {
+            let mut buf = vec![0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let body = "Rate limit exceeded. Retry after 60 s.";
+            let resp = format!(
+                "HTTP/1.1 429 Too Many Requests\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.shutdown().await;
+        }
+    });
+
+    let mut ep_b = sample_endpoint();
+    ep_b.base_url = format!("http://{addr_b}/v1");
+    let dir_b = create_session_in(tmp.path(), &cwd, &ep_b, true, Some("cancel-wait-test")).unwrap();
+    let mut agent_b = FreehandAgent::open(dir_b, ep_b).unwrap();
+    let cancel = CancellationToken::new();
+    let cancel_trigger = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        cancel_trigger.cancel();
+    });
+    let started = std::time::Instant::now();
+    let err_b = agent_b
+        .run_user_turn("hello", None, cancel, |_| {})
+        .await
+        .unwrap_err();
+    let _ = srv_b.await;
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(3),
+        "cancellation must abort retry sleep promptly, took {:?}",
+        started.elapsed()
+    );
+    assert!(err_b.to_string().contains("cancelled"), "{err_b}");
+}
+
+#[test]
+fn grok_sampler_rate_limit_threshold_and_body_retry_after_aligned() {
+    use reqwest::StatusCode;
+    use xai_grok_sampler::{
+        MAX_RETRY_AFTER_SECS, RATE_LIMIT_RETRY_THRESHOLD, RetryDecision, classify_error,
+        extract_retry_after_from_body,
+    };
+    use xai_grok_sampling_types::{SamplingError, is_retryable_api_status};
+
+    assert_eq!(RATE_LIMIT_RETRY_THRESHOLD, 51, "1 initial attempt + 50 retries");
+    assert!(is_retryable_api_status(StatusCode::REQUEST_TIMEOUT));
+    assert!(is_retryable_api_status(StatusCode::TOO_MANY_REQUESTS));
+    assert!(is_retryable_api_status(StatusCode::SERVICE_UNAVAILABLE));
+    assert!(!is_retryable_api_status(StatusCode::BAD_REQUEST));
+
+    let err = SamplingError::Api {
+        status: StatusCode::TOO_MANY_REQUESTS,
+        message: "Rate limit exceeded: openai/gpt-6.2-sol is over its 10,000,000 tokens per minute limit. Retry after 34 s, or ask your org admin to raise the limit.".into(),
+        model_metadata: None,
+        retry_after_secs: Some(34),
+        should_retry: None,
+        error_code: None,
+    };
+    // Retry #50 (retry_count = 49) still retries even when max_retries = 15.
+    assert!(matches!(
+        classify_error(&err, 49, 15, RATE_LIMIT_RETRY_THRESHOLD),
+        RetryDecision::RetryWithBackoff {
+            backoff,
+            is_rate_limited: true,
+        } if backoff == std::time::Duration::from_secs(34)
+    ));
+    // After 50 retries (retry_count = 50 -> next_attempt = 51), becomes Fatal.
+    assert!(matches!(
+        classify_error(&err, 50, 15, RATE_LIMIT_RETRY_THRESHOLD),
+        RetryDecision::Fatal(_)
+    ));
+
+    assert_eq!(
+        extract_retry_after_from_body(
+            "Rate limit exceeded: openai/gpt-6.2-sol is over its 10,000,000 tokens per minute limit. Retry after 34 s, or ask your org admin to raise the limit."
+        ),
+        Some(34)
+    );
+    assert_eq!(extract_retry_after_from_body("try again in 12.2s"), Some(13));
+    assert_eq!(extract_retry_after_from_body("try again in 500ms"), Some(1));
+    assert_eq!(extract_retry_after_from_body("Retry-After: 999"), Some(MAX_RETRY_AFTER_SECS));
+    assert_eq!(
+        extract_retry_after_from_body("Request too large for model: Limit 30000, Requested 50000 tokens per min"),
+        None
+    );
+}
+
+#[test]
+fn auto_mode_fast_path_allows_typed_task_spawn_but_not_spoofed_access() {
+    use xai_grok_workspace::permission::auto_mode::{AutoFastPath, auto_mode_fast_path};
+    use xai_grok_workspace::permission::types::AccessKind;
+
+    assert_eq!(
+        auto_mode_fast_path(&AccessKind::Tool("task".into()), "task", false),
+        AutoFastPath::Allow,
+        "typed AccessKind::Tool(\"task\") must fast-path allow in auto mode"
+    );
+    assert_eq!(
+        auto_mode_fast_path(&AccessKind::Bash("rm -rf /".into()), "task", false),
+        AutoFastPath::Classify,
+        "spoofed tool_name 'task' on AccessKind::Bash must NOT fast-path allow"
+    );
+    assert_eq!(
+        auto_mode_fast_path(&AccessKind::Tool("task".into()), "task", true),
+        AutoFastPath::PromptUser,
+        "explicit requires_user_interaction must still prompt"
+    );
+}
+
+#[test]
+fn host_scoped_ssh_allow_rule_bypasses_classifier_while_broad_ssh_stays_gated() {
+    use xai_grok_workspace::permission::CompiledPolicy;
+    use xai_grok_workspace::permission::types::{
+        AccessKind, PatternMode, PermissionConfig, PermissionRule, RuleAction, ToolFilter,
+    };
+
+    let bash_allow = |pat: &str| PermissionRule {
+        action: RuleAction::Allow,
+        tool: ToolFilter::Bash,
+        pattern: Some(pat.to_string()),
+        pattern_mode: PatternMode::Glob,
+    };
+
+    let scoped = CompiledPolicy::new(PermissionConfig {
+        rules: vec![bash_allow("ssh *10.85.120.13*")],
+        ..Default::default()
+    });
+    let allowed_cmd = AccessKind::Bash(
+        "ssh -o BatchMode=yes 10.85.120.13 'nvidia-smi --query-gpu=name --format=csv'".into(),
+    );
+    let other_host_cmd = AccessKind::Bash("ssh -o BatchMode=yes 10.99.99.99 'id'".into());
+    let smuggled_in_remote_cmd =
+        AccessKind::Bash("ssh -o BatchMode=yes evil.example 'echo 10.85.120.13'".into());
+    let proxy_cmd_exec = AccessKind::Bash(
+        "ssh -o ProxyCommand=evil 10.85.120.13 'nvidia-smi'".into(),
+    );
+    assert!(
+        scoped.narrow_allow_authorizes(&allowed_cmd),
+        "explicit host-scoped ssh allow rule must authorize matching dev host"
+    );
+    assert!(
+        !scoped.narrow_allow_authorizes(&other_host_cmd),
+        "host-scoped ssh allow rule must NOT authorize a different host"
+    );
+    assert!(
+        !scoped.narrow_allow_authorizes(&smuggled_in_remote_cmd),
+        "host-scoped ssh allow rule must NOT be bypassed by smuggling the IP inside the remote command"
+    );
+    assert!(
+        !scoped.narrow_allow_authorizes(&proxy_cmd_exec),
+        "ssh local-exec options like ProxyCommand must NOT bypass Auto-review classifier"
+    );
+
+    for broad_pat in [
+        "ssh*",
+        "ssh:*",
+        "ssh *",
+        "ssh -o *",
+        "ssh -o BatchMode=yes *",
+        "ssh -i ~/.ssh/id_ed25519 *",
+        "ssh -p 22 *",
+    ] {
+        let broad = CompiledPolicy::new(PermissionConfig {
+            rules: vec![bash_allow(broad_pat)],
+            ..Default::default()
+        });
+        assert!(
+            !broad.narrow_allow_authorizes(&allowed_cmd),
+            "broad pattern {broad_pat} must NOT bypass Auto-review classifier"
+        );
+    }
 }
 
 #[test]
