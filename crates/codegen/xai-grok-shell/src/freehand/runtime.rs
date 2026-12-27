@@ -11,7 +11,7 @@ use crate::freehand::compaction::{
     DEFAULT_KEEP_RECENT_TOKENS, assemble_compacted_items, build_compaction_user_prompt,
     compaction_system_prompt, estimate_items_tokens, prepare_compaction,
 };
-use crate::freehand::prong_tools::ProngToolkit;
+use crate::freehand::prong_tools::{ChildMessageInbox, ProngToolkit};
 use crate::freehand::snapshots::{RewindSummary, WorkspaceSnapshots};
 use crate::freehand::store::{
     SessionMeta, append_journal_event, append_user_message_record, atomic_write_bytes,
@@ -274,6 +274,7 @@ pub struct FreehandAgent {
     started_at: Instant,
     snapshots: WorkspaceSnapshots,
     toolkit: Option<ProngToolkit>,
+    child_inbox: Option<ChildMessageInbox>,
 }
 
 impl FreehandAgent {
@@ -371,12 +372,56 @@ impl FreehandAgent {
             snapshots,
             session_dir,
             toolkit: None,
+            child_inbox: None,
         })
     }
 
     /// Attach Prong's 17-tool + Grok security review toolkit (used by `SessionMode::Prong`).
     pub(crate) fn attach_prong_toolkit(&mut self, toolkit: ProngToolkit) {
         self.toolkit = Some(toolkit);
+    }
+
+    /// Attach a coordinator-managed active-message inbox for child subagents so
+    /// `send_subagent_message` deliveries are consumed live between tool rounds.
+    pub(crate) fn attach_child_inbox(&mut self, inbox: ChildMessageInbox) {
+        self.child_inbox = Some(inbox);
+    }
+
+    #[doc(hidden)]
+    pub async fn attach_default_prong_toolkit_for_test(&mut self, yolo_mode: bool) -> Result<()> {
+        let tk = ProngToolkit::new(crate::freehand::prong_tools::ProngToolkitOptions {
+            session_id: agent_client_protocol::SessionId::new(self.session_id.clone()),
+            cwd: self.cwd.clone(),
+            session_dir: self.session_dir.clone(),
+            endpoint: self.endpoint.clone(),
+            gateway: None,
+            interactive: false,
+            yolo_mode,
+            permission_mode_hint: None,
+            cli_permission_rules: vec![],
+            inherited_permissions: None,
+            subagent_depth: 0,
+            wake_tx: None,
+        })
+        .await?;
+        self.toolkit = Some(tk);
+        Ok(())
+    }
+
+    #[doc(hidden)]
+    pub async fn exec_prong_tool_for_test(
+        &self,
+        call_id: &str,
+        name: &str,
+        args_raw: &str,
+        cancel: &CancellationToken,
+    ) -> String {
+        self.toolkit
+            .as_ref()
+            .expect("toolkit must be attached")
+            .execute_tool_call(call_id, name, args_raw, cancel)
+            .await
+            .output_text
     }
 
     /// System instructions sent to the model: base `prompt.md` plus any discovered `AGENTS.md` /
@@ -786,6 +831,35 @@ impl FreehandAgent {
             // AND `saved_len` marks where mid-turn tool results will attach if the model edits it!
             let meter = self.format_meter();
             if tool_calls.is_empty() {
+                // If this agent is a child subagent and parent messages arrived while the model
+                // was producing its reply, consume them and run another round before finishing —
+                // unless we have already reached `max_rounds`, in which case close cleanly.
+                if let Some(ref inbox) = self.child_inbox {
+                    let can_continue =
+                        !cancel.is_cancelled() && max_rounds.is_none_or(|limit| round + 1 < limit);
+                    if can_continue && let Some(queued) = inbox.close_if_empty() {
+                        self.items.push(user_text_item(&meter));
+                        on_event(FreehandEvent::Meter(meter));
+                        for msg in queued {
+                            let _ = append_journal_event(
+                                &self.session_dir,
+                                &json!({
+                                    "ts": Utc::now().timestamp_millis() as f64 / 1000.0,
+                                    "turn": self.meta.turn,
+                                    "kind": "user",
+                                    "text": msg,
+                                    "context_only": true,
+                                }),
+                            );
+                            self.items.push(user_text_item(&msg));
+                        }
+                        self.save_transcript(false)?;
+                        self.save_meta()?;
+                        round += 1;
+                        continue;
+                    }
+                    inbox.close();
+                }
                 self.items.push(user_text_item(&meter));
                 on_event(FreehandEvent::Meter(meter));
                 self.save_transcript(true)?;
@@ -963,6 +1037,21 @@ impl FreehandAgent {
             self.pending_notes.push(meter.clone());
             on_event(FreehandEvent::Meter(meter));
             self.flush_pending_notes();
+            if let Some(ref inbox) = self.child_inbox {
+                for msg in inbox.drain() {
+                    let _ = append_journal_event(
+                        &self.session_dir,
+                        &json!({
+                            "ts": Utc::now().timestamp_millis() as f64 / 1000.0,
+                            "turn": self.meta.turn,
+                            "kind": "user",
+                            "text": msg,
+                            "context_only": true,
+                        }),
+                    );
+                    self.items.push(user_text_item(&msg));
+                }
+            }
             self.save_transcript(false)?;
             self.save_meta()?;
             round += 1;

@@ -2146,3 +2146,179 @@ fn host_scoped_ssh_allow_rule_bypasses_classifier_while_broad_ssh_stays_gated() 
         );
     }
 }
+
+#[test]
+fn prong_send_subagent_message_delivers_live_to_running_background_subagent() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio_util::sync::CancellationToken;
+    use xai_grok_shell::freehand::SessionMode;
+    use xai_grok_shell::freehand::runtime::FreehandAgent;
+    use xai_grok_shell::freehand::store::create_session_for_mode_in;
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let local = tokio::task::LocalSet::new();
+    local.block_on(&rt, async {
+        // Gate the child's first Responses call briefly so the parent's `send_subagent_message`
+        // arrives while the child subagent is actively running.
+        let child_started = Arc::new(tokio::sync::Notify::new());
+        let child_started_srv = Arc::clone(&child_started);
+        let msg_sent = Arc::new(tokio::sync::Notify::new());
+        let msg_sent_srv = Arc::clone(&msg_sent);
+        let child_saw_parent_msg = Arc::new(AtomicBool::new(false));
+        let child_saw_srv = Arc::clone(&child_saw_parent_msg);
+        let child_exposed_ask_user = Arc::new(AtomicBool::new(false));
+        let child_ask_srv = Arc::clone(&child_exposed_ask_user);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let srv = tokio::spawn(async move {
+            let mut child_round = 0usize;
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 65536];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req_text = String::from_utf8_lossy(&buf[..n]).to_string();
+                if req_text.contains("\"ask_user_question\"") {
+                    child_ask_srv.store(true, Ordering::SeqCst);
+                }
+                child_round += 1;
+                if child_round == 1 {
+                    child_started_srv.notify_one();
+                    // Wait until parent has delivered `send_subagent_message` before replying.
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_secs(5),
+                        msg_sent_srv.notified(),
+                    )
+                    .await;
+                    let sse = concat!(
+                        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"initial reply\"}]}],\"usage\":{\"input_tokens\":10,\"output_tokens\":2,\"total_tokens\":12}}}\n\n",
+                        "data: [DONE]\n\n"
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        sse.len(),
+                        sse
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                } else {
+                    if req_text.contains("MAGIC_GUIDANCE_42") {
+                        child_saw_srv.store(true, Ordering::SeqCst);
+                    }
+                    let sse = concat!(
+                        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r2\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ACK MAGIC_GUIDANCE_42\"}]}],\"usage\":{\"input_tokens\":20,\"output_tokens\":4,\"total_tokens\":24}}}\n\n",
+                        "data: [DONE]\n\n"
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        sse.len(),
+                        sse
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                }
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path().join("repo");
+        fs::create_dir_all(&cwd).unwrap();
+        let mut ep = sample_endpoint();
+        ep.base_url = format!("http://{addr}/v1");
+
+        let dir = create_session_for_mode_in(
+            SessionMode::Prong,
+            tmp.path(),
+            &cwd,
+            &ep,
+            false,
+            Some("parent-send-msg-test"),
+        )
+        .unwrap();
+        let mut parent = FreehandAgent::open_with_mode(dir, ep, SessionMode::Prong).unwrap();
+        parent
+            .attach_default_prong_toolkit_for_test(true)
+            .await
+            .unwrap();
+
+        // 1. Parent spawns background subagent via `task`.
+        let spawn_out = parent
+            .exec_prong_tool_for_test(
+                "call-task-1",
+                "task",
+                r#"{"description":"bg worker","prompt":"do initial work","run_in_background":true}"#,
+                &CancellationToken::new(),
+            )
+            .await;
+        assert!(
+            spawn_out.contains("subagent_id:"),
+            "expected background subagent spawn output: {spawn_out}"
+        );
+        let subagent_id = spawn_out
+            .lines()
+            .find_map(|l| l.strip_prefix("subagent_id:"))
+            .unwrap()
+            .trim()
+            .to_string();
+
+        // Wait until child has reached its first model call.
+        tokio::time::timeout(std::time::Duration::from_secs(5), child_started.notified())
+            .await
+            .expect("child subagent should reach mock server");
+
+        // 2. Parent sends live active message via `send_subagent_message`.
+        let send_args = json!({
+            "subagent_id": subagent_id,
+            "text": "MAGIC_GUIDANCE_42"
+        })
+        .to_string();
+        let send_out = parent
+            .exec_prong_tool_for_test(
+                "call-send-1",
+                "send_subagent_message",
+                &send_args,
+                &CancellationToken::new(),
+            )
+            .await;
+        assert!(
+            send_out.contains("Message accepted"),
+            "send_subagent_message must be accepted for owned child, got: {send_out}"
+        );
+        msg_sent.notify_one();
+
+        // 3. Wait for child completion and verify it received MAGIC_GUIDANCE_42 and ran a follow-up round.
+        let wait_args = json!({
+            "task_ids": [subagent_id],
+            "timeout_ms": 10000
+        })
+        .to_string();
+        let wait_out = parent
+            .exec_prong_tool_for_test(
+                "call-wait-1",
+                "get_task_output",
+                &wait_args,
+                &CancellationToken::new(),
+            )
+            .await;
+        let _ = srv.await;
+        assert!(
+            !child_exposed_ask_user.load(Ordering::SeqCst),
+            "child subagent must not advertise ask_user_question (aligned with --grok)"
+        );
+        assert!(
+            child_saw_parent_msg.load(Ordering::SeqCst),
+            "child subagent's second model call must contain MAGIC_GUIDANCE_42"
+        );
+        assert!(
+            wait_out.contains("ACK MAGIC_GUIDANCE_42"),
+            "completed subagent output must reflect follow-up round: {wait_out}"
+        );
+    });
+}
