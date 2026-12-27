@@ -700,30 +700,33 @@ impl FreehandAgent {
             let meter = self.format_meter();
             if tool_calls.is_empty() {
                 // If this agent is a child subagent and parent messages arrived while the model
-                // was producing its reply, consume them and run another round before finishing.
-                if !cancel.is_cancelled()
-                    && let Some(ref inbox) = self.child_inbox
-                    && let Some(queued) = inbox.close_if_empty()
-                {
-                    self.items.push(user_text_item(&meter));
-                    on_event(FreehandEvent::Meter(meter));
-                    for msg in queued {
-                        let _ = append_journal_event(
-                            &self.session_dir,
-                            &json!({
-                                "ts": Utc::now().timestamp_millis() as f64 / 1000.0,
-                                "turn": self.meta.turn,
-                                "kind": "user",
-                                "text": msg,
-                                "context_only": true,
-                            }),
-                        );
-                        self.items.push(user_text_item(&msg));
+                // was producing its reply, consume them and run another round before finishing —
+                // unless we have already reached `max_rounds`, in which case close cleanly.
+                if let Some(ref inbox) = self.child_inbox {
+                    let can_continue =
+                        !cancel.is_cancelled() && max_rounds.is_none_or(|limit| round + 1 < limit);
+                    if can_continue && let Some(queued) = inbox.close_if_empty() {
+                        self.items.push(user_text_item(&meter));
+                        on_event(FreehandEvent::Meter(meter));
+                        for msg in queued {
+                            let _ = append_journal_event(
+                                &self.session_dir,
+                                &json!({
+                                    "ts": Utc::now().timestamp_millis() as f64 / 1000.0,
+                                    "turn": self.meta.turn,
+                                    "kind": "user",
+                                    "text": msg,
+                                    "context_only": true,
+                                }),
+                            );
+                            self.items.push(user_text_item(&msg));
+                        }
+                        self.save_transcript(false)?;
+                        self.save_meta()?;
+                        round += 1;
+                        continue;
                     }
-                    self.save_transcript(false)?;
-                    self.save_meta()?;
-                    round += 1;
-                    continue;
+                    inbox.close();
                 }
                 self.items.push(user_text_item(&meter));
                 on_event(FreehandEvent::Meter(meter));
