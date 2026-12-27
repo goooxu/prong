@@ -46,7 +46,7 @@ $FREEHAND_HOME/                       # default ~/.freehand (0700 on writes; $PR
 │       ├── snapshots.json            # Bare JSON array: [{ commit, end, label, time, owner, ..extra }]
 │       ├── log/
 │       │   ├── journal.jsonl         # Append-only { ts, turn, kind, ... } (+ optional permission audit fields in prong mode)
-│       │   └── outputs/              # Spilled tool outputs (>32 KiB)
+│       │   └── outputs/              # Persisted full bash outputs (`t<NNN>_c<k>.txt`) in `--freehand`
 │       └── .state/
 │           ├── meta.json             # Upstream-aligned counters/hashes + reasoning_tokens/cached_tokens + #[serde(flatten)] extra
 │           ├── transcript.last_good.json

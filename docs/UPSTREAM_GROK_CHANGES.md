@@ -9,7 +9,7 @@ This document tracks every structural, behavioral, and file-level divergence bet
 - **Upstream repository:** `https://github.com/xai-org/grok-build` (`origin`)
 - **Base commit:** `2bdd1d6a6369` (`Synced from monorepo`)
 - **Prong branch snapshot:** `main` (`v0.1.8+`, PRs #1–#68 merged)
-- **Overall delta (`origin/main..main`):** ~1,800 files changed, ~-674k net lines; workspace members reduced from 107 → 82 (25 removed); `xai-grok-pager-bin` dependency graph trimmed of all `xai-computer-hub-*`, `xai-grok-egress-proxy`, and remote workspace client crates (zero `protoc`, zero C Git/SQLite/GUI/OTEL libraries).
+- **Overall delta (`origin/main..main`):** ~1,870 files changed, ~-652k net lines (+25.6k / -678k); workspace members reduced from 107 → 82 (25 removed); `xai-grok-pager-bin` dependency graph trimmed of all `xai-computer-hub-*`, `xai-grok-egress-proxy`, and remote workspace client crates (zero `protoc`, zero C Git/SQLite/GUI/OTEL libraries).
 
 ---
 
@@ -181,7 +181,7 @@ Default `prong` and `--freehand` live almost entirely in self-contained `crates/
    ```
 2. **Safe-to-cherry-pick subsystems** (minimal divergence from upstream):
    - `crates/codegen/xai-grok-hooks/` (preserve `.prong` path and no Claude/Cursor discovery)
-   - `crates/codegen/xai-grok-permission-rules/` (preserve `.prong`, no Claude/Cursor policy, zero `git2`, and `script_cwd_change()`)
+   - `crates/codegen/xai-grok-permission-rules/` (preserve `.prong`, no Claude/Cursor policy, zero `git2`, `script_cwd_change()`, and `ssh_rule_authorizes_destination()`)
    - `crates/common/xai-grok-compaction/`
    - `crates/codegen/xai-grok-subagent-resolution/`
    - `crates/codegen/xai-grok-tools/src/implementations/` (local file/grep/bash/todo/monitor tools)
@@ -189,7 +189,7 @@ Default `prong` and `--freehand` live almost entirely in self-contained `crates/
    - `crates/codegen/xai-grok-shell/src/session/storage/jsonl/` (preserve `grok_session_home()` and lazy materialization)
 3. **Never blindly merge** (always review line-by-line):
    - Root `Cargo.toml` / `Cargo.lock` (do not re-introduce deleted crates, `xai-grok-active-sessions`, `git2`/`gix`, `rusqlite`, `tonic`/`prost`, `aws-lc-rs`, or `axum`)
-   - `xai-grok-workspace/src/permission/grants.rs` (preserve literal `cd` resolution in `protected_target()`)
+   - `xai-grok-workspace/src/permission/{grants.rs,auto_mode/mod.rs}` and `xai-grok-workspace/templates/auto_mode_classifier_system_prompt.md` (preserve literal `cd` resolution in `protected_target()`, typed `task` fast-path allow, and clearable user-named dev-host SSH)
    - `xai-grok-shell/src/agent/{auth_method.rs,config.rs,mvp_agent/acp_agent.rs}` (preserve no `XAI_API_KEY`, keyless `[endpoints] models_base_url`, and `SessionMode::Prong` default)
    - `xai-grok-sampler/src/{client.rs,retry.rs}` (preserve Responses-only surface, non-streaming fallback, `RATE_LIMIT_RETRY_THRESHOLD = 51`, and `extract_retry_after_from_body()`)
    - `xai-grok-pager/src/app/{cli.rs,mod.rs,session_startup.rs}` and `xai-grok-pager-bin/src/main.rs`
