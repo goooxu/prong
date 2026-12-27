@@ -8,7 +8,7 @@ This document tracks every structural, behavioral, and file-level divergence bet
 
 - **Upstream repository:** `https://github.com/xai-org/grok-build` (`origin`)
 - **Base commit:** `2bdd1d6a6369` (`Synced from monorepo`)
-- **Prong branch snapshot:** `main` (`v0.1.8`, PRs #1–#61 merged)
+- **Prong branch snapshot:** `main` (`v0.1.8+`, PRs #1–#68 merged)
 - **Overall delta (`origin/main..main`):** ~1,800 files changed, ~-674k net lines; workspace members reduced from 107 → 82 (25 removed); `xai-grok-pager-bin` dependency graph trimmed of all `xai-computer-hub-*`, `xai-grok-egress-proxy`, and remote workspace client crates (zero `protoc`, zero C Git/SQLite/GUI/OTEL libraries).
 
 ---
@@ -85,7 +85,15 @@ When merging upstream commits, always preserve these Prong invariants:
 - **Minimal `/recap` & `HarnessNote`**:
   - `crates/codegen/xai-grok-pager-minimal/src/commit.rs`: Holds `SessionEventBlock::is_loading_recap()` in live tail to prevent duplicate empty recap blocks.
   - `XaiSessionUpdate::HarnessNote` renders as muted `SystemMessageBlock` (flushing active streaming blocks first).
-- **Physically deleted dead fullscreen folding actions**: Removed `ActionId`/`Action` variants `Collapse`, `Expand`, `ToggleFold`, `ToggleExpandAll`, `ExpandAllThinking` (`h`/`l`/`e`/`E`/`Ctrl+E`) and `ScrollbackState::{collapse_all, expand_all, toggle_expand_all, expand_all_thinking, expand_all_groups}`, while keeping Minimal's shared `DisplayMode` renderer.
+- **Streaming & scrollback performance optimizations (PR #59)**:
+  - `crates/codegen/xai-grok-pager/src/scrollback/blocks/markdown_content.rs`: Frame-coalesced streaming Markdown/table layout (`render_dirty` flushed lazily on `ensure_wrapped()`/`ensure_rendered()`, cleared on `set_raw_mode()`).
+  - `crates/codegen/xai-grok-pager/src/app/agent_view/mod.rs`: O(1) fast path in `sync_pending_user_input_marks()` via `had_pending_user_input_marks`.
+  - `crates/codegen/xai-ratatui-inline/src/terminal.rs`: Dropped duplicate `ClearType::AfterCursor` when growing viewport height.
+  - `crates/codegen/xai-grok-pager-minimal/src/full_view.rs`: Omitted redundant `;39`/`;49` default SGR resets in `cell_sgr()`.
+- **Queue echo defense-in-depth & `BrokenPipe` handling (PR #61, #68)**:
+  - `crates/codegen/xai-grok-pager/src/app/dispatch/prompt.rs`: `handle_prompt_response()` retires any lingering optimistic `shared_queue` echo for the finished `prompt_id` right after `finish_turn()`.
+  - `crates/codegen/xai-grok-pager/src/{export_cmd,freehand_cmd}.rs`: Silently ignore `io::ErrorKind::BrokenPipe` on stdout writes (`prong export <id> | head`).
+- **Physically deleted dead fullscreen folding actions & `ToggleMouseCapture`**: Removed `ActionId`/`Action` variants `Collapse`, `Expand`, `ToggleFold`, `ToggleExpandAll`, `ExpandAllThinking` (`h`/`l`/`e`/`E`/`Ctrl+E`), `ToggleMouseCapture` / `/toggle-mouse-reporting` / `resolve_mouse_reporting_toggle`, and `ScrollbackState::{collapse_all, expand_all, toggle_expand_all, expand_all_thinking, expand_all_groups}`, while keeping Minimal's shared `DisplayMode` renderer.
 - **Zero-side-effect startup & `-r` picker**:
   - Idle start + exit (even hard `SIGKILL`) across all 3 modes creates zero session files/dirs and zero `active_sessions.{json,lock}`.
   - `--grok` sessions materialize lazily on disk only on the first real user prompt.
@@ -94,14 +102,24 @@ When merging upstream commits, always preserve these Prong invariants:
 - `crates/codegen/xai-grok-pager/src/views/modal.rs`: Pruned deleted features from `/help` (`default_palette_entries`) and retained `/fork`, `/rewind`, `/rename`, `/session-info`, `/copy`, `/compact`, `/context`, `/history`, `/recap`, `/model`, `/effort`, `/multiline` (plus `--grok`-only `/hooks`, `/skills`, `/config-agents`); `/context-window` and `/goal` are available as slash commands.
 
 ### 4.2 Single Permission Mode (Auto-Review) & Security Fixes
-- Locked to `PermissionMode::Auto` (fast-path rules + LLM safety classifier); `--allow` / `--deny` rules active in both default `prong` and `--grok`. Physically deleted `always-approve` / YOLO options, `/always-approve`, and shortcuts.
+- Locked to `PermissionMode::Auto` (fast-path rules + LLM safety classifier); `--allow` / `--deny` rules active in both default `prong` and `--grok`. Physically deleted `always-approve` / YOLO options, `/always-approve` (pager + shell `BuiltinAction::SetYolo`, PR #60), and shortcuts.
 - **Third-party Claude Code & Cursor compatibility physically deleted** (PR #41): Removed `/etc/claude-code/managed-settings.json`, `~/.claude/settings*.json`, `.claude/settings*.json`, `CLAUDE.md`, `.claude/`, and `.cursor/` across permission policies, instructions, skills, rules, agents, and hooks. Preserved Prong native paths (`/etc/prong/`, `~/.prong/`, `.prong/`) and open-standard `AGENTS.md` / `.agents/`.
 - **Literal `cd` target resolution in `protected_target()`** (PR #52):
   - `crates/codegen/xai-grok-permission-rules/src/shell_access.rs`: Added AST-based `ScriptCwdChange` / `script_cwd_change()` classifying static literal `cd` targets vs dynamic/unresolvable (`pushd`/`popd`, bare `cd`, `cd -`, `~`, `$VAR`, `CDPATH=` with relative `cd`).
   - `crates/codegen/xai-grok-workspace/src/permission/grants.rs`: Resolves relative write operands against initial `cwd` plus all chained/branched literal `cd` targets before calling `edit_target_protection()`, preventing benign `cd <workspace> && cat >> logs/worklog.md` from bypassing Auto-review while preserving hard prompts on sensitive or dynamic targets.
+- **Subagent `task` fast-path, prompt details & classifier transcript isolation** (PR #65, #67):
+  - `crates/codegen/xai-grok-workspace/src/permission/auto_mode/mod.rs`: `auto_mode_fast_path()` allows typed `AccessKind::Tool("task")` (matching `AccessKind::AgentMessage`: spoofed tool names on other access kinds stay gated; explicit `--deny` / `PreToolUse` hooks still run first; child subagent tool calls still go through the shared `PermissionHandle`).
+  - `crates/codegen/xai-grok-pager/src/app/acp_handler/permissions.rs`: Added `task_args_lines()` so Ask-mode or hook-forced `task` modals show subagent type, background flag, description, and prompt preview instead of an empty modal.
+  - `crates/codegen/xai-grok-shell/src/session/acp_session_impl/tool_calls.rs`: Skips `refresh_classifier_transcript()` when `self.startup_hints.is_subagent` so child subagents sharing the parent `PermissionHandle` never overwrite the root session's authentic first-party user turns.
+- **Clearable user-named dev-host SSH & host-scoped `--allow` SSH rules** (PR #66):
+  - `crates/codegen/xai-grok-workspace/templates/auto_mode_classifier_system_prompt.md`: Moves ordinary dev/build/container/GPU SSH commands to a host explicitly named in the user's live request (or previously approved for that host) from `Hard-wait` to `Clearable`; unnamed hosts and remote hard-wait actions (secret exfiltration, irreversible deletion, production mutation) remain `Hard-wait`.
+  - `crates/codegen/xai-grok-permission-rules/src/policy.rs`: Added OpenSSH option parsing + `ssh_rule_is_host_scoped()` / `ssh_rule_authorizes_destination()`, allowing explicit host-pinned `--allow 'Bash(ssh *<host>*)'` rules to bypass the classifier only when the real SSH destination matches (rejecting broad `ssh*`/`ssh -o BatchMode=yes *`, remote-command substring smuggling, and local-exec options like `ProxyCommand`).
 
-### 4.3 Single Inference Protocol (OpenAI Responses API) + Multi-Model Discovery
-- `crates/codegen/xai-grok-sampling-types/src/types.rs` & `crates/codegen/xai-grok-sampler/src/actor/request_task.rs`: Locked to `ApiBackend::Responses` (`/v1/responses`).
+### 4.3 Single Inference Protocol (OpenAI Responses API), Aligned Retry & Multi-Model Discovery
+- **Physically deleted all `ChatCompletions` & Anthropic `Messages` API dead code** (PR #64, -2,657 LOC): Deleted `xai-grok-sampling-types/src/messages.rs`, `conversation/{messages,chat_completions}.rs`, `xai-grok-sampler/src/stream/{chat_completions,messages}.rs`, `xai-grok-shell/src/bin/chat-history-downgrade.rs`, dead `client.rs` methods, `MessagesRequestWrapper`, and `ChatCompletion*` wire types; collapsed `ApiBackend` to sole `#[default] #[serde(alias = "chat_completions", alias = "messages")] Responses` (retained `impl From<ChatRequestMessage> for ConversationItem` in `conversation.rs` to keep reading legacy v0 `~/.grok/sessions/*.jsonl`).
+- **Aligned HTTP/SSE automatic retry across all 3 modes** (PR #63):
+  - `crates/common/xai-circuit-breaker/src/retry_policy.rs`: Added `408 Request Timeout` alongside `429` and `500..600` (minus `525`/`526`) in `RetryPolicy::edge_client()`.
+  - `crates/codegen/xai-grok-sampler/src/{retry.rs,client.rs,actor/request_task.rs}`: Raised `RATE_LIMIT_RETRY_THRESHOLD` from `2` to `51` (default **50 retries** for HTTP `429`, no longer clamped by `DEFAULT_MAX_RETRIES = 15`), and added shared `extract_retry_after_from_body()` fallback when gateways omit the `Retry-After` HTTP header (e.g. `Retry after 34 s`, capped at `MAX_RETRY_AFTER_SECS = 120`).
 - **All `XAI_API_KEY` code physically deleted**: Authentication uses only per-model `env_key`, dynamic `[auth_provider.<name>]`, or keyless custom `base_url`.
 - **Keyless `GET /v1/models` auto-discovery**: `[endpoints] models_base_url` discovers available models with optional per-model overrides (`context_window`, `context_windows`, `reasoning_efforts`), also documented in `prong --setup`.
 - **Runtime `/context-window` switching**: Supported across all 3 modes (`prong`, `--grok`, `--freehand`) with `-r` resume restoration.
@@ -173,10 +191,10 @@ Default `prong` and `--freehand` live almost entirely in self-contained `crates/
    - Root `Cargo.toml` / `Cargo.lock` (do not re-introduce deleted crates, `xai-grok-active-sessions`, `git2`/`gix`, `rusqlite`, `tonic`/`prost`, `aws-lc-rs`, or `axum`)
    - `xai-grok-workspace/src/permission/grants.rs` (preserve literal `cd` resolution in `protected_target()`)
    - `xai-grok-shell/src/agent/{auth_method.rs,config.rs,mvp_agent/acp_agent.rs}` (preserve no `XAI_API_KEY`, keyless `[endpoints] models_base_url`, and `SessionMode::Prong` default)
-   - `xai-grok-sampler/src/client.rs` (preserve Responses API non-streaming fallback)
+   - `xai-grok-sampler/src/{client.rs,retry.rs}` (preserve Responses-only surface, non-streaming fallback, `RATE_LIMIT_RETRY_THRESHOLD = 51`, and `extract_retry_after_from_body()`)
    - `xai-grok-pager/src/app/{cli.rs,mod.rs,session_startup.rs}` and `xai-grok-pager-bin/src/main.rs`
 4. **Post-sync verification checklist:**
    - `cargo tree -p xai-grok-pager-bin` confirms 0 `git2`/`gix`/`rusqlite`/`tonic`/`prost`/`aws-lc-rs` crates
-   - `cargo test --locked -p xai-grok-shell --test freehand_tests --test protected_target_cd_tests` (all 29 tests pass)
+   - `cargo test --locked -p xai-grok-shell --test freehand_tests --test protected_target_cd_tests` (all 41 + 1 tests pass)
    - Static musl release build via `rust:1.94-slim` + `musl-tools` + `lld` (`target-feature=+crt-static`) verified with `file` (`static-pie linked`)
    - Smoke test all 3 modes (`prong`, `--grok`, `--freehand`): idle zero-side-effect exit, unconfigured first-run guide, keyless custom model, `-c`/`-r` picker & resume, `/context-window`.
