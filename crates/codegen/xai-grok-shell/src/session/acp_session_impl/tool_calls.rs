@@ -488,7 +488,9 @@ impl SessionActor {
         final_result: &mut Option<ToolLoop>,
         requested_model: Option<&str>,
     ) -> Result<(), acp::Error> {
-        if self.permissions.is_auto_mode() {
+        // Child subagents inherit the parent's shared `PermissionHandle`; never let a subagent's
+        // model-authored task prompt clobber the root session's authentic first-party user turns.
+        if self.permissions.is_auto_mode() && !self.startup_hints.is_subagent {
             let conversation = self.chat_state_handle.get_conversation().await;
             super::refresh_classifier_transcript(&self.permissions, &conversation);
         }

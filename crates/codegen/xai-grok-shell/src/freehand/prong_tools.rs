@@ -131,6 +131,10 @@ pub(crate) struct ProngToolkit {
     cached_schemas: Vec<Value>,
     project_instructions: Option<String>,
     live_stats: Option<Arc<parking_lot::Mutex<ChildLiveStats>>>,
+    /// True when this toolkit belongs to a child subagent sharing the parent's `PermissionHandle`.
+    /// Child subagents must never overwrite the parent's authentic first-party user transcript
+    /// on the shared classifier.
+    is_subagent: bool,
 }
 
 /// Build the `ToolServerConfig` enabling all 17 pure-local Grok tools.
@@ -335,6 +339,7 @@ impl ProngToolkit {
 
         // 1. Permission manager (full Grok security review + Auto-review LLM classifier)
         let owns_permissions = opts.inherited_permissions.is_none();
+        let is_subagent = opts.subagent_depth > 0 || opts.inherited_permissions.is_some();
         let permissions = match opts.inherited_permissions {
             Some(existing) => existing,
             None => {
@@ -634,6 +639,7 @@ impl ProngToolkit {
             cached_schemas,
             project_instructions,
             live_stats: None,
+            is_subagent,
         })
     }
 
@@ -678,7 +684,12 @@ impl ProngToolkit {
     }
 
     /// Refresh the Auto-review classifier's transcript from `transcript.json` items, matching `--grok`.
+    /// No-op on child subagents so a subagent's synthetic task prompt never clobbers the root
+    /// session's authentic first-party user requests on the shared `PermissionHandle`.
     pub(crate) fn update_classifier_transcript(&self, items: &[Value]) {
+        if self.is_subagent {
+            return;
+        }
         self.permissions
             .set_classifier_transcript(project_prong_classifier_turns(items));
     }
