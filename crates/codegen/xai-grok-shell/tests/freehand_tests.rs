@@ -1855,6 +1855,11 @@ fn host_scoped_ssh_allow_rule_bypasses_classifier_while_broad_ssh_stays_gated() 
         "ssh -o BatchMode=yes 10.85.120.13 'nvidia-smi --query-gpu=name --format=csv'".into(),
     );
     let other_host_cmd = AccessKind::Bash("ssh -o BatchMode=yes 10.99.99.99 'id'".into());
+    let smuggled_in_remote_cmd =
+        AccessKind::Bash("ssh -o BatchMode=yes evil.example 'echo 10.85.120.13'".into());
+    let proxy_cmd_exec = AccessKind::Bash(
+        "ssh -o ProxyCommand=evil 10.85.120.13 'nvidia-smi'".into(),
+    );
     assert!(
         scoped.narrow_allow_authorizes(&allowed_cmd),
         "explicit host-scoped ssh allow rule must authorize matching dev host"
@@ -1863,8 +1868,24 @@ fn host_scoped_ssh_allow_rule_bypasses_classifier_while_broad_ssh_stays_gated() 
         !scoped.narrow_allow_authorizes(&other_host_cmd),
         "host-scoped ssh allow rule must NOT authorize a different host"
     );
+    assert!(
+        !scoped.narrow_allow_authorizes(&smuggled_in_remote_cmd),
+        "host-scoped ssh allow rule must NOT be bypassed by smuggling the IP inside the remote command"
+    );
+    assert!(
+        !scoped.narrow_allow_authorizes(&proxy_cmd_exec),
+        "ssh local-exec options like ProxyCommand must NOT bypass Auto-review classifier"
+    );
 
-    for broad_pat in ["ssh*", "ssh:*", "ssh *", "ssh -o *"] {
+    for broad_pat in [
+        "ssh*",
+        "ssh:*",
+        "ssh *",
+        "ssh -o *",
+        "ssh -o BatchMode=yes *",
+        "ssh -i ~/.ssh/id_ed25519 *",
+        "ssh -p 22 *",
+    ] {
         let broad = CompiledPolicy::new(PermissionConfig {
             rules: vec![bash_allow(broad_pat)],
             ..Default::default()

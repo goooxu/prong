@@ -377,7 +377,7 @@ impl CompiledPolicy {
                         && !rule
                             .pattern
                             .as_deref()
-                            .is_some_and(ssh_rule_is_host_scoped))
+                            .is_some_and(|pat| ssh_rule_authorizes_destination(pat, words)))
                     && matches!(rule.action, RuleAction::Allow)
                     && matches!(rule.tool, ToolFilter::Bash | ToolFilter::Any)
                     && bash_allow_pattern_matches(&cmd, rule, matcher.as_ref())
@@ -704,16 +704,39 @@ pub fn bash_pattern_matches_command(pattern: &str, command: &str) -> bool {
     bash_command_matches_pattern(command, pattern, None)
 }
 
-/// Whether a `Bash(...)` allow pattern for `ssh` explicitly pins a concrete target host/IP
-/// (e.g. `ssh *10.85.120.13*`, `ssh 10.85.120.13:*`, `ssh dev@gpu-box *`) rather than granting
-/// blanket SSH (`ssh*`, `ssh:*`, `ssh *`, `ssh -o *`).
-pub fn ssh_rule_is_host_scoped(pattern: &str) -> bool {
-    let trimmed = pattern.trim();
-    let body = trimmed.strip_suffix(":*").unwrap_or(trimmed).trim();
-    let mut tokens = body.split_whitespace();
-    let Some(head) = tokens.next() else {
-        return false;
-    };
+/// OpenSSH short option letters that consume the following argument as an option value.
+fn ssh_flag_takes_value(flag: u8) -> bool {
+    matches!(
+        flag,
+        b'B' | b'b'
+            | b'c'
+            | b'D'
+            | b'E'
+            | b'e'
+            | b'F'
+            | b'I'
+            | b'i'
+            | b'J'
+            | b'L'
+            | b'l'
+            | b'm'
+            | b'O'
+            | b'o'
+            | b'P'
+            | b'p'
+            | b'Q'
+            | b'R'
+            | b'S'
+            | b'W'
+            | b'w'
+    )
+}
+
+/// Extract the SSH destination operand (the first positional non-option token) from tokenized `ssh`
+/// words, skipping OpenSSH option flags and their values. Returns `None` if no destination is found
+/// or if a local-exec option (`ProxyCommand`, `LocalCommand`, `PermitLocalCommand`) is present.
+fn extract_ssh_destination<'a>(tokens: &[&'a str], skip_leading_wildcards: bool) -> Option<&'a str> {
+    let head = *tokens.first()?;
     let head_base = head
         .rsplit(['/', '\\'])
         .next()
@@ -721,19 +744,109 @@ pub fn ssh_rule_is_host_scoped(pattern: &str) -> bool {
         .to_ascii_lowercase();
     let head_norm = head_base.strip_suffix(".exe").unwrap_or(&head_base);
     if head_norm != "ssh" {
+        return None;
+    }
+
+    let mut i = 1usize;
+    while i < tokens.len() {
+        let tok = *tokens.get(i)?;
+        if tok == "--" {
+            return tokens.get(i + 1).copied();
+        }
+        if tok.starts_with('-') && tok.len() >= 2 && !tok.starts_with("--") {
+            let bytes = &tok.as_bytes()[1..];
+            let mut consumed_next = false;
+            for (idx, &b) in bytes.iter().enumerate() {
+                if ssh_flag_takes_value(b) {
+                    if idx + 1 == bytes.len() {
+                        // Separate operand in `tokens[i + 1]`
+                        if !skip_leading_wildcards
+                            && b == b'o'
+                            && let Some(&val) = tokens.get(i + 1)
+                            && ssh_option_runs_local_command(val)
+                        {
+                            return None;
+                        }
+                        consumed_next = true;
+                    } else if !skip_leading_wildcards
+                        && b == b'o'
+                        && ssh_option_runs_local_command(&tok[idx + 2..])
+                    {
+                        return None;
+                    }
+                    break;
+                }
+            }
+            i += if consumed_next { 2 } else { 1 };
+            continue;
+        }
+        if tok.starts_with("--") {
+            i += 1;
+            continue;
+        }
+        if skip_leading_wildcards
+            && tok
+                .chars()
+                .all(|c| matches!(c, '*' | '?' | '[' | ']'))
+        {
+            i += 1;
+            continue;
+        }
+        return Some(tok);
+    }
+    None
+}
+
+fn ssh_option_runs_local_command(opt: &str) -> bool {
+    let lower = opt.to_ascii_lowercase();
+    let key = lower
+        .split(['=', ' ', '\t'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    matches!(
+        key,
+        "proxycommand" | "localcommand" | "permitlocalcommand" | "knownhostscommand"
+    )
+}
+
+/// Whether a `Bash(...)` allow pattern for `ssh` explicitly pins a concrete target host/IP
+/// (e.g. `ssh *10.85.120.13*`, `ssh 10.85.120.13:*`, `ssh dev@gpu-box *`) rather than granting
+/// blanket SSH (`ssh*`, `ssh:*`, `ssh *`, `ssh -o BatchMode=yes *`).
+pub fn ssh_rule_is_host_scoped(pattern: &str) -> bool {
+    extract_ssh_host_pattern(pattern).is_some()
+}
+
+fn extract_ssh_host_pattern(pattern: &str) -> Option<&str> {
+    let trimmed = pattern.trim();
+    let body = trimmed.strip_suffix(":*").unwrap_or(trimmed).trim();
+    let tokens: Vec<&str> = body.split_whitespace().collect();
+    let host_pat = extract_ssh_destination(&tokens, true)?;
+    let literal_len = host_pat
+        .chars()
+        .filter(|c| !matches!(c, '*' | '?' | '[' | ']'))
+        .count();
+    (literal_len >= 2).then_some(host_pat)
+}
+
+/// Verify both that `pattern` is host-scoped AND that its pinned host pattern actually matches
+/// the real SSH destination operand in `words` (never a substring smuggled inside the remote
+/// command payload, e.g. `ssh evil.com 'echo 10.85.120.13'`).
+fn ssh_rule_authorizes_destination(pattern: &str, words: &[String]) -> bool {
+    let Some(host_pat) = extract_ssh_host_pattern(pattern) else {
+        return false;
+    };
+    let word_refs: Vec<&str> = words.iter().map(String::as_str).collect();
+    let Some(actual_dest) = extract_ssh_destination(&word_refs, false) else {
+        return false;
+    };
+    if actual_dest.is_empty() || actual_dest.starts_with('-') {
         return false;
     }
-    // Require at least one non-flag token containing a concrete literal host/IP fragment (>= 2 non-wildcard chars).
-    tokens.any(|tok| {
-        if tok.starts_with('-') {
-            return false;
-        }
-        let literal_len = tok
-            .chars()
-            .filter(|c| !matches!(c, '*' | '?' | '[' | ']'))
-            .count();
-        literal_len >= 2
-    })
+    let Ok(glob) = glob::Pattern::new(host_pat) else {
+        return false;
+    };
+    glob.matches(actual_dest)
 }
 
 /// Whether a pattern grants an unscoped range of commands, for the editor's non-blocking "very broad" warning.
