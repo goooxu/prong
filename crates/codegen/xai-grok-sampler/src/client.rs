@@ -1362,6 +1362,8 @@ impl SamplingClient {
                 model_id = %model_id,
                 "responses API error"
             );
+            let retry_after_secs = retry_after_secs
+                .or_else(|| crate::retry::extract_retry_after_from_body(&message));
             return Err(SamplingError::Api {
                 status,
                 message,
@@ -1578,6 +1580,8 @@ impl SamplingClient {
                 model_id = %model_id,
                 "responses API error"
             );
+            let retry_after_secs = retry_after_secs
+                .or_else(|| crate::retry::extract_retry_after_from_body(&message));
             return Err(SamplingError::Api {
                 status,
                 message,
