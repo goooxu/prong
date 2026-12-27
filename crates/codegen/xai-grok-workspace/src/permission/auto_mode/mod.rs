@@ -1101,6 +1101,11 @@ pub fn auto_mode_fast_path(
     if matches!(access, AccessKind::AgentMessage { .. }) {
         return AutoFastPath::Allow;
     }
+    // Typed subagent spawn (`task`): every tool the subagent runs inside inherits the same PermissionHandle
+    // and Auto-review policy, and explicit policy deny / PreToolUse hooks still run before this fast path.
+    if matches!(access, AccessKind::Tool(t) if t.eq_ignore_ascii_case("task")) {
+        return AutoFastPath::Allow;
+    }
     // Exact no-op commands never need the classifier (temperature-0 verdicts on `true` flap between allow and block; deciding them here is free)
     if matches!(access, AccessKind::Bash(cmd) if matches!(cmd.trim(), "true" | ":" | "false")) {
         return AutoFastPath::Allow;

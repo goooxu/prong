@@ -2060,3 +2060,25 @@ fn grok_sampler_rate_limit_threshold_and_body_retry_after_aligned() {
         None
     );
 }
+
+#[test]
+fn auto_mode_fast_path_allows_typed_task_spawn_but_not_spoofed_access() {
+    use xai_grok_workspace::permission::auto_mode::{AutoFastPath, auto_mode_fast_path};
+    use xai_grok_workspace::permission::types::AccessKind;
+
+    assert_eq!(
+        auto_mode_fast_path(&AccessKind::Tool("task".into()), "task", false),
+        AutoFastPath::Allow,
+        "typed AccessKind::Tool(\"task\") must fast-path allow in auto mode"
+    );
+    assert_eq!(
+        auto_mode_fast_path(&AccessKind::Bash("rm -rf /".into()), "task", false),
+        AutoFastPath::Classify,
+        "spoofed tool_name 'task' on AccessKind::Bash must NOT fast-path allow"
+    );
+    assert_eq!(
+        auto_mode_fast_path(&AccessKind::Tool("task".into()), "task", true),
+        AutoFastPath::PromptUser,
+        "explicit requires_user_interaction must still prompt"
+    );
+}
