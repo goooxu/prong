@@ -50,11 +50,12 @@ pub use handle::{CollectedSamplingResult, DoomLoopRecoveryAttempt, SamplerHandle
 pub use metrics::{InferenceLatencyStats, compute_percentiles};
 pub use prewarm::{PrewarmOutcome, PrewarmReport, prewarm_transport};
 pub use retry::{
-    DEFAULT_MAX_RETRIES, MAX_RETRY_BACKOFF, RATE_LIMIT_RETRY_DISABLED, RATE_LIMIT_RETRY_THRESHOLD,
-    RetryDecision, classify_error, format_sampling_error, jitter_backoff, resolve_max_retries,
+    DEFAULT_MAX_RETRIES, MAX_RETRY_AFTER_SECS, MAX_RETRY_BACKOFF, RATE_LIMIT_RETRY_DISABLED,
+    RATE_LIMIT_RETRY_THRESHOLD, RetryDecision, TRANSPORT_REBUILD_BACKOFF, classify_error,
+    extract_retry_after_from_body, format_sampling_error, jitter_backoff, resolve_max_retries,
     retry_after_or_backoff, retry_backoff_with_jitter,
 };
 pub use sampling_log::AuthInfo;
-pub use stream::{collect_response, stream_chat_completions, stream_messages, stream_responses};
+pub use stream::{collect_response, stream_responses};
 pub use types::RequestId;
 pub use xai_grok_sampling_types::ConversationGroupId;
