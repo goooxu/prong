@@ -2164,6 +2164,109 @@ fn auto_mode_fast_path_allows_typed_task_spawn_but_not_spoofed_access() {
 }
 
 #[test]
+fn auto_mode_deny_instead_of_prompt_denies_interactive_blocks_without_prompting() {
+    use agent_client_protocol as acp;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use xai_grok_workspace::permission::auto_mode::{ClassifierVerdict, FixedClassifier};
+    use xai_grok_workspace::permission::types::{
+        AccessKind, ClientType, Decision, PermissionRequest,
+    };
+    use xai_grok_workspace::permission::spawn_permission_manager_with_pin;
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let local = tokio::task::LocalSet::new();
+    local.block_on(&rt, async {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = xai_grok_paths::AbsPathBuf::new(tmp.path().to_path_buf()).unwrap();
+        let (gw_tx, mut gw_rx) =
+            tokio::sync::mpsc::unbounded_channel::<xai_acp_lib::AcpClientMessage>();
+        let gw = xai_acp_lib::AcpAgentGatewaySender::new(gw_tx);
+        let prompts = Arc::new(AtomicUsize::new(0));
+        let prompts_bg = Arc::clone(&prompts);
+        tokio::task::spawn_local(async move {
+            while let Some(msg) = gw_rx.recv().await {
+                if let xai_acp_lib::AcpClientMessage::RequestPermission(req) = msg {
+                    prompts_bg.fetch_add(1, Ordering::SeqCst);
+                    let _ = req.response_tx.send(Ok(acp::RequestPermissionResponse::new(
+                        acp::RequestPermissionOutcome::Cancelled,
+                    )));
+                }
+            }
+        });
+
+        let (handle, _events) = spawn_permission_manager_with_pin(
+            acp::SessionId::new("deny-instead-test"),
+            gw,
+            cwd,
+            ClientType::GrokPager, // interactive TUI client
+            None,
+            vec![],
+            vec![],
+            false,
+            None,
+            true,
+            None,
+        );
+        handle.set_auto_mode(true);
+        handle.set_classifier(Some(Arc::new(FixedClassifier(ClassifierVerdict::Block))));
+
+        let mk_req = || {
+            PermissionRequest::new(
+                AccessKind::Bash("ssh unknown-host 'hostname'".to_string()),
+                acp::ToolCallUpdate::new(
+                    acp::ToolCallId::new("tc-1"),
+                    acp::ToolCallUpdateFields::new(),
+                ),
+            )
+        };
+
+        // 1. Default (`false`): interactive client escalates to prompt (prompts 0 -> 1).
+        assert!(!handle.auto_deny_instead_of_prompt());
+        let res_default = handle.request(mk_req()).await;
+        assert!(
+            matches!(res_default.decision, Decision::Cancelled),
+            "default interactive block must prompt rather than PolicyDeny, got {:?}",
+            res_default.decision
+        );
+        assert_eq!(prompts.load(Ordering::SeqCst), 1);
+
+        // 2. Enabled (`true`): interactive client returns PolicyDeny with ZERO prompts (up to 3 consecutive).
+        handle.set_auto_deny_instead_of_prompt(true);
+        assert!(handle.auto_deny_instead_of_prompt());
+        for i in 0..3 {
+            let res = handle.request(mk_req()).await;
+            assert!(
+                matches!(res.decision, Decision::PolicyDeny(_)),
+                "denial #{i} with deny_instead_of_prompt=true must return PolicyDeny without prompting, got {:?}",
+                res.decision
+            );
+            assert!(
+                !res.event.as_ref().is_some_and(|e| e.user_prompted),
+                "denial #{i} must not prompt user"
+            );
+        }
+        assert_eq!(
+            prompts.load(Ordering::SeqCst),
+            1,
+            "3 consecutive denials with deny_instead_of_prompt=true must not open any prompt"
+        );
+
+        // 3. 4th consecutive denial hits AUTO_DENY_CONSECUTIVE_LIMIT (3) and escalates to prompt (prompts 1 -> 2).
+        let res_limit = handle.request(mk_req()).await;
+        assert!(
+            matches!(res_limit.decision, Decision::Cancelled),
+            "4th consecutive block must hit circuit-breaker and escalate to prompt, got {:?}",
+            res_limit.decision
+        );
+        assert_eq!(prompts.load(Ordering::SeqCst), 2);
+    });
+}
+
+#[test]
 fn host_scoped_ssh_allow_rule_bypasses_classifier_while_broad_ssh_stays_gated() {
     use xai_grok_workspace::permission::CompiledPolicy;
     use xai_grok_workspace::permission::types::{
