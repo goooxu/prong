@@ -1164,8 +1164,14 @@ impl FreehandAgent {
         cancel: &CancellationToken,
         on_event: &mut impl FnMut(FreehandEvent),
     ) -> Result<Option<String>> {
-        let keep = keep_recent_tokens.unwrap_or(DEFAULT_KEEP_RECENT_TOKENS);
-        let Some(plan) = prepare_compaction(&self.items, keep) else {
+        let plan = match keep_recent_tokens {
+            Some(keep) => prepare_compaction(&self.items, keep),
+            None if reason == "overflow" => prepare_compaction(&self.items, DEFAULT_KEEP_RECENT_TOKENS)
+                .or_else(|| prepare_compaction(&self.items, 4_000))
+                .or_else(|| prepare_compaction(&self.items, 0)),
+            None => prepare_compaction(&self.items, DEFAULT_KEEP_RECENT_TOKENS),
+        };
+        let Some(plan) = plan else {
             return Ok(None);
         };
 
@@ -1299,8 +1305,11 @@ impl FreehandAgent {
         let before_count = original_items.len();
         self.items = replacement;
         self.meta.last_context_tokens = tokens_after_est as u64;
-        self.edited_pending = true;
-        self.save_transcript(false)?;
+        // Compaction is harness-authored (with pre-compaction history archived above);
+        // promote it to `transcript.last_good.json` and clear `edited_pending` so an
+        // unrelated subsequent HTTP 400 cannot roll back to a pre-compaction overflowing transcript.
+        self.edited_pending = false;
+        self.save_transcript(true)?;
         self.save_meta()?;
 
         let _ = append_journal_event(

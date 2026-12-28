@@ -2373,12 +2373,24 @@ fn compaction_split_turn_previous_summary_and_overflow_detection() {
         "<summary>\n## Goal\nDone\n</summary>",
         &[
             json!({"type": "reasoning", "encrypted_content": "DROP_ME"}),
+            json!({"role": "assistant", "content": [{"type": "thinking", "thinking": "internal"}]}),
             json!({"role": "assistant", "content": "kept"}),
         ],
     );
-    assert_eq!(assembled.len(), 2);
+    assert_eq!(
+        assembled.len(),
+        2,
+        "reasoning item and emptied thinking-only assistant message must both be dropped"
+    );
     let txt = assembled[0]["content"][0]["text"].as_str().unwrap();
     assert!(txt.starts_with(SUMMARY_PREFIX) && txt.ends_with(SUMMARY_SUFFIX));
+
+    // UTF-8 byte-based token estimation must not underestimate CJK by 3-4x.
+    let cjk = "中".repeat(400); // 1,200 UTF-8 bytes -> 300 est tokens (vs 100 under chars/4)
+    assert!(
+        xai_grok_shell::freehand::compaction::estimate_str_tokens(&cjk) >= 300,
+        "CJK estimation must scale by UTF-8 byte length"
+    );
 
     assert!(is_context_overflow_error(
         Some(400),
@@ -2523,6 +2535,11 @@ async fn manual_compact_handles_oversized_history_with_rolling_chunks_and_archiv
     let first_text = compacted[0]["content"][0]["text"].as_str().unwrap();
     assert!(first_text.starts_with(SUMMARY_PREFIX));
     assert!(first_text.ends_with(SUMMARY_SUFFIX));
+    let last_good_raw = fs::read_to_string(sdir.join(".state").join("transcript.last_good.json")).unwrap();
+    assert!(
+        last_good_raw.contains("Rolling summary chunk"),
+        "compacted transcript must update transcript.last_good.json so rollback cannot restore pre-compaction overflow"
+    );
     assert!(
         !compacted
             .iter()

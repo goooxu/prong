@@ -101,13 +101,15 @@ pub fn extract_previous_summary(item: &Value) -> Option<String> {
     None
 }
 
-/// Fast character-based token estimate aligned with upstream FreeHand's `estimate()`:
-/// ignores opaque signature/encrypted/id fields and assigns a fixed budget to images.
+/// Fast UTF-8 byte-based token estimate aligned with upstream FreeHand's `estimate()`:
+/// uses UTF-8 byte length (4 bytes/token for ASCII, ~0.75 tokens/char for 3-byte CJK so CJK
+/// sessions are not underestimated 3-4x), ignores opaque signature/encrypted/id fields, and
+/// assigns a fixed budget to images.
 pub fn estimate_tokens(value: &Value) -> usize {
-    fn chars(v: &Value) -> usize {
+    fn bytes(v: &Value) -> usize {
         match v {
-            Value::String(s) => s.chars().count(),
-            Value::Array(arr) => arr.iter().map(chars).sum(),
+            Value::String(s) => s.len(),
+            Value::Array(arr) => arr.iter().map(bytes).sum(),
             Value::Object(map) => {
                 if let Some(kind) = map.get("type").and_then(Value::as_str)
                     && matches!(kind, "image" | "input_image" | "image_url")
@@ -121,13 +123,13 @@ pub fn estimate_tokens(value: &Value) -> usize {
                             "id" | "signature" | "encrypted_content" | "thought_signature"
                         )
                     })
-                    .map(|(_, val)| chars(val))
+                    .map(|(_, val)| bytes(val))
                     .sum()
             }
             _ => 0,
         }
     }
-    chars(value).div_ceil(4)
+    bytes(value).div_ceil(4)
 }
 
 pub fn estimate_items_tokens(items: &[Value]) -> usize {
@@ -135,7 +137,7 @@ pub fn estimate_items_tokens(items: &[Value]) -> usize {
 }
 
 pub fn estimate_str_tokens(s: &str) -> usize {
-    s.chars().count().div_ceil(4)
+    s.len().div_ceil(4)
 }
 
 /// Edge-of-window automatic fallback threshold (`context_window - 16_384`), matching upstream
@@ -146,11 +148,12 @@ pub fn edge_compaction_threshold(context_window: Option<u64>) -> Option<u64> {
         .map(|w| w.saturating_sub(DEFAULT_RESERVE_TOKENS as u64).max(1))
 }
 
-/// Safe per-call input token budget for summarization calls (60% of `context_window`),
-/// leaving ample headroom for the summary output, system prompt, and tokenizer variance.
+/// Safe per-call input token budget for summarization calls (50% of `context_window`),
+/// leaving ample headroom for `<previous-summary>`, output summary, system prompt, and
+/// tokenizer variance across CJK/code inputs.
 pub fn compaction_input_budget_tokens(context_window: Option<u64>) -> usize {
     match context_window.filter(|&w| w > 0) {
-        Some(w) => ((w as usize).saturating_mul(60) / 100).max(MIN_COMPACTION_INPUT_BUDGET_TOKENS),
+        Some(w) => ((w as usize).saturating_mul(50) / 100).max(MIN_COMPACTION_INPUT_BUDGET_TOKENS),
         None => DEFAULT_COMPACTION_INPUT_BUDGET_TOKENS,
     }
 }
@@ -435,13 +438,19 @@ pub fn build_compaction_prompt(
     is_split_prefix: bool,
     budget_tokens: usize,
 ) -> String {
-    let max_chars = budget_tokens.saturating_mul(4);
+    let prev = previous_summary.trim();
+    // Reserve budget for `<previous-summary>` and framing instructions so chunk + prior summary
+    // stays safely inside the summarization call's token budget.
+    let prev_tokens = estimate_str_tokens(prev);
+    let body_budget_tokens = budget_tokens
+        .saturating_sub(prev_tokens.saturating_add(512))
+        .max(MIN_COMPACTION_INPUT_BUDGET_TOKENS / 2);
+    let max_chars = body_budget_tokens.saturating_mul(3);
     let body = serialize_items_for_summary(items, Some(max_chars));
-    let mut out = String::with_capacity(body.len() + previous_summary.len() + 1024);
+    let mut out = String::with_capacity(body.len() + prev.len() + 1024);
     out.push_str("<conversation>\n");
     out.push_str(&body);
     out.push_str("\n</conversation>\n\n");
-    let prev = previous_summary.trim();
     if !prev.is_empty() {
         out.push_str("<previous-summary>\n");
         out.push_str(prev);
@@ -467,6 +476,8 @@ pub fn build_compaction_user_prompt(plan: &CompactionPlan) -> String {
 
 /// Strip `reasoning` items and signed thinking blocks from retained recent items after
 /// compaction so Responses API servers never reject signatures tied to the replaced prefix.
+/// Drops any message whose `content` array becomes empty (and has no tool calls) so strict
+/// Responses servers never receive an empty-content message item.
 pub fn strip_reasoning_items(items: &[Value]) -> Vec<Value> {
     let mut out = Vec::with_capacity(items.len());
     for item in items {
@@ -474,17 +485,27 @@ pub fn strip_reasoning_items(items: &[Value]) -> Vec<Value> {
             continue;
         }
         let mut cloned = item.clone();
+        let mut became_empty = false;
         if let Some(obj) = cloned.as_object_mut()
             && let Some(Value::Array(blocks)) = obj.get_mut("content")
         {
+            let had_blocks = !blocks.is_empty();
             blocks.retain(|b| {
                 !matches!(
                     b.get("type").and_then(Value::as_str),
                     Some("reasoning" | "thinking" | "redacted_thinking")
                 )
             });
+            if had_blocks
+                && blocks.is_empty()
+                && obj.get("tool_calls").and_then(Value::as_array).is_none_or(Vec::is_empty)
+            {
+                became_empty = true;
+            }
         }
-        out.push(cloned);
+        if !became_empty {
+            out.push(cloned);
+        }
     }
     out
 }
