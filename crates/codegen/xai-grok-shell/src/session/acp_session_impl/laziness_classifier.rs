@@ -358,6 +358,12 @@ pub(crate) fn neutralize_transcript_user_text(s: &str) -> String {
 }
 
 const CLASSIFIER_TURN_MAX_LEN: usize = xai_grok_workspace::permission::CLASSIFIER_TURN_MAX_LEN;
+const CLASSIFIER_USER_TURN_MAX_LEN: usize =
+    xai_grok_workspace::permission::CLASSIFIER_USER_TURN_MAX_LEN;
+const CLASSIFIER_SUMMARY_TURN_MAX_LEN: usize =
+    xai_grok_workspace::permission::CLASSIFIER_SUMMARY_TURN_MAX_LEN;
+const GROK_COMPACTION_SUMMARY_PREAMBLE: &str =
+    "This session is being continued from a previous conversation that ran out of context.";
 const LEGACY_TOOL_IMAGE_FOLLOWUP: &str = "[Image extracted from tool result above]";
 
 /// Project the complete resident conversation, retaining only trusted user intent and assistant tool calls.
@@ -377,23 +383,30 @@ pub(crate) fn build_classifier_turns(
                         .content
                         .iter()
                         .any(|part| matches!(part, ContentPart::Image { .. }));
-                let text = if user.synthetic_reason == SyntheticReason::Interjection {
-                    item_text
+                let (text, cap) = if user.synthetic_reason == SyntheticReason::Interjection {
+                    (item_text, CLASSIFIER_USER_TURN_MAX_LEN)
+                } else if user.synthetic_reason == SyntheticReason::CompactionMeta {
+                    let trimmed = item_text.trim();
+                    let body = trimmed
+                        .strip_prefix(GROK_COMPACTION_SUMMARY_PREAMBLE)
+                        .unwrap_or(trimmed)
+                        .trim();
+                    (body.to_owned(), CLASSIFIER_SUMMARY_TURN_MAX_LEN)
                 } else if xai_chat_state::compaction_utils::is_real_user_turn(item)
                     && !is_project_instructions(item)
                     && !is_legacy_tool_image
                 {
-                    xai_chat_state::compaction_utils::extract_user_query(&item_text)
+                    (
+                        xai_chat_state::compaction_utils::extract_user_query(&item_text),
+                        CLASSIFIER_USER_TURN_MAX_LEN,
+                    )
                 } else {
                     continue;
                 };
                 if !text.is_empty() {
                     let text = neutralize_transcript_user_text(&text);
-                    let text = xai_grok_tools::util::truncate_str_with_marker(
-                        &text,
-                        CLASSIFIER_TURN_MAX_LEN,
-                    )
-                    .into_owned();
+                    let text = xai_grok_tools::util::truncate_str_with_marker(&text, cap)
+                        .into_owned();
                     turns.push(ClassifierTurn::UserText(text));
                 }
             }

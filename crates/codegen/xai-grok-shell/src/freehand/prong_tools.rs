@@ -69,6 +69,15 @@ use xai_grok_workspace::permission::{PermissionHandle, spawn_permission_manager_
 
 const MAX_TOOL_RESULT_BYTES: usize = 64 * 1024;
 const CLASSIFIER_TURN_MAX_LEN: usize = xai_grok_workspace::permission::CLASSIFIER_TURN_MAX_LEN;
+const CLASSIFIER_USER_TURN_MAX_LEN: usize =
+    xai_grok_workspace::permission::CLASSIFIER_USER_TURN_MAX_LEN;
+const CLASSIFIER_SUMMARY_TURN_MAX_LEN: usize =
+    xai_grok_workspace::permission::CLASSIFIER_SUMMARY_TURN_MAX_LEN;
+const FREEHAND_COMPACTION_PREFIX: &str =
+    "The conversation history before this point was compacted into the following summary:\n\n<summary>\n";
+const FREEHAND_COMPACTION_SUFFIX: &str = "\n</summary>";
+const LEGACY_COMPACTION_PREFIX: &str =
+    "This session is being continued from a previous conversation that ran out of context.";
 /// Keep all real user prompts forever while bounding projected `AssistantToolUse` history to the
 /// most recent window so multi-hundred-turn sessions never bloat classifier prompts into timeouts.
 pub const MAX_CLASSIFIER_TOOL_TURNS: usize = 32;
@@ -124,6 +133,7 @@ struct ChildLiveStats {
 pub(crate) struct ProngToolkit {
     session_id: acp::SessionId,
     cwd: PathBuf,
+    session_dir: PathBuf,
     gateway: Option<GatewaySender>,
     bridge: ToolBridge,
     permissions: PermissionHandle,
@@ -286,20 +296,92 @@ fn neutralize_classifier_text(s: &str) -> String {
     out
 }
 
-fn cap_classifier_field(s: &str) -> String {
+fn cap_classifier_field_with_limit(s: &str, max_bytes: usize) -> String {
     let clean = neutralize_classifier_text(s);
-    xai_grok_tools::util::truncate_str_with_marker(&clean, CLASSIFIER_TURN_MAX_LEN).into_owned()
+    xai_grok_tools::util::truncate_str_with_marker(&clean, max_bytes).into_owned()
+}
+
+fn cap_classifier_field(s: &str) -> String {
+    cap_classifier_field_with_limit(s, CLASSIFIER_TURN_MAX_LEN)
+}
+
+/// If `trimmed` is a compaction summary item (either FreeHand `<summary>` or legacy Prong
+/// continuation format), strip the boilerplate envelope and return `Some(body)`.
+fn strip_compaction_summary_envelope(trimmed: &str) -> Option<&str> {
+    if let Some(rest) = trimmed.strip_prefix(FREEHAND_COMPACTION_PREFIX) {
+        let body = rest.strip_suffix(FREEHAND_COMPACTION_SUFFIX).unwrap_or(rest);
+        return Some(body.trim());
+    }
+    if let Some(rest) = trimmed.strip_prefix(LEGACY_COMPACTION_PREFIX) {
+        return Some(rest.trim());
+    }
+    None
+}
+
+fn has_leading_compaction_summary(items: &[Value]) -> bool {
+    let Some(first) = items.first() else {
+        return false;
+    };
+    if first.get("role").and_then(Value::as_str) != Some("user") {
+        return false;
+    }
+    let text = extract_item_text(first);
+    strip_compaction_summary_envelope(text.trim()).is_some()
 }
 
 /// Project `transcript.json` items into Auto-review [`ClassifierTurn`] entries:
-/// - Retains **all** real user prompts (so initial authorizations never vanish on long sessions).
+/// - Retains **all** real user prompts (capped at [`CLASSIFIER_USER_TURN_MAX_LEN`] so multi-sentence
+///   CJK/Unicode prompts keep dev-host IPs and explicit user authorizations).
+/// - When `items` has been compacted, strips the boilerplate `<summary>` envelope and retains up
+///   to [`CLASSIFIER_SUMMARY_TURN_MAX_LEN`] bytes of the summary, and prepends any verbatim
+///   `persisted_user_messages` (from `messages.json`) that were compacted out of `transcript.json`.
 /// - Bounds `AssistantToolUse` history to the most recent [`MAX_CLASSIFIER_TOOL_TURNS`] calls in
-///   chronological order so 200+ turn sessions don't bloat classifier prompts into 30s timeouts.
-/// - Filters `[harness]` and `<system-reminder>`, neutralizes role headers/newlines, and caps every
-///   field to [`CLASSIFIER_TURN_MAX_LEN`].
+///   chronological order (capped at [`CLASSIFIER_TURN_MAX_LEN`]).
+/// - Filters `[harness]` and `<system-reminder>`, neutralizing role headers and newlines.
 pub fn project_prong_classifier_turns(items: &[Value]) -> Vec<ClassifierTurn> {
+    project_prong_classifier_turns_with_history(items, &[])
+}
+
+pub fn project_prong_classifier_turns_with_history(
+    items: &[Value],
+    persisted_user_messages: &[String],
+) -> Vec<ClassifierTurn> {
     let mut raw: Vec<ClassifierTurn> = Vec::new();
     let mut total_tool_turns: usize = 0;
+
+    // Collect verbatim non-summary user texts currently present in `items` so we never duplicate
+    // recent prompts when restoring earlier verbatim prompts from `messages.json`.
+    let mut present_user_texts: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+    if !persisted_user_messages.is_empty() && has_leading_compaction_summary(items) {
+        for item in items {
+            if item.get("role").and_then(Value::as_str) == Some("user") {
+                let text = extract_item_text(item);
+                let trimmed = text.trim();
+                if !trimmed.is_empty()
+                    && !trimmed.starts_with("[harness]")
+                    && !trimmed.starts_with("<system-reminder>")
+                    && strip_compaction_summary_envelope(trimmed).is_none()
+                {
+                    present_user_texts.insert(trimmed.to_owned());
+                }
+            }
+        }
+        for msg in persisted_user_messages {
+            let trimmed = msg.trim();
+            if !trimmed.is_empty()
+                && !trimmed.starts_with("[harness]")
+                && !trimmed.starts_with("<system-reminder>")
+                && !present_user_texts.contains(trimmed)
+            {
+                raw.push(ClassifierTurn::UserText(cap_classifier_field_with_limit(
+                    trimmed,
+                    CLASSIFIER_USER_TURN_MAX_LEN,
+                )));
+            }
+        }
+    }
+
     for item in items {
         let role = item.get("role").and_then(Value::as_str);
         let kind = item.get("type").and_then(Value::as_str);
@@ -310,7 +392,19 @@ pub fn project_prong_classifier_turns(items: &[Value]) -> Vec<ClassifierTurn> {
                 && !trimmed.starts_with("[harness]")
                 && !trimmed.starts_with("<system-reminder>")
             {
-                raw.push(ClassifierTurn::UserText(cap_classifier_field(trimmed)));
+                if let Some(summary_body) = strip_compaction_summary_envelope(trimmed) {
+                    if !summary_body.is_empty() {
+                        raw.push(ClassifierTurn::UserText(cap_classifier_field_with_limit(
+                            summary_body,
+                            CLASSIFIER_SUMMARY_TURN_MAX_LEN,
+                        )));
+                    }
+                } else {
+                    raw.push(ClassifierTurn::UserText(cap_classifier_field_with_limit(
+                        trimmed,
+                        CLASSIFIER_USER_TURN_MAX_LEN,
+                    )));
+                }
             }
         } else if kind == Some("function_call") {
             let tool = item
@@ -642,6 +736,7 @@ impl ProngToolkit {
         Ok(Self {
             session_id: opts.session_id,
             cwd: opts.cwd,
+            session_dir: opts.session_dir,
             gateway: opts.gateway,
             bridge,
             permissions,
@@ -700,8 +795,19 @@ impl ProngToolkit {
         if self.is_subagent {
             return;
         }
+        let persisted_user_msgs: Vec<String> = if has_leading_compaction_summary(items) {
+            crate::freehand::store::read_messages(&self.session_dir)
+                .into_iter()
+                .filter_map(|m| m.text)
+                .collect()
+        } else {
+            Vec::new()
+        };
         self.permissions
-            .set_classifier_transcript(project_prong_classifier_turns(items));
+            .set_classifier_transcript(project_prong_classifier_turns_with_history(
+                items,
+                &persisted_user_msgs,
+            ));
     }
 
     /// Parse, security-review, execute, and emit ACP UI updates for one tool call.
