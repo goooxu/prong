@@ -1610,6 +1610,34 @@ fn classifier_transcript_preserves_long_cjk_prompt_and_restores_persisted_user_a
         1,
         "recent user prompt must not be duplicated: {user_texts:?}"
     );
+
+    // 4. Long interactive histories (20+ compacted prompts) keep first 2 + most recent 6 only.
+    let mut many: Vec<String> = vec![
+        "FIRST_AUTH_PROMPT 10.99.88.77".to_string(),
+        "SECOND_AUTH_PROMPT".to_string(),
+    ];
+    for i in 0..15 {
+        many.push(format!("MIDDLE_CHATTER_{i}"));
+    }
+    for i in 0..6 {
+        many.push(format!("RECENT_STEER_{i}"));
+    }
+    many.push("继续优化".to_string());
+    let bounded_turns = project_prong_classifier_turns_with_history(&items, &many);
+    let bounded_users: Vec<&str> = bounded_turns
+        .iter()
+        .filter_map(|t| match t {
+            ClassifierTurn::UserText(s) => Some(s.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(bounded_users.iter().any(|t| t.contains("FIRST_AUTH_PROMPT")));
+    assert!(bounded_users.iter().any(|t| t.contains("SECOND_AUTH_PROMPT")));
+    assert!(bounded_users.iter().any(|t| t.contains("RECENT_STEER_5")));
+    assert!(
+        !bounded_users.iter().any(|t| t.contains("MIDDLE_CHATTER_0")),
+        "middle compacted chatter should be omitted to bound classifier prompt size: {bounded_users:?}"
+    );
 }
 
 #[tokio::test]

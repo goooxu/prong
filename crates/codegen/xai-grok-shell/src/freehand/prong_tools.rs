@@ -78,6 +78,11 @@ const FREEHAND_COMPACTION_PREFIX: &str =
 const FREEHAND_COMPACTION_SUFFIX: &str = "\n</summary>";
 const LEGACY_COMPACTION_PREFIX: &str =
     "This session is being continued from a previous conversation that ran out of context.";
+/// Bound restored pre-compaction user prompts from `messages.json` so long interactive sessions
+/// keep constant classifier latency while always preserving initial authorizations + recent steering.
+const RESTORE_FIRST_USER_PROMPTS: usize = 2;
+const RESTORE_RECENT_USER_PROMPTS: usize = 6;
+const MAX_RESTORED_USER_BYTES: usize = 12 * 1024;
 /// Keep all real user prompts forever while bounding projected `AssistantToolUse` history to the
 /// most recent window so multi-hundred-turn sessions never bloat classifier prompts into timeouts.
 pub const MAX_CLASSIFIER_TOOL_TURNS: usize = 32;
@@ -367,18 +372,41 @@ pub fn project_prong_classifier_turns_with_history(
                 }
             }
         }
-        for msg in persisted_user_messages {
-            let trimmed = msg.trim();
-            if !trimmed.is_empty()
-                && !trimmed.starts_with("[harness]")
-                && !trimmed.starts_with("<system-reminder>")
-                && !present_user_texts.contains(trimmed)
-            {
-                raw.push(ClassifierTurn::UserText(cap_classifier_field_with_limit(
-                    trimmed,
-                    CLASSIFIER_USER_TURN_MAX_LEN,
-                )));
+        let candidates: Vec<&str> = persisted_user_messages
+            .iter()
+            .map(|m| m.trim())
+            .filter(|trimmed| {
+                !trimmed.is_empty()
+                    && !trimmed.starts_with("[harness]")
+                    && !trimmed.starts_with("<system-reminder>")
+                    && !present_user_texts.contains(*trimmed)
+            })
+            .collect();
+
+        // Keep the first 2 (original task, dev-host IP, explicit boundaries) plus the most recent 6
+        // compacted user prompts, capped at MAX_RESTORED_USER_BYTES total.
+        let selected: Vec<&str> = if candidates.len()
+            <= RESTORE_FIRST_USER_PROMPTS + RESTORE_RECENT_USER_PROMPTS
+        {
+            candidates
+        } else {
+            let mut out = Vec::with_capacity(
+                RESTORE_FIRST_USER_PROMPTS + RESTORE_RECENT_USER_PROMPTS,
+            );
+            out.extend_from_slice(&candidates[..RESTORE_FIRST_USER_PROMPTS]);
+            let tail_start = candidates.len() - RESTORE_RECENT_USER_PROMPTS;
+            out.extend_from_slice(&candidates[tail_start..]);
+            out
+        };
+
+        let mut restored_bytes = 0usize;
+        for trimmed in selected {
+            let capped = cap_classifier_field_with_limit(trimmed, CLASSIFIER_USER_TURN_MAX_LEN);
+            if restored_bytes + capped.len() > MAX_RESTORED_USER_BYTES && restored_bytes > 0 {
+                break;
             }
+            restored_bytes += capped.len();
+            raw.push(ClassifierTurn::UserText(capped));
         }
     }
 
