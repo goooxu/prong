@@ -84,12 +84,13 @@ Keep these intentional differences when porting future upstream commits:
 ## 5. Upstream Sync Playbook (`microsoft/FreeHand`)
 
 1. **Check upstream changes since `d1b0e38f9e0e`:**
-   Inspect commits touching only the 4 core files:
+   Inspect commits touching only the 5 core files:
    - `src/freehand/prompt.md` → `freehand/store.rs` (`FREEHAND_PROMPT_TEMPLATE`, keep `{own_cmd}` line; review whether changes also apply to `PRONG_PROMPT_TEMPLATE`)
    - `src/freehand/session.py` → `freehand/store.rs` (watch for new fields in `session.json` / `messages.json`)
    - `src/freehand/snapshots.py` → `freehand/snapshots.rs` (watch for `snapshots.json` schema changes, git exclude rules — preserve nested `.git` exclusion — or 3-way merge improvements)
    - `src/freehand/runtime/agent.py` → `freehand/runtime.rs` (watch for `transcript.json` edit handling, `last_good` rollback edge cases, meter formatting, and Responses API streaming updates)
-2. **Ignore upstream commits** touching `web/`, `desktop/`, `daemon.py`, `server.py`, `mcp.py`, `copilot*.py`, `providers.py` (Anthropic/Chat Completions), or `auth.py` (ChatGPT/Google OAuth). Check `src/freehand/runtime/compaction.py` for behavioral improvements to port into Prong's original pure-Rust `freehand/compaction.rs`.
+   - `src/freehand/runtime/compaction.py` → `freehand/compaction.rs` (watch for cut-point, `<summary>` envelope, overflow matching, or edge-fallback behavioral updates; re-implement in original pure Rust without copying `pi-mono` code)
+2. **Ignore upstream commits** touching `web/`, `desktop/`, `daemon.py`, `server.py`, `mcp.py`, `copilot*.py`, `providers.py` (Anthropic/Chat Completions), or `auth.py` (ChatGPT/Google OAuth).
 3. **Post-sync verification checklist:**
    - Run `cargo test --locked -p xai-grok-shell --test freehand_tests --test protected_target_cd_tests` (all 46 + 1 tests pass, covering `upstream_freehand_session_bidirectional_compat`, `mid_turn_transcript_self_edit_preserves_tail_and_last_good`, `rollback_merge_preserves_current_prompt_and_pending_tool_output`, `compaction_*`, `manual_compact_handles_oversized_history_*`, `auto_compacts_and_retries_seamlessly_on_server_context_overflow`, `sse_response_failed_*`, `external_git_snapshots_*`, `snapshot_checkpoint_skips_nested_empty_git_repo_without_failing`, `unbounded_tool_rounds_*`, `classifier_transcript_*`, `bearer_validation_*`, `corrupt_meta_recovers_turn_number_*`, `lossless_journal_*`, `journal_export_*`, `rate_limit_*`, `auto_mode_fast_path_*`, `host_scoped_ssh_allow_rule_*`, and `prong_send_subagent_message_*`).
    - Verify `THIRD_PARTY_NOTICES.md` still reflects all upstream copyrights/licenses accurately.

@@ -9,7 +9,7 @@ This document tracks every structural, behavioral, and file-level divergence bet
 - **Upstream repository:** `https://github.com/xai-org/grok-build` (`origin`)
 - **Base commit:** `2bdd1d6a6369` (`Synced from monorepo`)
 - **Prong branch snapshot:** `main` (`v0.1.9`, PRs #1–#72 merged)
-- **Overall delta (`origin/main..main`):** ~1,870 files changed, ~-652k net lines (+25.6k / -678k); workspace members reduced from 107 → 82 (25 removed); `xai-grok-pager-bin` dependency graph trimmed of all `xai-computer-hub-*`, `xai-grok-egress-proxy`, and remote workspace client crates (zero `protoc`, zero C Git/SQLite/GUI/OTEL libraries).
+- **Overall delta (`origin/main..main`):** ~1,870 files changed, ~-651k net lines (+27.1k / -678.1k); workspace members reduced from 107 → 82 (25 removed); `xai-grok-pager-bin` dependency graph trimmed of all `xai-computer-hub-*`, `xai-grok-egress-proxy`, and remote workspace client crates (zero `protoc`, zero C Git/SQLite/GUI/OTEL libraries).
 
 ---
 
@@ -185,7 +185,7 @@ Default `prong` and `--freehand` live almost entirely in self-contained `crates/
 2. **Safe-to-cherry-pick subsystems** (minimal divergence from upstream):
    - `crates/codegen/xai-grok-hooks/` (preserve `.prong` path and no Claude/Cursor discovery)
    - `crates/codegen/xai-grok-permission-rules/` (preserve `.prong`, no Claude/Cursor policy, zero `git2`, `script_cwd_change()`, and `ssh_rule_authorizes_destination()`)
-   - `crates/common/xai-grok-compaction/`
+   - `crates/common/xai-grok-compaction/` (preserve `"exceeds the context window"` in `code_compaction/failure.rs`)
    - `crates/codegen/xai-grok-subagent-resolution/`
    - `crates/codegen/xai-grok-tools/src/implementations/` (local file/grep/bash/todo/monitor tools)
    - `crates/codegen/xai-grok-pager-minimal/` & `crates/codegen/xai-grok-pager-render/` (preserve no-clear 3-mode welcome, bright `✦ <mode> · /help` idle badge, `/recap` live-tail dedup, `-r` picker `d` delete footer)
