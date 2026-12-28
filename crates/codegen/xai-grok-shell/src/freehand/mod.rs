@@ -10,6 +10,7 @@
 //!   when only `PRONG_HOME` is explicitly set for isolated runs)
 
 pub(crate) mod acp_bridge;
+pub use acp_bridge::SessionTurnControl;
 pub mod compaction;
 pub mod prong_tools;
 pub mod runtime;

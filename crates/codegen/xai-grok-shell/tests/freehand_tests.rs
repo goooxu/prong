@@ -895,6 +895,58 @@ fn reported_task_completions_state_tracks_consumed_background_tasks() {
 }
 
 #[test]
+fn session_turn_control_drops_pre_cancel_wakes_and_prioritizes_user_prompt() {
+    use std::time::{Duration, Instant};
+    use tokio_util::sync::CancellationToken;
+    use xai_grok_shell::freehand::SessionTurnControl;
+
+    let mut ctrl = SessionTurnControl::default();
+    let user_tok = CancellationToken::new();
+    let wake_tok = CancellationToken::new();
+
+    // 1. A monitor wake enqueued BEFORE user hits Ctrl+C must be dropped after cancel_now(),
+    //    and cancel_now() must cancel BOTH user and wake tokens (never clobbering either).
+    let t_before_cancel = Instant::now();
+    let epoch_before = ctrl.cancel_epoch();
+    ctrl.set_user_cancel(Some(user_tok.clone()));
+    ctrl.set_wake_cancel(Some(wake_tok.clone()));
+
+    let t_cancel = t_before_cancel + Duration::from_millis(50);
+    ctrl.cancel_now(t_cancel);
+    assert!(user_tok.is_cancelled(), "Ctrl+C must cancel active user turn");
+    assert!(wake_tok.is_cancelled(), "Ctrl+C must cancel active background wake");
+    assert!(
+        ctrl.should_drop_wake(epoch_before, t_before_cancel),
+        "wake captured before Ctrl+C must be dropped by epoch mismatch"
+    );
+    assert!(
+        ctrl.should_drop_wake(ctrl.cancel_epoch(), t_before_cancel),
+        "wake enqueued in channel before Ctrl+C must be dropped by timestamp check"
+    );
+
+    // 2. A fresh wake enqueued strictly AFTER Ctrl+C is eligible when no user prompt is waiting.
+    let t_after_cancel = t_cancel + Duration::from_millis(10);
+    assert!(
+        !ctrl.should_drop_wake(ctrl.cancel_epoch(), t_after_cancel),
+        "fresh wake after Ctrl+C should be allowed when idle"
+    );
+
+    // 3. When a real user prompt arrives while a background wake is running, `begin_user_prompt()`
+    //    immediately cancels the wake and marks `has_pending_user_prompt() == true` so queued wakes
+    //    cannot steal the lock ahead of the user.
+    let running_wake = CancellationToken::new();
+    ctrl.set_wake_cancel(Some(running_wake.clone()));
+    ctrl.begin_user_prompt();
+    assert!(
+        running_wake.is_cancelled(),
+        "incoming user prompt must preempt and cancel any running background wake"
+    );
+    assert!(ctrl.has_pending_user_prompt());
+    ctrl.end_user_prompt();
+    assert!(!ctrl.has_pending_user_prompt());
+}
+
+#[test]
 fn prong_default_session_writes_17_tool_prompt_separate_from_freehand() {
     use xai_grok_shell::freehand::SessionMode;
     use xai_grok_shell::freehand::store::create_session_for_mode_in;
