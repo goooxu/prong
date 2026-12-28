@@ -2880,3 +2880,217 @@ async fn auto_compacts_and_retries_seamlessly_on_server_context_overflow() {
         "expected overflow compaction event in journal.jsonl"
     );
 }
+
+#[test]
+fn prong_send_subagent_message_wakes_completed_subagent_and_task_resume_from_preserves_history() {
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio_util::sync::CancellationToken;
+    use xai_grok_shell::freehand::SessionMode;
+    use xai_grok_shell::freehand::runtime::FreehandAgent;
+    use xai_grok_shell::freehand::store::create_session_for_mode_in;
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let local = tokio::task::LocalSet::new();
+    local.block_on(&rt, async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen_bodies: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_srv = Arc::clone(&seen_bodies);
+
+        let srv = tokio::spawn(async move {
+            for call_idx in 0..3usize {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut raw = Vec::new();
+                let mut tmp = [0u8; 8192];
+                let mut content_len: Option<usize> = None;
+                let mut header_end: Option<usize> = None;
+                loop {
+                    let n = sock.read(&mut tmp).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let hdr = String::from_utf8_lossy(&raw[..pos]);
+                        for line in hdr.lines() {
+                            if let Some(v) =
+                                line.to_ascii_lowercase().strip_prefix("content-length:")
+                            {
+                                content_len = v.trim().parse::<usize>().ok();
+                            }
+                        }
+                    }
+                    if let (Some(he), Some(cl)) = (header_end, content_len)
+                        && raw.len() >= he + cl
+                    {
+                        break;
+                    }
+                }
+                let body = header_end
+                    .map(|he| String::from_utf8_lossy(&raw[he..]).to_string())
+                    .unwrap_or_default();
+                seen_srv.lock().unwrap().push(body);
+
+                let reply = match call_idx {
+                    0 => "INITIAL_DONE_11",
+                    1 => "WOKEN_ACK_99",
+                    _ => "RESUMED_ACK_77",
+                };
+                let sse = format!(
+                    "data: {{\"type\":\"response.completed\",\"response\":{{\"id\":\"r_{call_idx}\",\"output\":[{{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{{\"type\":\"output_text\",\"text\":\"{reply}\"}}]}}],\"usage\":{{\"input_tokens\":20,\"output_tokens\":4,\"total_tokens\":24}}}}}}\n\ndata: [DONE]\n\n"
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    sse.len(),
+                    sse
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path().join("repo");
+        fs::create_dir_all(&cwd).unwrap();
+        let mut ep = sample_endpoint();
+        ep.base_url = format!("http://{addr}/v1");
+
+        let dir = create_session_for_mode_in(
+            SessionMode::Prong,
+            tmp.path(),
+            &cwd,
+            &ep,
+            false,
+            Some("parent-wake-resume-test"),
+        )
+        .unwrap();
+        let mut parent =
+            FreehandAgent::open_with_mode(dir.clone(), ep, SessionMode::Prong).unwrap();
+        parent
+            .attach_default_prong_toolkit_for_test(true)
+            .await
+            .unwrap();
+
+        // 1. Spawn background subagent A and wait for it to COMPLETE.
+        let spawn_out = parent
+            .exec_prong_tool_for_test(
+                "call-spawn-a",
+                "task",
+                r#"{"description":"worker A","prompt":"INITIAL_TASK_11","run_in_background":true}"#,
+                &CancellationToken::new(),
+            )
+            .await;
+        let subagent_a = spawn_out
+            .lines()
+            .find_map(|l| l.strip_prefix("subagent_id:"))
+            .expect("subagent_id in spawn output")
+            .trim()
+            .to_string();
+
+        let wait_a1 = parent
+            .exec_prong_tool_for_test(
+                "call-wait-a1",
+                "get_task_output",
+                &json!({"task_ids": [&subagent_a], "timeout_ms": 10000}).to_string(),
+                &CancellationToken::new(),
+            )
+            .await;
+        assert!(
+            wait_a1.contains("INITIAL_DONE_11"),
+            "subagent A must complete first turn: {wait_a1}"
+        );
+        assert!(
+            dir.join("subagents")
+                .join(&subagent_a)
+                .join("transcript.json")
+                .is_file(),
+            "completed subagent session must persist under <parent_session_dir>/subagents/<id>/"
+        );
+
+        // 2. Send follow-up message to COMPLETED subagent A via `send_subagent_message` -> wakes in place!
+        let wake_out = parent
+            .exec_prong_tool_for_test(
+                "call-wake-a",
+                "send_subagent_message",
+                &json!({"subagent_id": &subagent_a, "text": "WAKE_FOLLOWUP_99"}).to_string(),
+                &CancellationToken::new(),
+            )
+            .await;
+        assert!(
+            wake_out.contains("Message accepted"),
+            "send_subagent_message must wake completed subagent A in place, got: {wake_out}"
+        );
+
+        let wait_a2 = parent
+            .exec_prong_tool_for_test(
+                "call-wait-a2",
+                "get_task_output",
+                &json!({"task_ids": [&subagent_a], "timeout_ms": 10000}).to_string(),
+                &CancellationToken::new(),
+            )
+            .await;
+        assert!(
+            wait_a2.contains("WOKEN_ACK_99"),
+            "woken subagent A must finish follow-up turn: {wait_a2}"
+        );
+
+        // 3. Resume completed subagent A into a new subagent B via `task(resume_from=...)`.
+        let spawn_b = parent
+            .exec_prong_tool_for_test(
+                "call-spawn-b",
+                "task",
+                &json!({
+                    "description": "worker B resumed from A",
+                    "prompt": "RESUME_FOLLOWUP_77",
+                    "resume_from": &subagent_a,
+                    "run_in_background": true
+                })
+                .to_string(),
+                &CancellationToken::new(),
+            )
+            .await;
+        let subagent_b = spawn_b
+            .lines()
+            .find_map(|l| l.strip_prefix("subagent_id:"))
+            .expect("subagent_id for resumed worker B")
+            .trim()
+            .to_string();
+        let wait_b = parent
+            .exec_prong_tool_for_test(
+                "call-wait-b",
+                "get_task_output",
+                &json!({"task_ids": [&subagent_b], "timeout_ms": 10000}).to_string(),
+                &CancellationToken::new(),
+            )
+            .await;
+        assert!(
+            wait_b.contains("RESUMED_ACK_77"),
+            "resumed subagent B must complete cleanly: {wait_b}"
+        );
+
+        let _ = srv.await;
+        let bodies = seen_bodies.lock().unwrap().clone();
+        assert_eq!(bodies.len(), 3);
+        assert!(
+            bodies[1].contains("INITIAL_TASK_11")
+                && bodies[1].contains("INITIAL_DONE_11")
+                && bodies[1].contains("WAKE_FOLLOWUP_99"),
+            "woken subagent A must carry prior conversation + wake message"
+        );
+        assert!(
+            bodies[2].contains("INITIAL_TASK_11")
+                && bodies[2].contains("WAKE_FOLLOWUP_99")
+                && bodies[2].contains("WOKEN_ACK_99")
+                && bodies[2].contains("RESUME_FOLLOWUP_77"),
+            "task(resume_from=A) subagent B must inherit A's full persisted transcript"
+        );
+    });
+}
