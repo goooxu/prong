@@ -130,6 +130,9 @@ pub struct HookAsk {
 }
 
 pub const HOOK_ASK_META_KEY: &str = "hookAsk";
+/// ACP `RequestPermissionRequest._meta` key carrying the Auto-review classifier's human-readable
+/// reason for requesting user confirmation.
+pub const CLASSIFIER_REASON_META_KEY: &str = "classifierReason";
 
 const HOOK_ASK_SEPARATOR: &str = " — ";
 

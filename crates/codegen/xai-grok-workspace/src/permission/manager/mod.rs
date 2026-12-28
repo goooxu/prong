@@ -729,6 +729,7 @@ pub fn spawn_permission_manager_with_pin(
                         policy_forced_prompt || shell_forced_prompt || hook_forced_prompt;
                     let mut auto_forced_prompt = false;
                     let mut auto_prompt_reason: Option<&'static str> = None;
+                    let mut auto_classifier_reason: Option<String> = None;
 
                     if let Some(Decision::Reject(reason)) = policy_decision {
                         tracing::info!(
@@ -977,6 +978,10 @@ pub fn spawn_permission_manager_with_pin(
                                         );
                                         auto_forced_prompt = true;
                                         auto_prompt_reason = Some(reasons::AUTO_CLASSIFIER_DENY);
+                                        auto_classifier_reason = outcome
+                                            .as_ref()
+                                            .and_then(|o| o.reason())
+                                            .map(str::to_owned);
                                     }
                                     ClassifierVerdict::Block
                                         if auto_consecutive_denials
@@ -1030,6 +1035,10 @@ pub fn spawn_permission_manager_with_pin(
                                         );
                                         auto_forced_prompt = true;
                                         auto_prompt_reason = Some(reasons::AUTO_DENIAL_LIMIT);
+                                        auto_classifier_reason = outcome
+                                            .as_ref()
+                                            .and_then(|o| o.reason())
+                                            .map(str::to_owned);
                                     }
                                     ClassifierVerdict::Unavailable if is_timeout => {
                                         tracing::info!(
@@ -1038,6 +1047,8 @@ pub fn spawn_permission_manager_with_pin(
                                         );
                                         auto_forced_prompt = true;
                                         auto_prompt_reason = Some(reasons::AUTO_CLASSIFIER_TIMEOUT);
+                                        auto_classifier_reason =
+                                            Some("Auto-review classifier timed out".to_owned());
                                     }
                                     ClassifierVerdict::Unavailable => {
                                         tracing::info!(
@@ -1047,6 +1058,8 @@ pub fn spawn_permission_manager_with_pin(
                                         auto_forced_prompt = true;
                                         auto_prompt_reason =
                                             Some(reasons::AUTO_CLASSIFIER_UNAVAILABLE);
+                                        auto_classifier_reason =
+                                            Some("Auto-review classifier unavailable".to_owned());
                                     }
                                 }
                             }
@@ -1337,7 +1350,7 @@ pub fn spawn_permission_manager_with_pin(
                         }
                     }
                     let prompt_outcome = tokio::select! {
-                        outcome = prompter.request(&access, &tool_call_update, protected_edit, hook_ask.as_ref()) => outcome,
+                        outcome = prompter.request(&access, &tool_call_update, protected_edit, hook_ask.as_ref(), auto_classifier_reason.as_deref()) => outcome,
                         _ = respond_to.closed() => PromptOutcome::Cancelled,
                     };
                     // A subagent message or a plain tool has no grant store: every "always" answer holds for this call only.
