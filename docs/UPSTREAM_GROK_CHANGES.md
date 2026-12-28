@@ -9,7 +9,7 @@ This document tracks every structural, behavioral, and file-level divergence bet
 - **Upstream repository:** `https://github.com/xai-org/grok-build` (`origin`)
 - **Base commit:** `2bdd1d6a6369` (`Synced from monorepo`)
 - **Prong branch snapshot:** `main` (`v0.1.9`, PRs #1–#72 merged)
-- **Overall delta (`origin/main..main`):** ~1,870 files changed, ~-652k net lines (+25.6k / -678k); workspace members reduced from 107 → 82 (25 removed); `xai-grok-pager-bin` dependency graph trimmed of all `xai-computer-hub-*`, `xai-grok-egress-proxy`, and remote workspace client crates (zero `protoc`, zero C Git/SQLite/GUI/OTEL libraries).
+- **Overall delta (`origin/main..main`):** ~1,870 files changed, ~-651k net lines (+27.1k / -678.1k); workspace members reduced from 107 → 82 (25 removed); `xai-grok-pager-bin` dependency graph trimmed of all `xai-computer-hub-*`, `xai-grok-egress-proxy`, and remote workspace client crates (zero `protoc`, zero C Git/SQLite/GUI/OTEL libraries).
 
 ---
 
@@ -114,12 +114,15 @@ When merging upstream commits, always preserve these Prong invariants:
 - **Clearable user-named dev-host SSH & host-scoped `--allow` SSH rules** (PR #66):
   - `crates/codegen/xai-grok-workspace/templates/auto_mode_classifier_system_prompt.md`: Moves ordinary dev/build/container/GPU SSH commands to a host explicitly named in the user's live request (or previously approved for that host) from `Hard-wait` to `Clearable`; unnamed hosts and remote hard-wait actions (secret exfiltration, irreversible deletion, production mutation) remain `Hard-wait`.
   - `crates/codegen/xai-grok-permission-rules/src/policy.rs`: Added OpenSSH option parsing + `ssh_rule_is_host_scoped()` / `ssh_rule_authorizes_destination()`, allowing explicit host-pinned `--allow 'Bash(ssh *<host>*)'` rules to bypass the classifier only when the real SSH destination matches (rejecting broad `ssh*`/`ssh -o BatchMode=yes *`, remote-command substring smuggling, and local-exec options like `ProxyCommand`).
+- **Classifier user-turn/summary caps for default `prong` (`--grok` untouched)** (PR #72):
+  - `crates/codegen/xai-grok-workspace/src/permission/{auto_mode/mod.rs,mod.rs}`: Exported `CLASSIFIER_USER_TURN_MAX_LEN = 2_400` and `CLASSIFIER_SUMMARY_TURN_MAX_LEN = 4_000` alongside `CLASSIFIER_TURN_MAX_LEN = 400` for default `prong`'s `freehand/prong_tools.rs` (preserving CJK prompts and post-compaction `messages.json` user authorizations); `--grok`'s `laziness_classifier.rs` remains 100% aligned with upstream `grok-build`.
 
 ### 4.3 Single Inference Protocol (OpenAI Responses API), Aligned Retry & Multi-Model Discovery
 - **Physically deleted all `ChatCompletions` & Anthropic `Messages` API dead code** (PR #64, -2,657 LOC): Deleted `xai-grok-sampling-types/src/messages.rs`, `conversation/{messages,chat_completions}.rs`, `xai-grok-sampler/src/stream/{chat_completions,messages}.rs`, `xai-grok-shell/src/bin/chat-history-downgrade.rs`, dead `client.rs` methods, `MessagesRequestWrapper`, and `ChatCompletion*` wire types; collapsed `ApiBackend` to sole `#[default] #[serde(alias = "chat_completions", alias = "messages")] Responses` (retained `impl From<ChatRequestMessage> for ConversationItem` in `conversation.rs` to keep reading legacy v0 `~/.grok/sessions/*.jsonl`).
 - **Aligned HTTP/SSE automatic retry across all 3 modes** (PR #63):
   - `crates/common/xai-circuit-breaker/src/retry_policy.rs`: Added `408 Request Timeout` alongside `429` and `500..600` (minus `525`/`526`) in `RetryPolicy::edge_client()`.
   - `crates/codegen/xai-grok-sampler/src/{retry.rs,client.rs,actor/request_task.rs}`: Raised `RATE_LIMIT_RETRY_THRESHOLD` from `2` to `51` (default **50 retries** for HTTP `429`, no longer clamped by `DEFAULT_MAX_RETRIES = 15`), and added shared `extract_retry_after_from_body()` fallback when gateways omit the `Retry-After` HTTP header (e.g. `Retry after 34 s`, capped at `MAX_RETRY_AFTER_SECS = 120`).
+  - `crates/common/xai-grok-compaction/src/code_compaction/failure.rs`: Added `"exceeds the context window"` matching in `is_context_length_error()` (PR #70) so OpenAI Responses API context-overflow rejections never waste retries and trigger `--grok` overflow recovery accurately.
 - **All `XAI_API_KEY` code physically deleted**: Authentication uses only per-model `env_key`, dynamic `[auth_provider.<name>]`, or keyless custom `base_url`.
 - **Keyless `GET /v1/models` auto-discovery**: `[endpoints] models_base_url` discovers available models with optional per-model overrides (`context_window`, `context_windows`, `reasoning_efforts`), also documented in `prong --setup`.
 - **Runtime `/context-window` switching**: Supported across all 3 modes (`prong`, `--grok`, `--freehand`) with `-r` resume restoration.
@@ -182,7 +185,7 @@ Default `prong` and `--freehand` live almost entirely in self-contained `crates/
 2. **Safe-to-cherry-pick subsystems** (minimal divergence from upstream):
    - `crates/codegen/xai-grok-hooks/` (preserve `.prong` path and no Claude/Cursor discovery)
    - `crates/codegen/xai-grok-permission-rules/` (preserve `.prong`, no Claude/Cursor policy, zero `git2`, `script_cwd_change()`, and `ssh_rule_authorizes_destination()`)
-   - `crates/common/xai-grok-compaction/`
+   - `crates/common/xai-grok-compaction/` (preserve `"exceeds the context window"` in `code_compaction/failure.rs`)
    - `crates/codegen/xai-grok-subagent-resolution/`
    - `crates/codegen/xai-grok-tools/src/implementations/` (local file/grep/bash/todo/monitor tools)
    - `crates/codegen/xai-grok-pager-minimal/` & `crates/codegen/xai-grok-pager-render/` (preserve no-clear 3-mode welcome, bright `✦ <mode> · /help` idle badge, `/recap` live-tail dedup, `-r` picker `d` delete footer)
