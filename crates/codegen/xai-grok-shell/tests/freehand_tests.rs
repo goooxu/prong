@@ -2322,3 +2322,80 @@ fn prong_send_subagent_message_delivers_live_to_running_background_subagent() {
         );
     });
 }
+
+#[tokio::test]
+async fn sse_response_failed_extracts_concise_error_and_resets_meta_status_to_idle() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio_util::sync::CancellationToken;
+    use xai_grok_shell::freehand::runtime::FreehandAgent;
+    use xai_grok_shell::freehand::store::read_meta;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let srv = tokio::spawn(async move {
+        if let Ok((mut sock, _)) = listener.accept().await {
+            let mut req_buf = vec![0u8; 8192];
+            let _ = sock.read(&mut req_buf).await;
+            let huge_instructions = "X".repeat(20_000);
+            let ev = json!({
+                "type": "response.failed",
+                "response": {
+                    "id": "resp_fail_1",
+                    "status": "failed",
+                    "error": {
+                        "code": "invalid_prompt",
+                        "message": "Your input exceeds the context window of this model."
+                    },
+                    "instructions": huge_instructions,
+                    "tools": [{"type": "function", "name": "secret_schema_bloat"}]
+                }
+            });
+            let sse = format!("data: {}\n\n", ev);
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                sse.len(),
+                sse
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.shutdown().await;
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path().join("repo");
+    fs::create_dir_all(&cwd).unwrap();
+    let mut ep = sample_endpoint();
+    ep.base_url = format!("http://{addr}/v1");
+    let dir = create_session_in(tmp.path(), &cwd, &ep, true, Some("sse-fail-clean")).unwrap();
+    let mut agent = FreehandAgent::open(dir.clone(), ep).unwrap();
+
+    let err = agent
+        .run_user_turn("hello", None, CancellationToken::new(), |_| {})
+        .await
+        .unwrap_err();
+    let _ = srv.await;
+
+    let msg = err.to_string();
+    assert!(msg.contains("invalid_prompt"), "must include error code: {msg}");
+    assert!(
+        msg.contains("exceeds the context window"),
+        "must include error message: {msg}"
+    );
+    assert!(
+        msg.contains("/compact"),
+        "context-length error should suggest /compact: {msg}"
+    );
+    assert!(
+        !msg.contains("secret_schema_bloat") && msg.len() < 512,
+        "must NOT dump echoed tools/instructions JSON ({} bytes): {msg}",
+        msg.len()
+    );
+
+    let meta = read_meta(&dir);
+    assert_eq!(
+        meta.status, "idle",
+        "meta.status must reset to idle even when the turn fails"
+    );
+}

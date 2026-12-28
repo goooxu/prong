@@ -13,6 +13,7 @@ pub fn is_context_length_error(message: &str) -> bool {
         || m.contains("prompt is too long")
         || m.contains("maximum prompt length")
         || m.contains("maximum context length")
+        || m.contains("exceeds the context window")
         // Provider request-body byte caps.
         || m.contains("maximum allowed number of bytes")
         || (m.contains("current message") && m.contains("exceeds budget"))

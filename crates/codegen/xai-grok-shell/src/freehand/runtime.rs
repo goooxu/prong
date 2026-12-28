@@ -700,11 +700,12 @@ impl FreehandAgent {
         self.save_transcript(false)?;
         self.save_meta()?;
 
-        let mut final_reply = String::new();
-        let mut hit_max_rounds = false;
-        let mut round: usize = 0;
+        let loop_res: Result<(String, bool)> = async {
+            let mut final_reply = String::new();
+            let mut hit_max_rounds = false;
+            let mut round: usize = 0;
 
-        loop {
+            loop {
             if let Some(limit) = max_rounds
                 && round >= limit
             {
@@ -1055,14 +1056,19 @@ impl FreehandAgent {
             self.save_transcript(false)?;
             self.save_meta()?;
             round += 1;
+            }
+            Ok((final_reply, hit_max_rounds))
         }
+        .await;
 
         if let Some(ref commit) = start_commit {
             let _ = self.snapshots.finish(commit);
         }
         self.meta.status = "idle".to_string();
-        self.save_transcript(!self.edited_pending)?;
-        self.save_meta()?;
+        let _ = self.save_transcript(!self.edited_pending);
+        let _ = self.save_meta();
+
+        let (final_reply, hit_max_rounds) = loop_res?;
 
         Ok(TurnOutcome {
             session_id: self.session_id.clone(),
@@ -1478,9 +1484,21 @@ impl FreehandAgent {
             let text = resp.text().await.unwrap_or_default();
             let retry_after_secs = header_retry_after
                 .or_else(|| xai_grok_sampler::extract_retry_after_from_body(&text));
+            let clean_msg =
+                xai_grok_sampling_types::user_facing_api_error_message(status, text.as_bytes());
+            let mut body = if clean_msg.trim().is_empty() {
+                text
+            } else {
+                clean_msg
+            };
+            if xai_grok_sampling_types::is_context_length_error(&body)
+                && !body.contains("/compact")
+            {
+                body.push_str(" Run /compact to free context.");
+            }
             return Err(ApiCallError::Http {
                 status: status.as_u16(),
-                body: text,
+                body,
                 retry_after_secs,
                 should_retry,
             });
@@ -1814,41 +1832,62 @@ fn process_sse_line(
             }
         }
         "response.failed" | "error" => {
-            let body = ev.to_string();
             let err_obj = ev
                 .get("error")
                 .or_else(|| ev.get("response").and_then(|r| r.get("error")));
-            let err_code = err_obj
+            let raw_code = err_obj
                 .and_then(|e| e.get("code").or_else(|| e.get("type")))
                 .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            let err_msg = err_obj
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let raw_msg = err_obj
                 .and_then(|e| e.get("message"))
                 .and_then(Value::as_str)
-                .unwrap_or(&body);
-            let msg_lower = err_msg.to_ascii_lowercase();
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
+            // Format a concise single-line message matching `--grok` (`code: message`), never
+            // dumping the full echoed `response.tools` / `response.instructions` JSON (~20 KB).
+            let mut concise = match (raw_code, raw_msg) {
+                (Some(code), Some(msg)) => format!("{code}: {msg}"),
+                (None, Some(msg)) => msg.to_string(),
+                (Some(code), None) => code.to_string(),
+                (None, None) => {
+                    let raw = ev.to_string();
+                    match raw.char_indices().nth(512) {
+                        Some((idx, _)) => format!("{}…", &raw[..idx]),
+                        None => raw,
+                    }
+                }
+            };
+            let err_code = raw_code.unwrap_or("").to_ascii_lowercase();
+            let msg_lower = concise.to_ascii_lowercase();
             if err_code.contains("rate_limit") || msg_lower.contains("rate limit") {
                 return Err(ApiCallError::Http {
                     status: 429,
-                    retry_after_secs: xai_grok_sampler::extract_retry_after_from_body(err_msg),
+                    retry_after_secs: xai_grok_sampler::extract_retry_after_from_body(&concise),
                     should_retry: None,
-                    body,
+                    body: concise,
                 });
             }
+            let is_context_overflow = xai_grok_sampling_types::is_context_length_error(&concise);
+            if is_context_overflow && !concise.contains("/compact") {
+                concise.push_str(" Run /compact to free context.");
+            }
             if err_code.contains("invalid_request")
+                || err_code.contains("invalid_prompt")
                 || err_code.contains("bad_request")
-                || xai_grok_sampling_types::is_context_length_error(err_msg)
+                || is_context_overflow
             {
                 return Err(ApiCallError::Http {
                     status: 400,
                     retry_after_secs: None,
                     should_retry: None,
-                    body,
+                    body: concise,
                 });
             }
             return Err(ApiCallError::Stream {
-                message: body,
+                message: concise,
                 partial_output: !streamed_text.is_empty() || !streamed_reasoning.is_empty(),
             });
         }
