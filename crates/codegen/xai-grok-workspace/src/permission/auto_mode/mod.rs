@@ -1161,6 +1161,12 @@ pub fn mcp_access_detail(name: &str, input: &serde_json::Value) -> String {
 }
 
 pub const CLASSIFIER_TURN_MAX_LEN: usize = 400;
+/// Byte cap for human-authored user prompts sent to the auto-mode classifier.
+/// Kept larger than `CLASSIFIER_TURN_MAX_LEN` so multi-sentence CJK/Unicode requests
+/// (3 bytes/char) do not lose hostnames, IPs, or authorization constraints mid-prompt.
+pub const CLASSIFIER_USER_TURN_MAX_LEN: usize = 2_400;
+/// Byte cap for compacted conversation summary bodies retained for the classifier.
+pub const CLASSIFIER_SUMMARY_TURN_MAX_LEN: usize = 4_000;
 
 pub fn permission_decision_args(access: &AccessKind, access_detail: Option<&str>) -> String {
     let raw = match access {
