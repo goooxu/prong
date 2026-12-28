@@ -2480,113 +2480,188 @@ pub async fn call_responses_classifier_query(
     let mut use_schema = hints.json_schema_supported;
     let mut use_effort = hints.reasoning_effort_supported && reasoning_effort.is_some();
     let mut use_stream = hints.streaming_supported;
+    let mut refreshed_auth = false;
 
-    let mut resp = send_once(use_schema, use_effort, use_stream, active_bearer.as_deref())
-        .send()
-        .await?;
-    if resp.status().as_u16() == 401 && endpoint.auth_provider.is_some() {
-        let rejected = active_bearer.as_deref().unwrap_or("");
-        if let Some(fresh) = endpoint.recover_rejected_bearer(rejected).await {
-            active_bearer = Some(fresh);
-            resp = send_once(use_schema, use_effort, use_stream, active_bearer.as_deref())
+    let max_retries = xai_grok_sampler::resolve_max_retries(endpoint.max_retries);
+    let rate_limit_threshold = endpoint
+        .rate_limit_retry_threshold
+        .unwrap_or(xai_grok_sampler::RATE_LIMIT_RETRY_THRESHOLD);
+    let mut rate_limit_retries: u32 = 0;
+    let mut transient_retries: u32 = 0;
+
+    loop {
+        let attempt_res: std::result::Result<String, ApiCallError> = async {
+            let resp = send_once(use_schema, use_effort, use_stream, active_bearer.as_deref())
                 .send()
-                .await?;
+                .await
+                .map_err(|e| ApiCallError::retryable_transport(e.into(), false))?;
+
+            let status = resp.status();
+            let status_u16 = status.as_u16();
+            if !status.is_success() {
+                let header_retry_after = extract_retry_after_header(resp.headers());
+                let should_retry = extract_should_retry_header(resp.headers());
+                let text = resp.text().await.unwrap_or_default();
+                let retry_after_secs = header_retry_after
+                    .or_else(|| xai_grok_sampler::extract_retry_after_from_body(&text));
+                return Err(ApiCallError::Http {
+                    status: status_u16,
+                    body: text,
+                    retry_after_secs,
+                    should_retry,
+                });
+            }
+
+            let content_type = resp
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+
+            if use_stream && content_type.contains("text/event-stream") {
+                let stream_start_ms = Utc::now().timestamp_millis();
+                let mut byte_stream = resp.bytes_stream();
+                let mut buf: Vec<u8> = Vec::new();
+                let mut streamed_text = String::new();
+                let mut streamed_reasoning = String::new();
+                let mut fallback_items: Vec<Value> = Vec::new();
+                let mut completed_response: Option<Value> = None;
+                let mut noop = |_ev: FreehandEvent| {};
+                while let Some(chunk) = byte_stream.next().await {
+                    let bytes = chunk.map_err(|e| {
+                        ApiCallError::retryable_transport(
+                            anyhow::anyhow!("classifier SSE read failed: {e}"),
+                            !streamed_text.is_empty(),
+                        )
+                    })?;
+                    buf.extend_from_slice(&bytes);
+                    while let Some(idx) = buf.iter().position(|&b| b == b'\n') {
+                        let line_bytes: Vec<u8> = buf.drain(..=idx).collect();
+                        process_sse_line(
+                            &line_bytes,
+                            stream_start_ms,
+                            &mut streamed_text,
+                            &mut streamed_reasoning,
+                            &mut fallback_items,
+                            &mut completed_response,
+                            &mut noop,
+                        )?;
+                    }
+                }
+                if !buf.is_empty() {
+                    process_sse_line(
+                        &buf,
+                        stream_start_ms,
+                        &mut streamed_text,
+                        &mut streamed_reasoning,
+                        &mut fallback_items,
+                        &mut completed_response,
+                        &mut noop,
+                    )?;
+                }
+                if let Some(final_obj) = completed_response {
+                    let parsed = parse_responses_object(&final_obj);
+                    if !parsed.assistant_text.is_empty() {
+                        return Ok(parsed.assistant_text);
+                    }
+                }
+                if streamed_text.trim().is_empty() {
+                    return Err(ApiCallError::Stream {
+                        message: "empty SSE stream from classifier Responses API".to_string(),
+                        partial_output: false,
+                    });
+                }
+                return Ok(streamed_text);
+            }
+
+            let text = resp
+                .text()
+                .await
+                .map_err(|e| ApiCallError::retryable_transport(e.into(), false))?;
+            let val: Value = serde_json::from_str(&text)
+                .with_context(|| "classifier returned invalid JSON from Responses API")
+                .map_err(ApiCallError::non_retryable_transport)?;
+            Ok(parse_responses_object(&val).assistant_text)
         }
-    }
-    if matches!(resp.status().as_u16(), 400 | 422) && use_schema {
-        // Backend may reject `text.format` json_schema; retry without it
-        use_schema = false;
-        resp = send_once(use_schema, use_effort, use_stream, active_bearer.as_deref())
-            .send()
-            .await?;
-    }
-    if matches!(resp.status().as_u16(), 400 | 422) && use_effort {
-        // Non-reasoning model may reject `reasoning.effort`; retry without it
-        use_effort = false;
-        resp = send_once(use_schema, use_effort, use_stream, active_bearer.as_deref())
-            .send()
-            .await?;
-    }
-    if matches!(resp.status().as_u16(), 400 | 422) && use_stream {
-        // Backend may reject SSE streaming; fall back to non-streaming
-        use_stream = false;
-        resp = send_once(use_schema, use_effort, use_stream, active_bearer.as_deref())
-            .send()
-            .await?;
-    }
+        .await;
 
-    let status = resp.status();
-    if !status.is_success() {
-        let text = resp.text().await.unwrap_or_default();
-        bail!("classifier Responses API HTTP {}: {}", status.as_u16(), text);
-    }
-
-    // Only commit fallback hints after a 2xx response so a transient 400 error never poisons
-    // streaming/json_schema support for the rest of the session.
-    hints.json_schema_supported = use_schema;
-    if reasoning_effort.is_some() {
-        hints.reasoning_effort_supported = use_effort;
-    }
-    hints.streaming_supported = use_stream;
-
-    let content_type = resp
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-
-    if use_stream && content_type.contains("text/event-stream") {
-        let stream_start_ms = Utc::now().timestamp_millis();
-        let mut byte_stream = resp.bytes_stream();
-        let mut buf: Vec<u8> = Vec::new();
-        let mut streamed_text = String::new();
-        let mut streamed_reasoning = String::new();
-        let mut fallback_items: Vec<Value> = Vec::new();
-        let mut completed_response: Option<Value> = None;
-        let mut noop = |_ev: FreehandEvent| {};
-        while let Some(chunk) = byte_stream.next().await {
-            let bytes = chunk.map_err(|e| anyhow::anyhow!("classifier SSE read failed: {e}"))?;
-            buf.extend_from_slice(&bytes);
-            while let Some(idx) = buf.iter().position(|&b| b == b'\n') {
-                let line_bytes: Vec<u8> = buf.drain(..=idx).collect();
-                process_sse_line(
-                    &line_bytes,
-                    stream_start_ms,
-                    &mut streamed_text,
-                    &mut streamed_reasoning,
-                    &mut fallback_items,
-                    &mut completed_response,
-                    &mut noop,
-                )
-                .map_err(ApiCallError::into_anyhow)?;
+        match attempt_res {
+            Ok(text) => {
+                // Only commit fallback hints after a 2xx response so a transient 400 error never
+                // poisons streaming/json_schema support for the rest of the session.
+                hints.json_schema_supported = use_schema;
+                if reasoning_effort.is_some() {
+                    hints.reasoning_effort_supported = use_effort;
+                }
+                hints.streaming_supported = use_stream;
+                return Ok(text);
+            }
+            Err(err)
+                if err.is_unauthorized() && endpoint.auth_provider.is_some() && !refreshed_auth =>
+            {
+                refreshed_auth = true;
+                let rejected = active_bearer.as_deref().unwrap_or("");
+                if let Some(fresh) = endpoint.recover_rejected_bearer(rejected).await {
+                    active_bearer = Some(fresh);
+                    continue;
+                }
+                return Err(err.into_anyhow());
+            }
+            Err(ApiCallError::Http {
+                status: 400 | 422, ..
+            }) if use_schema => {
+                // Backend may reject `text.format` json_schema; retry without it.
+                use_schema = false;
+                continue;
+            }
+            Err(ApiCallError::Http {
+                status: 400 | 422, ..
+            }) if use_effort => {
+                // Non-reasoning model may reject `reasoning.effort`; retry without it.
+                use_effort = false;
+                continue;
+            }
+            Err(ApiCallError::Http {
+                status: 400 | 422, ..
+            }) if use_stream => {
+                // Backend may reject SSE streaming; fall back to non-streaming.
+                use_stream = false;
+                continue;
+            }
+            Err(err) => {
+                let Some((is_rate_limited, is_transport_err, retry_after_secs, _summary)) =
+                    err.retry_class()
+                else {
+                    return Err(err.into_anyhow());
+                };
+                let delay = if is_rate_limited {
+                    let next = rate_limit_retries + 1;
+                    if next >= rate_limit_threshold {
+                        return Err(err.into_anyhow());
+                    }
+                    rate_limit_retries = next;
+                    retry_after_secs
+                        .map(Duration::from_secs)
+                        .unwrap_or_else(|| xai_grok_sampler::retry_backoff_with_jitter(next))
+                } else {
+                    let next = transient_retries + 1;
+                    if next >= max_retries {
+                        return Err(err.into_anyhow());
+                    }
+                    transient_retries = next;
+                    if next == 1 && is_transport_err {
+                        xai_grok_sampler::jitter_backoff(
+                            xai_grok_sampler::TRANSPORT_REBUILD_BACKOFF,
+                        )
+                    } else {
+                        xai_grok_sampler::retry_after_or_backoff(next, retry_after_secs)
+                    }
+                };
+                tokio::time::sleep(delay).await;
             }
         }
-        if !buf.is_empty() {
-            process_sse_line(
-                &buf,
-                stream_start_ms,
-                &mut streamed_text,
-                &mut streamed_reasoning,
-                &mut fallback_items,
-                &mut completed_response,
-                &mut noop,
-            )
-            .map_err(ApiCallError::into_anyhow)?;
-        }
-        if let Some(final_obj) = completed_response {
-            let parsed = parse_responses_object(&final_obj);
-            if !parsed.assistant_text.is_empty() {
-                return Ok(parsed.assistant_text);
-            }
-        }
-        return Ok(streamed_text);
     }
-
-    let text = resp.text().await.unwrap_or_default();
-    let val: Value = serde_json::from_str(&text)
-        .with_context(|| "classifier returned invalid JSON from Responses API")?;
-    Ok(parse_responses_object(&val).assistant_text)
 }
 
 /// Non-streaming, tool-free OpenAI Responses API side-query (used by `/recap` in default Prong mode).
