@@ -52,7 +52,8 @@ pub(crate) use wire_enum;
 
 pub use auto_mode::{
     AUTO_MODE_CLASSIFIER_SYSTEM_PROMPT, AutoFastPath, BashSecurityAssessment,
-    CLASSIFIER_TURN_MAX_LEN, ClassifierContext, ClassifierFailure, ClassifierMessage,
+    CLASSIFIER_SUMMARY_TURN_MAX_LEN, CLASSIFIER_TURN_MAX_LEN, CLASSIFIER_USER_TURN_MAX_LEN,
+    ClassifierContext, ClassifierFailure, ClassifierMessage,
     ClassifierMessageRole, ClassifierOutcome, ClassifierPromptType, ClassifierSecurityFinding,
     ClassifierSource, ClassifierSourceKind, ClassifierTurn, ClassifierVerdict, ClassifyTextChannel,
     ClassifyTextFn, FixedClassifier, HeuristicPermissionClassifier, LlmPermissionClassifier,

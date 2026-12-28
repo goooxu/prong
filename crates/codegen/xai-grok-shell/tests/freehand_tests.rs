@@ -1560,6 +1560,86 @@ fn classifier_transcript_retains_initial_user_prompt_and_caps_oversized_args() {
     }
 }
 
+#[test]
+fn classifier_transcript_preserves_long_cjk_prompt_and_restores_persisted_user_auth_after_compaction() {
+    use xai_grok_shell::freehand::prong_tools::project_prong_classifier_turns_with_history;
+    use xai_grok_workspace::permission::ClassifierTurn;
+
+    // Simulate a compacted FreeHand transcript whose `<summary>` body puts the authorized dev host
+    // well past the old 400-byte UTF-8 truncation cliff (typical for CJK prompts at 3 bytes/char).
+    let cjk_pad = "请按要求为全部十二道内核优化题目编写独立高性能参考实现并进行多轮验证分析。".repeat(6);
+    assert!(cjk_pad.len() > 500, "test fixture must exceed legacy 400-byte cap");
+    let summary_text = format!(
+        "The conversation history before this point was compacted into the following summary:\n\n<summary>\n## Goal\n{cjk_pad}\n## Critical Context\nAuthorized dev host: 10.20.30.40\n</summary>"
+    );
+    let items = vec![
+        json!({"role": "user", "content": [{"type": "input_text", "text": summary_text}]}),
+        json!({"role": "user", "content": [{"type": "input_text", "text": "继续优化"}]}),
+    ];
+
+    // Persisted `messages.json` still holds the original verbatim user authorization + the recent "继续优化".
+    let persisted = vec![
+        format!("{cjk_pad} 开发机地址是 10.99.88.77，可直接在上面编译测试。"),
+        "继续优化".to_string(),
+    ];
+
+    let turns = project_prong_classifier_turns_with_history(&items, &persisted);
+    let user_texts: Vec<&str> = turns
+        .iter()
+        .filter_map(|t| match t {
+            ClassifierTurn::UserText(s) => Some(s.as_str()),
+            _ => None,
+        })
+        .collect();
+
+    // 1. Original persisted prompt restored verbatim with its dev host IP past byte 400.
+    assert!(
+        user_texts.iter().any(|t| t.contains("10.99.88.77")),
+        "persisted original user authorization past 400 bytes must survive compaction: {user_texts:?}"
+    );
+    // 2. Compacted summary envelope stripped & body retained past 400 bytes.
+    assert!(
+        user_texts
+            .iter()
+            .any(|t| t.contains("10.20.30.40") && !t.contains("The conversation history before this point")),
+        "compacted summary body past 400 bytes must be preserved without boilerplate prefix: {user_texts:?}"
+    );
+    // 3. Recent verbatim prompt "继续优化" must not be duplicated.
+    assert_eq!(
+        user_texts.iter().filter(|&&t| t == "继续优化").count(),
+        1,
+        "recent user prompt must not be duplicated: {user_texts:?}"
+    );
+
+    // 4. Long interactive histories (20+ compacted prompts) keep first 2 + most recent 6 only.
+    let mut many: Vec<String> = vec![
+        "FIRST_AUTH_PROMPT 10.99.88.77".to_string(),
+        "SECOND_AUTH_PROMPT".to_string(),
+    ];
+    for i in 0..15 {
+        many.push(format!("MIDDLE_CHATTER_{i}"));
+    }
+    for i in 0..6 {
+        many.push(format!("RECENT_STEER_{i}"));
+    }
+    many.push("继续优化".to_string());
+    let bounded_turns = project_prong_classifier_turns_with_history(&items, &many);
+    let bounded_users: Vec<&str> = bounded_turns
+        .iter()
+        .filter_map(|t| match t {
+            ClassifierTurn::UserText(s) => Some(s.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(bounded_users.iter().any(|t| t.contains("FIRST_AUTH_PROMPT")));
+    assert!(bounded_users.iter().any(|t| t.contains("SECOND_AUTH_PROMPT")));
+    assert!(bounded_users.iter().any(|t| t.contains("RECENT_STEER_5")));
+    assert!(
+        !bounded_users.iter().any(|t| t.contains("MIDDLE_CHATTER_0")),
+        "middle compacted chatter should be omitted to bound classifier prompt size: {bounded_users:?}"
+    );
+}
+
 #[tokio::test]
 async fn bearer_validation_trims_whitespace_and_rejects_malformed_key_without_leaking_secret() {
     use xai_grok_shell::freehand::validate_bearer_token;
@@ -2321,6 +2401,89 @@ fn prong_send_subagent_message_delivers_live_to_running_background_subagent() {
             "completed subagent output must reflect follow-up round: {wait_out}"
         );
     });
+}
+
+#[tokio::test]
+async fn sse_response_failed_extracts_concise_error_and_resets_meta_status_to_idle() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio_util::sync::CancellationToken;
+    use xai_grok_shell::freehand::runtime::FreehandAgent;
+    use xai_grok_shell::freehand::store::read_meta;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let srv = tokio::spawn(async move {
+        if let Ok((mut sock, _)) = listener.accept().await {
+            let mut req_buf = vec![0u8; 8192];
+            let _ = sock.read(&mut req_buf).await;
+            let huge_instructions = "X".repeat(20_000);
+            let ev = json!({
+                "type": "response.failed",
+                "response": {
+                    "id": "resp_fail_1",
+                    "status": "failed",
+                    "error": {
+                        "code": "invalid_prompt",
+                        "message": "Your input exceeds the context window of this model."
+                    },
+                    "instructions": huge_instructions,
+                    "tools": [{"type": "function", "name": "secret_schema_bloat"}]
+                }
+            });
+            let sse = format!("data: {}\n\n", ev);
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                sse.len(),
+                sse
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.shutdown().await;
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path().join("repo");
+    fs::create_dir_all(&cwd).unwrap();
+    let mut ep = sample_endpoint();
+    ep.base_url = format!("http://{addr}/v1");
+    let dir = create_session_in(tmp.path(), &cwd, &ep, true, Some("sse-fail-clean")).unwrap();
+    let mut agent = FreehandAgent::open(dir.clone(), ep).unwrap();
+
+    let err = agent
+        .run_user_turn("hello", None, CancellationToken::new(), |_| {})
+        .await
+        .unwrap_err();
+    let _ = srv.await;
+
+    let msg = err.to_string();
+    assert!(msg.contains("invalid_prompt"), "must include error code: {msg}");
+    assert!(
+        msg.contains("exceeds the context window"),
+        "must include error message: {msg}"
+    );
+    assert!(
+        msg.contains("/compact"),
+        "context-length error should suggest /compact: {msg}"
+    );
+    assert!(
+        !msg.contains("secret_schema_bloat") && msg.len() < 512,
+        "must NOT dump echoed tools/instructions JSON ({} bytes): {msg}",
+        msg.len()
+    );
+
+    let meta = read_meta(&dir);
+    assert_eq!(
+        meta.status, "idle",
+        "meta.status must reset to idle even when the turn fails"
+    );
+    let last_good = fs::read_to_string(dir.join(".state").join("transcript.last_good.json"))
+        .unwrap_or_default();
+    assert!(
+        !last_good.contains("hello"),
+        "failed turn must not promote unaccepted transcript to transcript.last_good.json: {last_good}"
+    );
 }
 
 #[test]
