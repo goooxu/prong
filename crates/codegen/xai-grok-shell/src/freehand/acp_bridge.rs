@@ -1732,10 +1732,13 @@ async fn handle_ext_compact(
         .freehand_host
         .get_session(&sid)
         .ok_or_else(|| acp::Error::resource_not_found(Some("FreeHand session not found".into())))?;
-    let mut fh = handle.lock().await;
-    fh.compact_now(None)
-        .await
-        .map_err(|e| acp::Error::internal_error().data(e.to_string()))?;
+    let msg = {
+        let mut fh = handle.lock().await;
+        fh.compact_now(None)
+            .await
+            .map_err(|e| acp::Error::internal_error().data(e.to_string()))?
+    };
+    send_harness_note_ext(&agent.gateway, &sid, format!("[harness] {msg}"), false).await;
     crate::extensions::to_raw_response(&CompactConversationResponse {})
 }
 

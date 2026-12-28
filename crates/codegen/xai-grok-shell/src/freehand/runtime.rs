@@ -3,13 +3,15 @@
 //! - Model-editable `transcript.json` with SHA-256 change detection (between turns & mid-turn)
 //! - Automatic rollback to `.state/transcript.last_good.json` on invalid JSON or API HTTP 400 rejection
 //! - Per-turn context/token/elapsed meter (`[harness] turn N | context ...`)
-//! - No auto-compaction (opt-in manual `/compact` only)
+//! - FreeHand-aligned compaction: manual `/compact` + edge-of-window & overflow fallback
 //! - External `git` workspace snapshots before each user turn (`/rewind`)
 //! - OpenAI Responses API client with SSE streaming + automatic non-streaming fallback + keyless custom endpoints
 
 use crate::freehand::compaction::{
-    DEFAULT_KEEP_RECENT_TOKENS, assemble_compacted_items, build_compaction_user_prompt,
-    compaction_system_prompt, estimate_items_tokens, prepare_compaction,
+    DEFAULT_KEEP_RECENT_TOKENS, assemble_compacted_items, build_compaction_prompt,
+    chunk_items_for_budget, compaction_input_budget_tokens, compaction_system_prompt,
+    edge_compaction_threshold, estimate_items_tokens, estimate_str_tokens,
+    is_context_overflow_error, prepare_compaction,
 };
 use crate::freehand::prong_tools::{ChildMessageInbox, ProngToolkit};
 use crate::freehand::snapshots::{RewindSummary, WorkspaceSnapshots};
@@ -174,6 +176,14 @@ impl ApiCallError {
         matches!(self, Self::Http { status: 401, .. })
     }
 
+    fn is_context_overflow(&self) -> bool {
+        match self {
+            Self::Http { status, body, .. } => is_context_overflow_error(Some(*status), body),
+            Self::Stream { message, .. } => is_context_overflow_error(None, message),
+            Self::Transport { .. } => false,
+        }
+    }
+
     fn is_streaming_disabled(&self) -> bool {
         matches!(
             self,
@@ -186,6 +196,9 @@ impl ApiCallError {
     /// Classify retry eligibility using the same rules as `--grok` (`xai-grok-sampler::retry`).
     /// Returns `Some((is_rate_limited, is_transport_error, retry_after_secs, summary))` when retryable.
     fn retry_class(&self) -> Option<(bool, bool, Option<u64>, String)> {
+        if self.is_context_overflow() {
+            return None;
+        }
         match self {
             Self::Http {
                 status,
@@ -728,10 +741,45 @@ impl FreehandAgent {
             }
             self.flush_pending_notes();
 
+            // FreeHand edge-of-window fallback compaction: when context exceeds
+            // `context_window - 16,384`, compact before the call would inevitably overflow.
+            let mut compacted_this_round = false;
+            if let Some(limit) = edge_compaction_threshold(self.endpoint.context_window) {
+                let current_ctx = self.estimate_current_context_tokens();
+                if current_ctx > limit {
+                    match self
+                        .compact_context_inner(None, "fallback", &cancel, &mut on_event)
+                        .await
+                    {
+                        Ok(Some(_)) => {
+                            compacted_this_round = true;
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            let _ = append_journal_event(
+                                &self.session_dir,
+                                &json!({
+                                    "ts": Utc::now().timestamp_millis() as f64 / 1000.0,
+                                    "turn": self.meta.turn,
+                                    "kind": "compaction_failed",
+                                    "reason": "fallback",
+                                    "error": err.to_string(),
+                                }),
+                            );
+                        }
+                    }
+                }
+            }
+
             let current_prompt = (round == 0).then_some(user_input);
             let call_started = Instant::now();
             let resp = self
-                .call_model_with_rollback(current_prompt, &cancel, &mut on_event)
+                .call_model_with_rollback(
+                    current_prompt,
+                    compacted_this_round,
+                    &cancel,
+                    &mut on_event,
+                )
                 .await?;
             let call_duration_s = (call_started.elapsed().as_secs_f64() * 10.0).round() / 10.0;
 
@@ -1084,51 +1132,221 @@ impl FreehandAgent {
         })
     }
 
-    /// Perform opt-in manual `/compact` using FreeHand's structured rolling summary.
+    /// Estimate current active context tokens for edge-of-window compaction checks.
+    fn estimate_current_context_tokens(&self) -> u64 {
+        let est = (estimate_str_tokens(&self.effective_instructions())
+            + estimate_items_tokens(&self.items)) as u64;
+        self.meta.last_context_tokens.max(est)
+    }
+
+    /// Perform opt-in manual `/compact` using FreeHand-aligned rolling chunked summarization.
     pub async fn compact_now(&mut self, keep_recent_tokens: Option<usize>) -> Result<String> {
         let _lock = try_lock_session(&self.session_dir)?;
-        let keep = keep_recent_tokens.unwrap_or(DEFAULT_KEEP_RECENT_TOKENS);
-        let Some(plan) = prepare_compaction(&self.items, keep) else {
-            bail!("not enough conversation history to compact cleanly");
-        };
-        let system_prompt = compaction_system_prompt();
-        let prompt = build_compaction_user_prompt(&plan);
-        let req_items = vec![user_text_item(&prompt)];
-        let resp = self
-            .send_responses_request(
-                &system_prompt,
-                &req_items,
-                false,
+        let Some(summary_msg) = self
+            .compact_context_inner(
+                keep_recent_tokens,
+                "manual",
                 &CancellationToken::new(),
                 &mut |_| {},
             )
-            .await
-            .map_err(ApiCallError::into_anyhow)?;
+            .await?
+        else {
+            bail!("not enough conversation history to compact cleanly");
+        };
+        Ok(summary_msg)
+    }
 
-        let summary = resp.assistant_text.trim().to_string();
-        if summary.is_empty() {
+    /// Core FreeHand-aligned compaction routine shared by manual `/compact`,
+    /// edge-of-window fallback, and server-overflow auto-recovery:
+    /// - Splits history with `prepare_compaction()` (tool-pair & split-turn safe).
+    /// - Serializes history skipping `reasoning` & `[harness]` items and truncating large tool outputs.
+    /// - Automatically chunks oversized histories into chronological rolling summaries bounded by
+    ///   60% of `context_window` so even already-overflowed sessions compact cleanly.
+    /// - Preserves any concurrent `transcript.json` edit, archives the pre-compaction transcript
+    ///   to `log/outputs/compaction-t<NNN>-<hex8>.json`, strips stale `reasoning` from `kept_recent`,
+    ///   and refreshes `meta.last_context_tokens`.
+    async fn compact_context_inner(
+        &mut self,
+        keep_recent_tokens: Option<usize>,
+        reason: &str,
+        cancel: &CancellationToken,
+        on_event: &mut impl FnMut(FreehandEvent),
+    ) -> Result<Option<String>> {
+        let plan = match keep_recent_tokens {
+            Some(keep) => prepare_compaction(&self.items, keep),
+            None if reason == "overflow" => prepare_compaction(&self.items, DEFAULT_KEEP_RECENT_TOKENS)
+                .or_else(|| prepare_compaction(&self.items, 4_000))
+                .or_else(|| prepare_compaction(&self.items, 0)),
+            None => prepare_compaction(&self.items, DEFAULT_KEEP_RECENT_TOKENS),
+        };
+        let Some(plan) = plan else {
+            return Ok(None);
+        };
+
+        let original_items = self.items.clone();
+        let original_sha = self.transcript_sha.clone();
+        let tokens_before_est = estimate_items_tokens(&original_items);
+        let tokens_before_display = self.meta.last_context_tokens.max(tokens_before_est as u64);
+
+        let system_prompt = compaction_system_prompt();
+        let budget = compaction_input_budget_tokens(self.endpoint.context_window);
+        let mut parts: Vec<String> = Vec::new();
+        let mut total_chunks: usize = 0;
+
+        if !plan.history_to_summarize.is_empty() {
+            let chunks = chunk_items_for_budget(&plan.history_to_summarize, budget);
+            let mut rolling = plan.previous_summary.clone();
+            for chunk in chunks {
+                if cancel.is_cancelled() {
+                    bail!("cancelled by user");
+                }
+                let prompt = build_compaction_prompt(&chunk, &rolling, false, budget);
+                let req_items = vec![user_text_item(&prompt)];
+                let resp = self
+                    .send_responses_request(
+                        &system_prompt,
+                        &req_items,
+                        false,
+                        cancel,
+                        &mut |_| {},
+                    )
+                    .await
+                    .map_err(ApiCallError::into_anyhow)?;
+                let text = resp.assistant_text.trim().to_string();
+                if text.is_empty() {
+                    bail!("compaction model returned an empty summary");
+                }
+                rolling = text;
+                total_chunks += 1;
+            }
+            if !rolling.trim().is_empty() {
+                parts.push(rolling);
+            }
+        } else if !plan.previous_summary.trim().is_empty() {
+            parts.push(plan.previous_summary.trim().to_string());
+        }
+
+        if !plan.split_prefix.is_empty() {
+            let chunks = chunk_items_for_budget(&plan.split_prefix, budget);
+            let mut rolling = String::new();
+            for chunk in chunks {
+                if cancel.is_cancelled() {
+                    bail!("cancelled by user");
+                }
+                let prompt = build_compaction_prompt(&chunk, &rolling, true, budget);
+                let req_items = vec![user_text_item(&prompt)];
+                let resp = self
+                    .send_responses_request(
+                        &system_prompt,
+                        &req_items,
+                        false,
+                        cancel,
+                        &mut |_| {},
+                    )
+                    .await
+                    .map_err(ApiCallError::into_anyhow)?;
+                let text = resp.assistant_text.trim().to_string();
+                if text.is_empty() {
+                    bail!("compaction model returned an empty split-turn summary");
+                }
+                rolling = text;
+                total_chunks += 1;
+            }
+            if !rolling.trim().is_empty() {
+                parts.push(format!("## Current Task (Early Messages)\n{rolling}"));
+            }
+        }
+
+        let summary = parts.join("\n\n");
+        if summary.trim().is_empty() {
             bail!("compaction model returned an empty summary");
         }
-        let before = self.items.len();
-        self.items = assemble_compacted_items(&summary, &plan.kept_recent);
-        self.edited_pending = true;
-        self.save_transcript(false)?;
+
+        // Guard against concurrent external edits to `transcript.json` while summarizing.
+        if let Ok(raw) = fs::read_to_string(self.transcript_path()) {
+            let disk_sha = sha256_hex(raw.as_bytes());
+            if !original_sha.is_empty() && disk_sha != original_sha {
+                self.load_transcript_if_edited("during compaction", on_event);
+                let msg = "the transcript changed while summarizing; kept the newer edit";
+                let _ = append_journal_event(
+                    &self.session_dir,
+                    &json!({
+                        "ts": Utc::now().timestamp_millis() as f64 / 1000.0,
+                        "turn": self.meta.turn,
+                        "kind": "compaction_failed",
+                        "reason": reason,
+                        "error": msg,
+                    }),
+                );
+                if reason == "manual" {
+                    bail!("{msg}");
+                }
+                return Ok(None);
+            }
+        }
+
+        let replacement = assemble_compacted_items(&summary, &plan.kept_recent);
+        let tokens_after_est = estimate_items_tokens(&replacement);
+        if tokens_after_est >= tokens_before_est && reason != "manual" {
+            let msg = "the summary would not reduce the context";
+            let _ = append_journal_event(
+                &self.session_dir,
+                &json!({
+                    "ts": Utc::now().timestamp_millis() as f64 / 1000.0,
+                    "turn": self.meta.turn,
+                    "kind": "compaction_failed",
+                    "reason": reason,
+                    "error": msg,
+                }),
+            );
+            return Ok(None);
+        }
+
+        // Archive the pre-compaction transcript before overwriting `transcript.json`.
+        let out_dir = self.session_dir.join("log").join("outputs");
+        let _ = fs::create_dir_all(&out_dir);
+        let short_id = &uuid::Uuid::new_v4().simple().to_string()[..8];
+        let archive_path =
+            out_dir.join(format!("compaction-t{:04}-{short_id}.json", self.meta.turn));
+        let _ = atomic_write_json(&archive_path, &json!({ "items": original_items }));
+
+        let before_count = original_items.len();
+        self.items = replacement;
+        self.meta.last_context_tokens = tokens_after_est as u64;
+        // Compaction is harness-authored (with pre-compaction history archived above);
+        // promote it to `transcript.last_good.json` and clear `edited_pending` so an
+        // unrelated subsequent HTTP 400 cannot roll back to a pre-compaction overflowing transcript.
+        self.edited_pending = false;
+        self.save_transcript(true)?;
         self.save_meta()?;
+
         let _ = append_journal_event(
             &self.session_dir,
             &json!({
                 "ts": Utc::now().timestamp_millis() as f64 / 1000.0,
                 "turn": self.meta.turn,
-                "kind": "compact",
-                "items_before": before,
+                "kind": "compaction",
+                "reason": reason,
+                "tokens_before": tokens_before_display,
+                "estimated_tokens_after": tokens_after_est,
+                "items_before": before_count,
                 "items_after": self.items.len(),
+                "chunks": total_chunks,
+                "archive": archive_path.to_string_lossy(),
             }),
         );
-        Ok(format!(
-            "Compacted transcript: {} -> {} items",
-            before,
-            self.items.len()
-        ))
+
+        let msg = format!(
+            "Compacted transcript ({reason}): {} -> {} items (~{} -> ~{} tokens)",
+            before_count,
+            self.items.len(),
+            format_compact_tokens(tokens_before_display),
+            format_compact_tokens(tokens_after_est as u64),
+        );
+        if reason != "manual" {
+            on_event(FreehandEvent::HarnessNote(format!("[harness] {msg}")));
+        }
+        Ok(Some(msg))
     }
 
     /// Rewind workspace files (via external `git` snapshots) AND conversation transcript
@@ -1217,6 +1435,7 @@ impl FreehandAgent {
     async fn call_model_with_rollback(
         &mut self,
         current_user_input: Option<&str>,
+        already_compacted: bool,
         cancel: &CancellationToken,
         on_event: &mut impl FnMut(FreehandEvent),
     ) -> Result<ApiResponse> {
@@ -1226,6 +1445,40 @@ impl FreehandAgent {
             .await
         {
             Ok(resp) => Ok(resp),
+            // FreeHand overflow recovery runs before `transcript.last_good.json` rollback:
+            // if the provider rejected the prompt for exceeding the context window, compact
+            // once and retry the model call seamlessly.
+            Err(err) if err.is_context_overflow() && !already_compacted => {
+                match self
+                    .compact_context_inner(None, "overflow", cancel, on_event)
+                    .await
+                {
+                    Ok(Some(_)) => self
+                        .send_responses_request(
+                            &instructions,
+                            &self.items.clone(),
+                            true,
+                            cancel,
+                            on_event,
+                        )
+                        .await
+                        .map_err(ApiCallError::into_anyhow),
+                    Ok(None) => Err(err.into_anyhow()),
+                    Err(compact_err) => {
+                        let _ = append_journal_event(
+                            &self.session_dir,
+                            &json!({
+                                "ts": Utc::now().timestamp_millis() as f64 / 1000.0,
+                                "turn": self.meta.turn,
+                                "kind": "compaction_failed",
+                                "reason": "overflow",
+                                "error": compact_err.to_string(),
+                            }),
+                        );
+                        Err(err.into_anyhow())
+                    }
+                }
+            }
             Err(err) if self.edited_pending && err.is_bad_request() && self.last_good_path().is_file() => {
                 let reason = err.into_anyhow().to_string();
                 let raw = fs::read_to_string(self.last_good_path())?;

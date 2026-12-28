@@ -2485,3 +2485,398 @@ async fn sse_response_failed_extracts_concise_error_and_resets_meta_status_to_id
         "failed turn must not promote unaccepted transcript to transcript.last_good.json: {last_good}"
     );
 }
+
+#[test]
+fn compaction_split_turn_previous_summary_and_overflow_detection() {
+    use xai_grok_shell::freehand::compaction::{
+        SUMMARY_SUFFIX, chunk_items_for_budget, is_context_overflow_error,
+        serialize_items_for_summary,
+    };
+
+    let prev = assemble_compacted_items("Goal: benchmark kernel", &[])[0].clone();
+    let items = vec![
+        prev,
+        json!({"role": "user", "content": [{"type": "input_text", "text": "run 3 steps"}]}),
+        json!({"type": "reasoning", "encrypted_content": "SECRET_REASONING_BLOB"}),
+        json!({"type": "function_call", "call_id": "c1", "name": "bash", "arguments": "{\"command\":\"step1\"}"}),
+        json!({"type": "function_call_output", "call_id": "c1", "output": "ok1 ".repeat(1000)}),
+        json!({"type": "function_call", "call_id": "c2", "name": "bash", "arguments": "{\"command\":\"step2\"}"}),
+        json!({"type": "function_call_output", "call_id": "c2", "output": "ok2 ".repeat(1000)}),
+        json!({"role": "user", "content": [{"type": "input_text", "text": "[harness] turn 4 | ctx 900k"}]}),
+        json!({"role": "assistant", "content": "all steps done"}),
+    ];
+
+    let plan = prepare_compaction(&items, 100).expect("split plan exists");
+    assert_eq!(plan.previous_summary, "Goal: benchmark kernel");
+    assert!(plan.history_to_summarize.is_empty());
+    assert!(
+        !plan.split_prefix.is_empty(),
+        "mid-turn cut should populate split_prefix"
+    );
+
+    let serialized = serialize_items_for_summary(&items, None);
+    assert!(!serialized.contains("SECRET_REASONING_BLOB"));
+    assert!(!serialized.contains("[harness]"));
+    assert!(serialized.contains("more characters truncated"));
+
+    let big_items: Vec<Value> = (0..30)
+        .map(|i| {
+            json!({
+                "type": "function_call_output",
+                "call_id": format!("c{i}"),
+                "output": "z".repeat(2_000),
+            })
+        })
+        .collect();
+    let chunks = chunk_items_for_budget(&big_items, 4_000);
+    assert!(chunks.len() >= 3);
+    assert_eq!(chunks.iter().map(Vec::len).sum::<usize>(), big_items.len());
+
+    let assembled = assemble_compacted_items(
+        "<summary>\n## Goal\nDone\n</summary>",
+        &[
+            json!({"type": "reasoning", "encrypted_content": "DROP_ME"}),
+            json!({"role": "assistant", "content": [{"type": "thinking", "thinking": "internal"}]}),
+            json!({"role": "assistant", "content": "kept"}),
+        ],
+    );
+    assert_eq!(
+        assembled.len(),
+        2,
+        "reasoning item and emptied thinking-only assistant message must both be dropped"
+    );
+    let txt = assembled[0]["content"][0]["text"].as_str().unwrap();
+    assert!(txt.starts_with(SUMMARY_PREFIX) && txt.ends_with(SUMMARY_SUFFIX));
+
+    // UTF-8 byte-based token estimation must not underestimate CJK by 3-4x.
+    let cjk = "中".repeat(400); // 1,200 UTF-8 bytes -> 300 est tokens (vs 100 under chars/4)
+    assert!(
+        xai_grok_shell::freehand::compaction::estimate_str_tokens(&cjk) >= 300,
+        "CJK estimation must scale by UTF-8 byte length"
+    );
+
+    assert!(is_context_overflow_error(
+        Some(400),
+        "invalid_prompt: Your input exceeds the context window of this model."
+    ));
+    assert!(is_context_overflow_error(Some(413), "payload too large"));
+    assert!(!is_context_overflow_error(
+        Some(429),
+        "rate limit exceeded: too many tokens per minute"
+    ));
+}
+
+#[tokio::test]
+async fn manual_compact_handles_oversized_history_with_rolling_chunks_and_archives_original() {
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use xai_grok_shell::freehand::compaction::SUMMARY_SUFFIX;
+    use xai_grok_shell::freehand::runtime::FreehandAgent;
+    use xai_grok_shell::freehand::store::{
+        atomic_write_json, read_journal_events, read_meta, read_transcript_items,
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let captured_bodies: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let captured_srv = Arc::clone(&captured_bodies);
+
+    let srv = tokio::spawn(async move {
+        let mut call_num = 0usize;
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let mut raw = Vec::new();
+            let mut tmp = [0u8; 8192];
+            let mut content_len: Option<usize> = None;
+            let mut header_end: Option<usize> = None;
+            loop {
+                let n = sock.read(&mut tmp).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&tmp[..n]);
+                if header_end.is_none()
+                    && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    header_end = Some(pos + 4);
+                    let hdr = String::from_utf8_lossy(&raw[..pos]);
+                    for line in hdr.lines() {
+                        if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                            content_len = v.trim().parse::<usize>().ok();
+                        }
+                    }
+                }
+                if let (Some(he), Some(cl)) = (header_end, content_len)
+                    && raw.len() >= he + cl
+                {
+                    break;
+                }
+            }
+            let body = header_end
+                .map(|he| String::from_utf8_lossy(&raw[he..]).to_string())
+                .unwrap_or_default();
+            call_num += 1;
+            captured_srv.lock().unwrap().push(body);
+
+            let reply = format!("## Goal\nRolling summary chunk #{call_num}");
+            let sse = format!(
+                "data: {{\"type\":\"response.completed\",\"response\":{{\"id\":\"resp_{call_num}\",\"output\":[{{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{{\"type\":\"output_text\",\"text\":{}}}]}}],\"usage\":{{\"input_tokens\":500,\"output_tokens\":20,\"total_tokens\":520}}}}}}\n\ndata: [DONE]\n\n",
+                serde_json::to_string(&reply).unwrap()
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                sse.len(),
+                sse
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.shutdown().await;
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let sessions_root = tmp.path().join("sessions");
+    let workdir = tmp.path().join("work");
+    fs::create_dir_all(&workdir).unwrap();
+
+    let mut ep = sample_endpoint();
+    ep.base_url = format!("http://{addr}/v1");
+    ep.context_window = Some(8_000); // 60% budget = 4,800 tokens -> forces multiple rolling chunks
+    ep.max_retries = Some(1);
+    let sdir = create_session_in(&sessions_root, &workdir, &ep, false, Some("compact-test")).unwrap();
+
+    // Build an oversized transcript (>20k tokens) with reasoning blobs, [harness] notes, and 6KB tool outputs.
+    let mut items = Vec::new();
+    for i in 0..16 {
+        items.push(json!({"role": "user", "content": [{"type": "input_text", "text": format!("task step {i}")}]}));
+        items.push(json!({"type": "reasoning", "encrypted_content": format!("ENCRYPTED_BLOB_SECRET_{i}")}));
+        items.push(json!({"type": "function_call", "call_id": format!("c{i}"), "name": "bash", "arguments": "{\"command\":\"run\"}"}));
+        items.push(json!({"type": "function_call_output", "call_id": format!("c{i}"), "output": format!("line_{i}_").repeat(900)}));
+        items.push(json!({"role": "assistant", "content": format!("completed step {i}")}));
+        items.push(json!({"role": "user", "content": [{"type": "input_text", "text": format!("[harness] turn {i} | ctx 900k")}]}));
+    }
+    // Include a trailing reasoning item in the kept tail to verify it is stripped.
+    items.push(json!({"role": "user", "content": [{"type": "input_text", "text": "latest request"}]}));
+    items.push(json!({"type": "reasoning", "encrypted_content": "TAIL_REASONING_SHOULD_STRIP"}));
+    items.push(json!({"role": "assistant", "content": "latest reply"}));
+    atomic_write_json(&sdir.join("transcript.json"), &json!({ "items": items })).unwrap();
+
+    let mut agent = FreehandAgent::open(sdir.clone(), ep).unwrap();
+    let summary_msg = agent.compact_now(Some(500)).await.unwrap();
+    srv.abort();
+
+    assert!(
+        summary_msg.contains("Compacted transcript (manual):"),
+        "unexpected summary_msg: {summary_msg}"
+    );
+
+    let bodies = captured_bodies.lock().unwrap().clone();
+    assert!(
+        bodies.len() >= 2,
+        "oversized history should split into multiple rolling chunks, got {}",
+        bodies.len()
+    );
+    assert!(
+        bodies.iter().any(|b| b.contains("more characters truncated")),
+        "compaction requests must truncate 6KB tool outputs to 2,000 chars"
+    );
+    assert!(
+        bodies[1].contains("<previous-summary>") && bodies[1].contains("Rolling summary chunk #1"),
+        "second rolling chunk must carry <previous-summary> from chunk #1"
+    );
+    for (idx, body) in bodies.iter().enumerate() {
+        assert!(
+            !body.contains("ENCRYPTED_BLOB_SECRET"),
+            "compaction request {idx} must skip reasoning items"
+        );
+        assert!(
+            !body.contains("[harness]"),
+            "compaction request {idx} must skip [harness] meter lines"
+        );
+    }
+
+    let compacted = read_transcript_items(&sdir).unwrap();
+    let first_text = compacted[0]["content"][0]["text"].as_str().unwrap();
+    assert!(first_text.starts_with(SUMMARY_PREFIX));
+    assert!(first_text.ends_with(SUMMARY_SUFFIX));
+    let last_good_raw = fs::read_to_string(sdir.join(".state").join("transcript.last_good.json")).unwrap();
+    assert!(
+        last_good_raw.contains("Rolling summary chunk"),
+        "compacted transcript must update transcript.last_good.json so rollback cannot restore pre-compaction overflow"
+    );
+    assert!(
+        !compacted
+            .iter()
+            .any(|it| it.get("type").and_then(Value::as_str) == Some("reasoning")),
+        "retained recent tail must strip stale reasoning items after compaction"
+    );
+
+    let archives: Vec<_> = fs::read_dir(sdir.join("log").join("outputs"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().starts_with("compaction-t"))
+        .collect();
+    assert_eq!(archives.len(), 1, "expected pre-compaction archive file");
+
+    let meta = read_meta(&sdir);
+    assert!(
+        meta.last_context_tokens > 0 && meta.last_context_tokens < 4_000,
+        "meta.last_context_tokens should refresh to post-compaction estimate: {}",
+        meta.last_context_tokens
+    );
+
+    let journal = read_journal_events(&sdir);
+    let compact_ev = journal
+        .iter()
+        .find(|e| e.get("kind").and_then(Value::as_str) == Some("compaction"))
+        .expect("compaction journal event recorded");
+    assert_eq!(compact_ev["reason"], "manual");
+    assert!(compact_ev["chunks"].as_u64().unwrap_or(0) >= 2);
+}
+
+#[tokio::test]
+async fn auto_compacts_and_retries_seamlessly_on_server_context_overflow() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio_util::sync::CancellationToken;
+    use xai_grok_shell::freehand::runtime::{FreehandAgent, FreehandEvent};
+    use xai_grok_shell::freehand::store::{
+        atomic_write_json, read_journal_events, read_transcript_items,
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let call_count = Arc::new(AtomicUsize::new(0));
+    let call_count_srv = Arc::clone(&call_count);
+
+    let srv = tokio::spawn(async move {
+        for _ in 0..3 {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut raw = Vec::new();
+            let mut tmp = [0u8; 8192];
+            let mut content_len: Option<usize> = None;
+            let mut header_end: Option<usize> = None;
+            loop {
+                let n = sock.read(&mut tmp).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&tmp[..n]);
+                if header_end.is_none()
+                    && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    header_end = Some(pos + 4);
+                    let hdr = String::from_utf8_lossy(&raw[..pos]);
+                    for line in hdr.lines() {
+                        if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                            content_len = v.trim().parse::<usize>().ok();
+                        }
+                    }
+                }
+                if let (Some(he), Some(cl)) = (header_end, content_len)
+                    && raw.len() >= he + cl
+                {
+                    break;
+                }
+            }
+            let body = header_end
+                .map(|he| String::from_utf8_lossy(&raw[he..]).to_string())
+                .unwrap_or_default();
+            let idx = call_count_srv.fetch_add(1, Ordering::SeqCst);
+
+            let resp = if idx == 0 {
+                let err_body = r#"{"error":{"code":"invalid_prompt","message":"Your input exceeds the context window of this model. Please adjust your input and try again."}}"#;
+                format!(
+                    "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    err_body.len(),
+                    err_body
+                )
+            } else if idx == 1 {
+                assert!(
+                    body.contains("<conversation>"),
+                    "call 2 should be the automatic overflow compaction call"
+                );
+                let sse = concat!(
+                    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_cmp\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"## Goal\\nKeep running experiments\"}]}],\"usage\":{\"input_tokens\":400,\"output_tokens\":15,\"total_tokens\":415}}}\n\n",
+                    "data: [DONE]\n\n"
+                );
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    sse.len(),
+                    sse
+                )
+            } else {
+                assert!(
+                    body.contains("<summary>") && body.contains("Keep running experiments"),
+                    "call 3 should retry with the compacted FreeHand summary"
+                );
+                let sse = concat!(
+                    "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Recovered cleanly after overflow!\"}\n\n",
+                    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_ok\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Recovered cleanly after overflow!\"}]}],\"usage\":{\"input_tokens\":200,\"output_tokens\":8,\"total_tokens\":208}}}\n\n",
+                    "data: [DONE]\n\n"
+                );
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    sse.len(),
+                    sse
+                )
+            };
+            let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.shutdown().await;
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let sessions_root = tmp.path().join("sessions");
+    let workdir = tmp.path().join("work");
+    fs::create_dir_all(&workdir).unwrap();
+
+    let mut ep = sample_endpoint();
+    ep.base_url = format!("http://{addr}/v1");
+    ep.context_window = Some(1_050_000);
+    ep.max_retries = Some(1);
+    let sdir = create_session_in(&sessions_root, &workdir, &ep, false, Some("overflow-test")).unwrap();
+
+    // Seed enough prior turns (> 20k est tokens) so `prepare_compaction` has history to summarize.
+    let mut items = Vec::new();
+    for i in 0..30 {
+        items.push(json!({"role": "user", "content": [{"type": "input_text", "text": format!("prior turn {i}: {}", "data ".repeat(600))}]}));
+        items.push(json!({"role": "assistant", "content": format!("ack {i}")}));
+    }
+    atomic_write_json(&sdir.join("transcript.json"), &json!({ "items": items })).unwrap();
+
+    let mut agent = FreehandAgent::open(sdir.clone(), ep).unwrap();
+    let mut notes = Vec::new();
+    let outcome = agent
+        .run_user_turn("continue the experiment", None, CancellationToken::new(), |ev| {
+            if let FreehandEvent::HarnessNote(n) = ev {
+                notes.push(n);
+            }
+        })
+        .await
+        .expect("turn should auto-compact and recover seamlessly on overflow");
+    let _ = srv.await;
+
+    assert_eq!(call_count.load(Ordering::SeqCst), 3);
+    assert_eq!(outcome.reply, "Recovered cleanly after overflow!");
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.contains("Compacted transcript (overflow):")),
+        "expected overflow compaction harness note, got: {notes:?}"
+    );
+
+    let after = read_transcript_items(&sdir).unwrap();
+    let first_text = after[0]["content"][0]["text"].as_str().unwrap();
+    assert!(first_text.starts_with(SUMMARY_PREFIX));
+
+    let journal = read_journal_events(&sdir);
+    assert!(
+        journal.iter().any(|e| {
+            e.get("kind").and_then(Value::as_str) == Some("compaction")
+                && e.get("reason").and_then(Value::as_str) == Some("overflow")
+        }),
+        "expected overflow compaction event in journal.jsonl"
+    );
+}
