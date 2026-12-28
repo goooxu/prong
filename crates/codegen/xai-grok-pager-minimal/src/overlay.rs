@@ -541,6 +541,7 @@ fn render_permission(
     agent: &mut AgentView,
     theme: &Theme,
 ) -> Option<(u16, u16)> {
+    minimal_api::set_prompt_pane_area(agent, area);
     let perm = agent.permission_queue.front()?;
     // Clone so the immutable borrow of `agent.prompt` ends before the mutable `agent.prompt.draw` below
     let followup = agent.prompt.text().to_string();
