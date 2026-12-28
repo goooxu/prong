@@ -2398,4 +2398,10 @@ async fn sse_response_failed_extracts_concise_error_and_resets_meta_status_to_id
         meta.status, "idle",
         "meta.status must reset to idle even when the turn fails"
     );
+    let last_good = fs::read_to_string(dir.join(".state").join("transcript.last_good.json"))
+        .unwrap_or_default();
+    assert!(
+        !last_good.contains("hello"),
+        "failed turn must not promote unaccepted transcript to transcript.last_good.json: {last_good}"
+    );
 }

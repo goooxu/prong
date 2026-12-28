@@ -1065,7 +1065,9 @@ impl FreehandAgent {
             let _ = self.snapshots.finish(commit);
         }
         self.meta.status = "idle".to_string();
-        let _ = self.save_transcript(!self.edited_pending);
+        // Only promote to `.state/transcript.last_good.json` when the turn succeeded;
+        // a failed turn must never overwrite the last API-accepted rollback baseline.
+        let _ = self.save_transcript(loop_res.is_ok() && !self.edited_pending);
         let _ = self.save_meta();
 
         let (final_reply, hit_max_rounds) = loop_res?;
