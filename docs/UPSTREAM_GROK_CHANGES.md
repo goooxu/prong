@@ -8,7 +8,7 @@ This document tracks every structural, behavioral, and file-level divergence bet
 
 - **Upstream repository:** `https://github.com/xai-org/grok-build` (`origin`)
 - **Base commit:** `2bdd1d6a6369` (`Synced from monorepo`)
-- **Prong branch snapshot:** `main` (`v0.1.8+`, PRs #1–#68 merged)
+- **Prong branch snapshot:** `main` (`v0.1.9`, PRs #1–#72 merged)
 - **Overall delta (`origin/main..main`):** ~1,870 files changed, ~-652k net lines (+25.6k / -678k); workspace members reduced from 107 → 82 (25 removed); `xai-grok-pager-bin` dependency graph trimmed of all `xai-computer-hub-*`, `xai-grok-egress-proxy`, and remote workspace client crates (zero `protoc`, zero C Git/SQLite/GUI/OTEL libraries).
 
 ---
@@ -154,7 +154,7 @@ Internal `xai-grok-*` crate names are intentionally kept unchanged to minimize u
 | Default `prong` session dir | *(none)* | `$PRONG_HOME/sessions/` (default `~/.prong/sessions/`) | `xai-grok-shell/src/freehand/mod.rs` |
 | `--grok` session dir | `~/.grok/sessions/` | `$GROK_HOME/sessions/` (default `~/.grok/sessions/`, or `$PRONG_HOME/grok/sessions/` when only `PRONG_HOME` set) | `xai-grok-shell/src/freehand/mod.rs` (`grok_session_home`), `session/{persistence.rs,fork.rs,usage_file.rs,storage/jsonl/mod.rs,storage/search.rs}`, `extensions/{repair.rs,prompt_history.rs,suggest/history_provider.rs}` |
 | Terminal logo & title | Grok ring (`logo05.txt`/`logo07.txt`), title `grok` | 3-mode colored Pronghorn Antelope braille art + `assets/icon.svg`, title `prong` | `xai-grok-pager/assets/logo/logo0{5,7}.txt`, `xai-grok-pager-minimal/src/welcome.rs`, `notifications/title.rs`, `app/mod.rs` |
-| Package version | `1.0.45` | `0.1.8` | `Cargo.toml` in `xai-grok-version`, `xai-grok-shell`, `xai-grok-pager`, `xai-grok-pager-bin` |
+| Package version | `1.0.45` | `0.1.9` | `Cargo.toml` in `xai-grok-version`, `xai-grok-shell`, `xai-grok-pager`, `xai-grok-pager-bin` |
 | Attribution | `LICENSE` only | `LICENSE` + `THIRD_PARTY_NOTICES.md` | repo root |
 
 ---
@@ -195,6 +195,6 @@ Default `prong` and `--freehand` live almost entirely in self-contained `crates/
    - `xai-grok-pager/src/app/{cli.rs,mod.rs,session_startup.rs}` and `xai-grok-pager-bin/src/main.rs`
 4. **Post-sync verification checklist:**
    - `cargo tree -p xai-grok-pager-bin` confirms 0 `git2`/`gix`/`rusqlite`/`tonic`/`prost`/`aws-lc-rs` crates
-   - `cargo test --locked -p xai-grok-shell --test freehand_tests --test protected_target_cd_tests` (all 41 + 1 tests pass)
+   - `cargo test --locked -p xai-grok-shell --test freehand_tests --test protected_target_cd_tests` (all 46 + 1 tests pass)
    - Static musl release build via `rust:1.94-slim` + `musl-tools` + `lld` (`target-feature=+crt-static`) verified with `file` (`static-pie linked`)
    - Smoke test all 3 modes (`prong`, `--grok`, `--freehand`): idle zero-side-effect exit, unconfigured first-run guide, keyless custom model, `-c`/`-r` picker & resume, `/context-window`.
