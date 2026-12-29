@@ -666,6 +666,9 @@ pub fn spawn_permission_manager_with_pin(
                             classifier_verdict: classification
                                 .classifier_verdict()
                                 .map(|v| v.wire_str().to_owned()),
+                            classifier_reason: classification
+                                .classifier_reason()
+                                .map(str::to_owned),
                             remember_tool_approvals: Some(remember_tool_approvals),
                         };
                         let _ = event_tx.send(event.clone());
@@ -941,6 +944,7 @@ pub fn spawn_permission_manager_with_pin(
                                                     verdict: ClassifierVerdict::Unavailable,
                                                     source: ClassificationSource::NotWired,
                                                     latency_ms: None,
+                                                    reason: None,
                                                 }),
                                             };
                                         None
@@ -955,6 +959,7 @@ pub fn spawn_permission_manager_with_pin(
                                                         o.source(),
                                                     ),
                                                     latency_ms: Some(classifier_latency_ms),
+                                                    reason: o.reason().map(str::to_owned),
                                                 }),
                                             };
                                         Some(o)

@@ -422,6 +422,30 @@ impl FreehandAgent {
     }
 
     #[doc(hidden)]
+    pub async fn attach_auto_mode_prong_toolkit_for_test(
+        &mut self,
+        gateway: xai_acp_lib::AcpAgentGatewaySender,
+    ) -> Result<()> {
+        let tk = ProngToolkit::new(crate::freehand::prong_tools::ProngToolkitOptions {
+            session_id: agent_client_protocol::SessionId::new(self.session_id.clone()),
+            cwd: self.cwd.clone(),
+            session_dir: self.session_dir.clone(),
+            endpoint: self.endpoint.clone(),
+            gateway: Some(gateway),
+            interactive: false,
+            yolo_mode: false,
+            permission_mode_hint: None,
+            cli_permission_rules: vec![],
+            inherited_permissions: None,
+            subagent_depth: 0,
+            wake_tx: None,
+        })
+        .await?;
+        self.toolkit = Some(tk);
+        Ok(())
+    }
+
+    #[doc(hidden)]
     pub async fn exec_prong_tool_for_test(
         &self,
         call_id: &str,
@@ -994,6 +1018,9 @@ impl FreehandAgent {
                             }
                             if let Some(ms) = ev.classifier_latency_ms {
                                 obj.insert("classifier_latency_ms".into(), json!(ms));
+                            }
+                            if let Some(cr) = ev.classifier_reason.as_deref() {
+                                obj.insert("classifier_reason".into(), json!(cr));
                             }
                             if let Some(ms) = ev.wait_ms {
                                 obj.insert("permission_wait_ms".into(), json!(ms));

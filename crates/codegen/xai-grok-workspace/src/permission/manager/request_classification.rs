@@ -40,11 +40,12 @@ impl ClassificationSource {
 
 /// The completed outcome of one classifier route.
 /// `latency_ms` is `None` for the not-wired case (no classifier ran).
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) struct ClassificationOutcome {
     pub(super) verdict: ClassifierVerdict,
     pub(super) source: ClassificationSource,
     pub(super) latency_ms: Option<u64>,
+    pub(super) reason: Option<String>,
 }
 
 /// The per-request classification state: route, frozen assessment, and typed outcome in one value, so impossible combinations are unrepresentable.
@@ -92,6 +93,16 @@ impl RequestClassification {
             Self::Classified {
                 outcome: Some(o), ..
             } => o.latency_ms,
+            _ => None,
+        }
+    }
+
+    /// Classifier's one-line explanation, when the classifier supplied one.
+    pub(super) fn classifier_reason(&self) -> Option<&str> {
+        match self {
+            Self::Classified {
+                outcome: Some(o), ..
+            } => o.reason.as_deref(),
             _ => None,
         }
     }
