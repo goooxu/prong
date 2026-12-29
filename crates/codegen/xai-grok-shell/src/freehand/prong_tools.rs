@@ -100,6 +100,8 @@ pub(crate) struct BackgroundWakeEvent {
     /// Checked against `ReportedTaskCompletions` right before running the wake turn so a task
     /// already consumed via `get_task_output`/`wait_tasks`/`kill_task` never fires a stale wake.
     pub task_id: Option<String>,
+    /// Monotonic enqueue timestamp used to drop stale wakes that were queued before a user `Ctrl+C`.
+    pub enqueued_at: Instant,
 }
 
 /// Construction parameters for [`ProngToolkit`].
@@ -583,6 +585,7 @@ impl ProngToolkit {
                                     prompt_id: format!("task-completed-{task_id}"),
                                     message,
                                     task_id: Some(task_id.clone()),
+                                    enqueued_at: Instant::now(),
                                 })
                                 .is_ok()
                             } else {
@@ -638,6 +641,7 @@ impl ProngToolkit {
                                     prompt_id: format!("notifications-{}", uuid::Uuid::now_v7()),
                                     message: event.event_text,
                                     task_id: None,
+                                    enqueued_at: Instant::now(),
                                 });
                             }
                         }
@@ -1891,6 +1895,7 @@ impl ChildRunner for ProngChildRunner {
                 prompt_id: format!("subagent-completed-{}", completion.request.id),
                 message: xai_grok_tools::reminders::wrap_reminder(&body),
                 task_id: Some(completion.request.id.clone()),
+                enqueued_at: Instant::now(),
             });
         }
         terminal_published();

@@ -107,13 +107,115 @@ struct LiveSessionMeta {
     endpoint: FreehandEndpointConfig,
 }
 
+/// Per-session turn coordination shared between `handle_prompt`, `spawn_wake_loop`, and
+/// `cancel_session` (`Ctrl+C`):
+/// - Keeps user and background-wake cancel tokens in separate slots (never overwriting each other).
+/// - Gives real user prompts strict priority over background wakes (`pending_user_prompts` cancels
+///   any running wake and prevents a waiting wake from stealing `handle.lock()`).
+/// - Tracks `cancel_epoch` + `last_cancel_at` so stale `<monitor-event>` / completion wakes queued
+///   before a user `Ctrl+C` are discarded instead of hijacking the session right after cancellation.
+#[derive(Default)]
+pub struct SessionTurnControl {
+    user_cancel: Option<CancellationToken>,
+    wake_cancel: Option<CancellationToken>,
+    pending_user_prompts: usize,
+    user_idle: Rc<tokio::sync::Notify>,
+    cancel_epoch: u64,
+    last_cancel_at: Option<std::time::Instant>,
+}
+
+impl SessionTurnControl {
+    /// Cancel every active turn (user and/or background wake) and bump the cancel epoch so
+    /// wakes enqueued before this cancellation are discarded.
+    pub fn cancel_now(&mut self, now: std::time::Instant) {
+        self.cancel_epoch = self.cancel_epoch.saturating_add(1);
+        self.last_cancel_at = Some(now);
+        if let Some(ref tok) = self.user_cancel {
+            tok.cancel();
+        }
+        if let Some(ref tok) = self.wake_cancel {
+            tok.cancel();
+        }
+        // Wake any waiter parked on `user_idle` so it re-checks `should_drop_wake` immediately.
+        self.user_idle.notify_waiters();
+    }
+
+    pub fn cancel_epoch(&self) -> u64 {
+        self.cancel_epoch
+    }
+
+    /// Record that a real user prompt is waiting for (or running on) the session lock, and
+    /// immediately cancel any active background wake so the user never waits behind a monitor wake.
+    pub fn begin_user_prompt(&mut self) {
+        self.pending_user_prompts = self.pending_user_prompts.saturating_add(1);
+        if let Some(ref tok) = self.wake_cancel {
+            tok.cancel();
+        }
+    }
+
+    pub fn end_user_prompt(&mut self) {
+        self.pending_user_prompts = self.pending_user_prompts.saturating_sub(1);
+        if self.pending_user_prompts == 0 {
+            self.user_idle.notify_waiters();
+        }
+    }
+
+    pub fn user_idle_notifier(&self) -> Rc<tokio::sync::Notify> {
+        self.user_idle.clone()
+    }
+
+    pub fn has_pending_user_prompt(&self) -> bool {
+        self.pending_user_prompts > 0
+    }
+
+    pub fn set_user_cancel(&mut self, tok: Option<CancellationToken>) {
+        self.user_cancel = tok;
+    }
+
+    pub fn set_wake_cancel(&mut self, tok: Option<CancellationToken>) {
+        self.wake_cancel = tok;
+    }
+
+    /// Whether a background wake received at `wake_epoch` with timestamp `enqueued_at` has been
+    /// invalidated by a user `Ctrl+C` cancellation and should be dropped.
+    pub fn should_drop_wake(
+        &self,
+        wake_epoch: u64,
+        enqueued_at: std::time::Instant,
+    ) -> bool {
+        if self.cancel_epoch != wake_epoch {
+            return true;
+        }
+        self.last_cancel_at.is_some_and(|t| enqueued_at <= t)
+    }
+}
+
+struct UserPromptSlotGuard {
+    ctrl: Rc<RefCell<SessionTurnControl>>,
+}
+
+impl UserPromptSlotGuard {
+    fn acquire(ctrl: Rc<RefCell<SessionTurnControl>>) -> Self {
+        ctrl.borrow_mut().begin_user_prompt();
+        Self { ctrl }
+    }
+}
+
+impl Drop for UserPromptSlotGuard {
+    fn drop(&mut self) {
+        let mut c = self.ctrl.borrow_mut();
+        c.set_user_cancel(None);
+        c.end_user_prompt();
+    }
+}
+
 /// Resident flat sessions owned by `MvpAgent` for `Prong` default and `--freehand` modes.
 #[derive(Default)]
 pub(crate) struct FreehandSessionHost {
     sessions: RefCell<HashMap<String, Rc<AsyncMutex<FreehandAgent>>>>,
     live_meta: RefCell<HashMap<String, Rc<RefCell<LiveSessionMeta>>>>,
     pending: RefCell<HashMap<String, PendingFreehandSession>>,
-    active_cancels: Rc<RefCell<HashMap<String, CancellationToken>>>,
+    turn_controls: RefCell<HashMap<String, Rc<RefCell<SessionTurnControl>>>>,
     session_lifetimes: RefCell<HashMap<String, CancellationToken>>,
 }
 
@@ -133,6 +235,14 @@ impl FreehandSessionHost {
         if let Some(m) = self.live_meta.borrow().get(sid.0.as_ref()) {
             m.borrow_mut().endpoint = endpoint;
         }
+    }
+
+    fn turn_control_for(&self, sid: &str) -> Rc<RefCell<SessionTurnControl>> {
+        self.turn_controls
+            .borrow_mut()
+            .entry(sid.to_string())
+            .or_default()
+            .clone()
     }
 
     fn get_pending(&self, sid: &acp::SessionId) -> Option<PendingFreehandSession> {
@@ -223,7 +333,8 @@ impl FreehandSessionHost {
         }));
         let rc = Rc::new(AsyncMutex::new(agent));
         self.sessions.borrow_mut().insert(sid.clone(), rc.clone());
-        self.live_meta.borrow_mut().insert(sid, meta);
+        self.live_meta.borrow_mut().insert(sid.clone(), meta);
+        let _ = self.turn_control_for(&sid);
         rc
     }
 
@@ -234,10 +345,12 @@ impl FreehandSessionHost {
         handle: Rc<AsyncMutex<FreehandAgent>>,
     ) {
         self.pending.borrow_mut().remove(&alias);
-        self.sessions.borrow_mut().insert(alias.clone(), handle);
         if let Some(meta) = self.live_meta.borrow().get(canonical_id).cloned() {
-            self.live_meta.borrow_mut().insert(alias, meta);
+            self.live_meta.borrow_mut().insert(alias.clone(), meta);
         }
+        let ctrl = self.turn_control_for(canonical_id);
+        self.turn_controls.borrow_mut().insert(alias.clone(), ctrl);
+        self.sessions.borrow_mut().insert(alias, handle);
     }
 
     fn spawn_wake_loop(
@@ -258,7 +371,7 @@ impl FreehandSessionHost {
         let gw = agent.gateway.clone();
         let sid = acp::SessionId::new(sid_str.to_string());
         let sid_key = sid_str.to_string();
-        let active_cancels = self.active_cancels.clone();
+        let turn_ctrl = self.turn_control_for(sid_str);
         let max_rounds = agent
             .cfg
             .borrow()
@@ -275,10 +388,71 @@ impl FreehandSessionHost {
                 if lifetime.is_cancelled() {
                     break;
                 }
-                let mut fh_guard = handle.lock().await;
-                if lifetime.is_cancelled() {
-                    break;
-                }
+                let wake_epoch = turn_ctrl.borrow().cancel_epoch();
+                let idle_notify = turn_ctrl.borrow().user_idle_notifier();
+                // Real user prompts always take priority over background wakes: instead of
+                // dropping a completion wake that arrives mid-turn, park until user turns finish
+                // (still dropping immediately if the user hits Ctrl+C).
+                let fh_guard_opt = loop {
+                    if lifetime.is_cancelled() {
+                        break None;
+                    }
+                    if turn_ctrl
+                        .borrow()
+                        .should_drop_wake(wake_epoch, wake.enqueued_at)
+                    {
+                        tracing::debug!(
+                            session_id = %sid_key,
+                            prompt_id = %wake.prompt_id,
+                            "dropping stale background wake enqueued before user cancel"
+                        );
+                        break None;
+                    }
+                    if turn_ctrl.borrow().has_pending_user_prompt() {
+                        let notified = idle_notify.notified();
+                        if turn_ctrl.borrow().has_pending_user_prompt() {
+                            tokio::select! {
+                                biased;
+                                () = lifetime.cancelled() => break None,
+                                () = notified => continue,
+                            }
+                        }
+                    }
+
+                    let guard = tokio::select! {
+                        biased;
+                        () = lifetime.cancelled() => break None,
+                        g = handle.lock() => g,
+                    };
+                    if lifetime.is_cancelled() {
+                        break None;
+                    }
+                    if turn_ctrl
+                        .borrow()
+                        .should_drop_wake(wake_epoch, wake.enqueued_at)
+                    {
+                        tracing::debug!(
+                            session_id = %sid_key,
+                            prompt_id = %wake.prompt_id,
+                            "dropping background wake after lock acquire: cancelled by user"
+                        );
+                        break None;
+                    }
+                    if turn_ctrl.borrow().has_pending_user_prompt() {
+                        // A user prompt arrived while we awaited the lock: release immediately
+                        // and wait for the user turn to finish instead of dropping this wake.
+                        drop(guard);
+                        tokio::task::yield_now().await;
+                        continue;
+                    }
+                    break Some(guard);
+                };
+                let Some(mut fh_guard) = fh_guard_opt else {
+                    if lifetime.is_cancelled() {
+                        break;
+                    }
+                    continue;
+                };
                 // Drop stale background wakes whose task was already consumed during the active
                 // turn (e.g. via `get_task_output`, `wait_tasks`, or `kill_task`), matching `--grok`.
                 if let Some(ref tid) = wake.task_id {
@@ -294,9 +468,9 @@ impl FreehandSessionHost {
                 }
                 let turn_start = std::time::Instant::now();
                 let turn_cancel = lifetime.child_token();
-                active_cancels
+                turn_ctrl
                     .borrow_mut()
-                    .insert(sid_key.clone(), turn_cancel.clone());
+                    .set_wake_cancel(Some(turn_cancel.clone()));
                 broadcast_freehand_queue_changed(
                     &gw,
                     &sid,
@@ -360,7 +534,7 @@ impl FreehandSessionHost {
                     .await;
                 drop(ev_tx);
                 let _ = pump_task.await;
-                active_cancels.borrow_mut().remove(&sid_key);
+                turn_ctrl.borrow_mut().set_wake_cancel(None);
 
                 let elapsed_ms = turn_start.elapsed().as_millis() as u64;
                 let (stop_reason, agent_result, usage) = match turn_res {
@@ -404,8 +578,8 @@ impl FreehandSessionHost {
         if let Some(life) = self.session_lifetimes.borrow_mut().remove(sid.0.as_ref()) {
             life.cancel();
         }
-        if let Some(cancel) = self.active_cancels.borrow_mut().remove(sid.0.as_ref()) {
-            cancel.cancel();
+        if let Some(ctrl) = self.turn_controls.borrow_mut().remove(sid.0.as_ref()) {
+            ctrl.borrow_mut().cancel_now(std::time::Instant::now());
         }
         let removed_live = self.sessions.borrow_mut().remove(sid.0.as_ref()).is_some();
         self.live_meta.borrow_mut().remove(sid.0.as_ref());
@@ -414,8 +588,8 @@ impl FreehandSessionHost {
     }
 
     pub(crate) fn cancel_session(&self, sid: &acp::SessionId) {
-        if let Some(cancel) = self.active_cancels.borrow().get(sid.0.as_ref()) {
-            cancel.cancel();
+        if let Some(ctrl) = self.turn_controls.borrow().get(sid.0.as_ref()).cloned() {
+            ctrl.borrow_mut().cancel_now(std::time::Instant::now());
         }
     }
 
@@ -423,8 +597,9 @@ impl FreehandSessionHost {
         for life in self.session_lifetimes.borrow().values() {
             life.cancel();
         }
-        for cancel in self.active_cancels.borrow().values() {
-            cancel.cancel();
+        let now = std::time::Instant::now();
+        for ctrl in self.turn_controls.borrow().values() {
+            ctrl.borrow_mut().cancel_now(now);
         }
     }
 
@@ -1057,11 +1232,11 @@ pub(crate) async fn handle_prompt(
         .ok_or_else(|| acp::Error::invalid_params().data("unknown session id"))?;
 
     let cancel = CancellationToken::new();
-    agent
-        .freehand_host
-        .active_cancels
-        .borrow_mut()
-        .insert(sid.0.to_string(), cancel.clone());
+    let turn_ctrl = agent.freehand_host.turn_control_for(sid.0.as_ref());
+    let prompt_start_epoch = turn_ctrl.borrow().cancel_epoch();
+    // Claim user priority immediately (cancelling any active background wake so a real user
+    // message never stalls behind a `<monitor-event>`), WITHOUT overwriting `wake_cancel`!
+    let _user_guard = UserPromptSlotGuard::acquire(turn_ctrl.clone());
 
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<FreehandEvent>();
     let gw = agent.gateway.clone();
@@ -1165,29 +1340,53 @@ pub(crate) async fn handle_prompt(
         .max_turns
         .map(|n| n as usize);
 
-    let turn_res = {
+    let (turn_res, usage_snapshot) = {
         let mut fh_guard = handle.lock().await;
-        broadcast_freehand_queue_changed(
-            &agent.gateway,
-            &sid,
-            prompt_id.clone(),
-            Some(user_text.clone()),
-            Some("prompt".to_string()),
-        )
-        .await;
-        fh_guard
-            .run_user_turn(&user_text, max_rounds, cancel.clone(), |ev| {
-                let _ = ev_tx.send(ev);
-            })
-            .await
+        // If the user hit Ctrl+C while this prompt was waiting for a preempted wake to unwind,
+        // honour the cancellation immediately instead of starting a new turn.
+        if turn_ctrl.borrow().cancel_epoch() != prompt_start_epoch {
+            cancel.cancel();
+            let usage = build_prompt_usage(&fh_guard);
+            (
+                Ok(crate::freehand::runtime::TurnOutcome {
+                    session_id: fh_guard.session_id.clone(),
+                    reply: String::new(),
+                    turns_total: fh_guard.meta.turn,
+                    input_tokens: fh_guard.meta.input_tokens,
+                    output_tokens: fh_guard.meta.output_tokens,
+                    last_context_tokens: fh_guard.meta.last_context_tokens,
+                    transcript_edits: fh_guard.meta.transcript_edits,
+                    hit_max_rounds: false,
+                }),
+                usage,
+            )
+        } else {
+            // Install `user_cancel` only after acquiring the lock so `Ctrl+C` always targets the
+            // actual active turn and can never clobber an in-flight background wake's cancel token.
+            turn_ctrl
+                .borrow_mut()
+                .set_user_cancel(Some(cancel.clone()));
+            broadcast_freehand_queue_changed(
+                &agent.gateway,
+                &sid,
+                prompt_id.clone(),
+                Some(user_text.clone()),
+                Some("prompt".to_string()),
+            )
+            .await;
+            let res = fh_guard
+                .run_user_turn(&user_text, max_rounds, cancel.clone(), |ev| {
+                    let _ = ev_tx.send(ev);
+                })
+                .await;
+            let usage = build_prompt_usage(&fh_guard);
+            turn_ctrl.borrow_mut().set_user_cancel(None);
+            (res, usage)
+        }
     };
     drop(ev_tx);
     let _ = pump_task.await;
-    agent
-        .freehand_host
-        .active_cancels
-        .borrow_mut()
-        .remove(sid.0.as_ref());
+    drop(_user_guard);
     broadcast_freehand_queue_changed(&agent.gateway, &sid, None, None, None).await;
 
     match turn_res {
@@ -1199,10 +1398,7 @@ pub(crate) async fn handle_prompt(
             } else {
                 acp::StopReason::EndTurn
             };
-            let usage = {
-                let fh_guard = handle.lock().await;
-                build_prompt_usage(&fh_guard)
-            };
+            let usage = usage_snapshot;
             let mut meta = json!({
                 "usage": usage,
                 "sessionMode": mode.as_str(),
