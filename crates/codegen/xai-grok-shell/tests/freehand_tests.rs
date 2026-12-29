@@ -2429,6 +2429,99 @@ fn host_scoped_ssh_allow_rule_bypasses_classifier_while_broad_ssh_stays_gated() 
 }
 
 #[test]
+fn auto_mode_classifier_reason_forwarded_in_permission_prompt_meta() {
+    use agent_client_protocol as acp;
+    use std::sync::{Arc, Mutex};
+    use xai_grok_workspace::permission::auto_mode::{
+        ClassifierContext, ClassifierOutcome, ClassifierVerdict, PermissionClassifier,
+    };
+    use xai_grok_workspace::permission::types::{
+        AccessKind, CLASSIFIER_REASON_META_KEY, ClientType, PermissionRequest,
+    };
+    use xai_grok_workspace::permission::spawn_permission_manager_with_pin;
+
+    struct ReasonBlockClassifier(&'static str);
+    impl PermissionClassifier for ReasonBlockClassifier {
+        fn classify<'a>(
+            &'a self,
+            _tool_name: &'a str,
+            _access: &'a AccessKind,
+            _access_detail: Option<&'a str>,
+            _context: ClassifierContext,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ClassifierOutcome> + Send + 'a>>
+        {
+            let msg = self.0.to_owned();
+            Box::pin(async move { ClassifierOutcome::llm(ClassifierVerdict::Block, Some(msg)) })
+        }
+    }
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let local = tokio::task::LocalSet::new();
+    local.block_on(&rt, async {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = xai_grok_paths::AbsPathBuf::new(tmp.path().to_path_buf()).unwrap();
+        let (gw_tx, mut gw_rx) =
+            tokio::sync::mpsc::unbounded_channel::<xai_acp_lib::AcpClientMessage>();
+        let gw = xai_acp_lib::AcpAgentGatewaySender::new(gw_tx);
+        let captured_meta: Arc<Mutex<Option<acp::Meta>>> = Arc::new(Mutex::new(None));
+        let captured_bg = Arc::clone(&captured_meta);
+        tokio::task::spawn_local(async move {
+            while let Some(msg) = gw_rx.recv().await {
+                if let xai_acp_lib::AcpClientMessage::RequestPermission(req) = msg {
+                    *captured_bg.lock().unwrap() = req.request.meta.clone();
+                    let _ = req.response_tx.send(Ok(acp::RequestPermissionResponse::new(
+                        acp::RequestPermissionOutcome::Cancelled,
+                    )));
+                }
+            }
+        });
+
+        let (handle, _events) = spawn_permission_manager_with_pin(
+            acp::SessionId::new("reason-meta-test"),
+            gw,
+            cwd,
+            ClientType::GrokPager,
+            None,
+            vec![],
+            vec![],
+            false,
+            None,
+            true,
+            None,
+        );
+        handle.set_auto_mode(true);
+        handle.set_classifier(Some(Arc::new(ReasonBlockClassifier(
+            "Runs benchmark Python code extracted from an external archive.",
+        ))));
+
+        let _ = handle
+            .request(PermissionRequest::new(
+                AccessKind::Bash("ssh 10.0.0.1 'python eval.py'".to_string()),
+                acp::ToolCallUpdate::new(
+                    acp::ToolCallId::new("tc-reason"),
+                    acp::ToolCallUpdateFields::new(),
+                ),
+            ))
+            .await;
+
+        let meta = captured_meta
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("permission prompt must include meta");
+        assert_eq!(
+            meta.get(CLASSIFIER_REASON_META_KEY)
+                .and_then(|v| v.as_str()),
+            Some("Runs benchmark Python code extracted from an external archive."),
+            "classifier reason must be forwarded in RequestPermissionRequest._meta"
+        );
+    });
+}
+
+#[test]
 fn prong_send_subagent_message_delivers_live_to_running_background_subagent() {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};

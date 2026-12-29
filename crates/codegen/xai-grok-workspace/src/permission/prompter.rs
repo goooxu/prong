@@ -5,7 +5,7 @@ use std::time::Instant;
 use crate::permission::{
     bash_command_splitting::{BashCommandHighlights, primary_command_from_script},
     grants::web_fetch_deny_key_from_url,
-    types::{AccessKind, ClientType, HOOK_ASK_META_KEY, HookAsk},
+    types::{AccessKind, CLASSIFIER_REASON_META_KEY, ClientType, HOOK_ASK_META_KEY, HookAsk},
 };
 use agent_client_protocol::{self as acp, Client as _};
 use xai_acp_lib::AcpAgentGatewaySender as GatewaySender;
@@ -480,6 +480,7 @@ impl AcpPrompter {
         access: &AccessKind,
         protected_edit: Option<crate::permission::ProtectedEditReason>,
         hook_ask: Option<&HookAsk>,
+        classifier_reason: Option<&str>,
     ) -> Option<acp::Meta> {
         let mut meta = self
             .bash_selection_meta(access)
@@ -487,6 +488,12 @@ impl AcpPrompter {
             .unwrap_or_default();
         if let Some(value) = hook_ask.and_then(|ask| serde_json::to_value(ask).ok()) {
             meta.insert(HOOK_ASK_META_KEY.to_owned(), value);
+        }
+        if let Some(reason) = classifier_reason.map(str::trim).filter(|s| !s.is_empty()) {
+            meta.insert(
+                CLASSIFIER_REASON_META_KEY.to_owned(),
+                serde_json::Value::String(reason.to_owned()),
+            );
         }
         (!meta.is_empty()).then_some(meta)
     }
@@ -674,6 +681,7 @@ impl AcpPrompter {
         tool_call_update: &acp::ToolCallUpdate,
         protected_edit: Option<crate::permission::ProtectedEditReason>,
         hook_ask: Option<&HookAsk>,
+        classifier_reason: Option<&str>,
     ) -> PromptOutcome {
         let tool_name = tool_name_for_access(access);
         // events.jsonl: `PermissionRequested` at prompt-start
@@ -694,7 +702,7 @@ impl AcpPrompter {
             with_hook_ask_header(tool_call_update, hook_ask, &tool_name),
             permission_options.values().cloned().collect(),
         )
-        .meta(self.permission_request_meta(access, protected_edit, hook_ask));
+        .meta(self.permission_request_meta(access, protected_edit, hook_ask, classifier_reason));
         let outcome = match self.gateway.request_permission(req).await {
             Ok(resp) => match resp.outcome {
                 acp::RequestPermissionOutcome::Cancelled => PromptOutcome::Cancelled,
@@ -986,7 +994,7 @@ mod tests {
         let access = AccessKind::Edit("a.rs".to_owned());
 
         let meta = prompter
-            .permission_request_meta(&access, /*protected_edit=*/ None, Some(&ask))
+            .permission_request_meta(&access, /*protected_edit=*/ None, Some(&ask), None)
             .expect("a hook ask always produces meta");
         assert_eq!(
             serde_json::Value::Object(meta),
@@ -999,6 +1007,7 @@ mod tests {
                 &access,
                 Some(crate::permission::ProtectedEditReason::Sensitive),
                 Some(&ask),
+                None,
             )
             .expect("an ask plus a protected edit always produces meta");
         assert_eq!(
@@ -1012,7 +1021,7 @@ mod tests {
         assert!(
             prompter
                 .permission_request_meta(
-                    &access, /*protected_edit=*/ None, /*hook_ask=*/ None
+                    &access, /*protected_edit=*/ None, /*hook_ask=*/ None, None
                 )
                 .is_none(),
             "no ask and no protected edit leaves the meta absent"
