@@ -1301,6 +1301,104 @@ async fn classifier_query_sends_low_effort_and_falls_back_on_http_422() {
     assert!(out2.contains("\"shouldBlock\":false"));
 }
 
+#[tokio::test]
+async fn classifier_query_retries_transient_transport_429_5xx_and_empty_sse_like_grok() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use xai_grok_shell::freehand::runtime::{
+        ClassifierQueryHints, call_responses_classifier_query,
+    };
+    use xai_grok_workspace::permission::{ClassifierMessage, ClassifierMessageRole};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = Arc::clone(&hits);
+
+    let srv = tokio::spawn(async move {
+        for _ in 0..5 {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let n = hits_srv.fetch_add(1, Ordering::SeqCst);
+            match n {
+                0 => {
+                    // Immediate connection drop (transport error).
+                    drop(sock);
+                }
+                1 => {
+                    let resp = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Type: application/json\r\nContent-Length: 42\r\nConnection: close\r\n\r\n{\"error\":{\"message\":\"rate limit exceeded\"}}";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                }
+                2 => {
+                    let resp = "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 0\r\nContent-Type: text/plain\r\nContent-Length: 11\r\nConnection: close\r\n\r\nunavailable";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                }
+                3 => {
+                    // Empty HTTP 200 SSE stream.
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                }
+                _ => {
+                    let sse = concat!(
+                        "data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"{\\\"shouldBlock\\\":false,\\\"reason\\\":\\\"safe\\\"}\"}]}]}}\n\n",
+                        "data: [DONE]\n\n"
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        sse.len(),
+                        sse
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                }
+            }
+        }
+    });
+
+    let mut ep = sample_endpoint();
+    ep.base_url = format!("http://{addr}/v1");
+    ep.api_key = None;
+
+    let http = reqwest::Client::new();
+    let msgs = vec![
+        ClassifierMessage {
+            role: ClassifierMessageRole::System,
+            text: "classify".into(),
+        },
+        ClassifierMessage {
+            role: ClassifierMessageRole::User,
+            text: "python3 quick_status.py".into(),
+        },
+    ];
+    let schema = json!({"type": "object"});
+    let mut hints = ClassifierQueryHints::default();
+
+    let out = call_responses_classifier_query(
+        &http,
+        &ep,
+        &msgs,
+        &schema,
+        Some("low"),
+        Some("prong-classifier-retry-1"),
+        &mut hints,
+    )
+    .await
+    .expect("classifier query should recover after transient transport/429/503/empty-SSE failures");
+    let _ = srv.await;
+
+    assert_eq!(hits.load(Ordering::SeqCst), 5);
+    assert!(out.contains("\"shouldBlock\":false"));
+    assert!(hints.json_schema_supported);
+    assert!(hints.reasoning_effort_supported);
+    assert!(hints.streaming_supported);
+}
+
 #[test]
 fn compact_harness_meter_formats_tokens_and_elapsed() {
     use xai_grok_shell::freehand::runtime::{format_compact_elapsed, format_compact_tokens};
