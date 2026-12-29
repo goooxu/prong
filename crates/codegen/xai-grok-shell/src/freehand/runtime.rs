@@ -414,6 +414,7 @@ impl FreehandAgent {
             cli_permission_rules: vec![],
             inherited_permissions: None,
             subagent_depth: 0,
+            max_turns: None,
             wake_tx: None,
         })
         .await?;

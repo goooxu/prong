@@ -309,6 +309,12 @@ impl FreehandSessionHost {
                 cli_permission_rules: cli_rules,
                 inherited_permissions: None,
                 subagent_depth: 0,
+                max_turns: agent
+                    .cfg
+                    .borrow()
+                    .cli_agent_overrides
+                    .max_turns
+                    .map(|n| n as usize),
                 wake_tx,
             })
             .await
@@ -1061,6 +1067,12 @@ async fn attach_freehand_session(
                 cli_permission_rules: cli_rules,
                 inherited_permissions: None,
                 subagent_depth: 0,
+                max_turns: agent
+                    .cfg
+                    .borrow()
+                    .cli_agent_overrides
+                    .max_turns
+                    .map(|n| n as usize),
                 wake_tx,
             })
             .await
