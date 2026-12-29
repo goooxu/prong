@@ -388,19 +388,42 @@ impl FreehandSessionHost {
                 if lifetime.is_cancelled() {
                     break;
                 }
+                if wake
+                    .delivered
+                    .as_ref()
+                    .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+                {
+                    tracing::debug!(
+                        session_id = %sid_key,
+                        prompt_id = %wake.prompt_id,
+                        "dropping background wake: monitor event already injected mid-turn"
+                    );
+                    continue;
+                }
                 let wake_epoch = turn_ctrl.borrow().cancel_epoch();
                 let idle_notify = turn_ctrl.borrow().user_idle_notifier();
                 // Real user prompts always take priority over background wakes: instead of
                 // dropping a completion wake that arrives mid-turn, park until user turns finish
-                // (still dropping immediately if the user hits Ctrl+C).
+                // (still dropping immediately if the user hits Ctrl+C or if a monitor event was
+                // already injected mid-turn between tool rounds).
                 let fh_guard_opt = loop {
                     if lifetime.is_cancelled() {
+                        break None;
+                    }
+                    if wake
+                        .delivered
+                        .as_ref()
+                        .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+                    {
                         break None;
                     }
                     if turn_ctrl
                         .borrow()
                         .should_drop_wake(wake_epoch, wake.enqueued_at)
                     {
+                        if let Some(ref flag) = wake.delivered {
+                            flag.store(true, std::sync::atomic::Ordering::Release);
+                        }
                         tracing::debug!(
                             session_id = %sid_key,
                             prompt_id = %wake.prompt_id,
@@ -427,10 +450,20 @@ impl FreehandSessionHost {
                     if lifetime.is_cancelled() {
                         break None;
                     }
+                    if wake
+                        .delivered
+                        .as_ref()
+                        .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+                    {
+                        break None;
+                    }
                     if turn_ctrl
                         .borrow()
                         .should_drop_wake(wake_epoch, wake.enqueued_at)
                     {
+                        if let Some(ref flag) = wake.delivered {
+                            flag.store(true, std::sync::atomic::Ordering::Release);
+                        }
                         tracing::debug!(
                             session_id = %sid_key,
                             prompt_id = %wake.prompt_id,
@@ -453,6 +486,18 @@ impl FreehandSessionHost {
                     }
                     continue;
                 };
+                if wake
+                    .delivered
+                    .as_ref()
+                    .is_some_and(|flag| flag.swap(true, std::sync::atomic::Ordering::AcqRel))
+                {
+                    tracing::debug!(
+                        session_id = %sid_key,
+                        prompt_id = %wake.prompt_id,
+                        "dropping background wake: claimed mid-turn before wake turn started"
+                    );
+                    continue;
+                }
                 // Drop stale background wakes whose task was already consumed during the active
                 // turn (e.g. via `get_task_output`, `wait_tasks`, or `kill_task`), matching `--grok`.
                 if let Some(ref tid) = wake.task_id {
@@ -901,7 +946,10 @@ async fn replay_transcript_to_client(
                 continue;
             }
             let trimmed = text.trim_start();
-            if trimmed.starts_with("[harness]") || trimmed.starts_with("<system-reminder>") {
+            if trimmed.starts_with("[harness]")
+                || trimmed.starts_with("<system-reminder>")
+                || trimmed.starts_with("<monitor-event")
+            {
                 send_harness_note_ext(&agent.gateway, session_id, text, true).await;
             } else {
                 let clean = text.rsplit("</context>").next().unwrap_or(&text).trim();

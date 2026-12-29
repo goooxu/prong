@@ -3453,3 +3453,149 @@ fn prong_send_subagent_message_wakes_completed_subagent_and_task_resume_from_pre
         );
     });
 }
+
+#[tokio::test]
+async fn prong_monitor_event_injects_mid_turn_between_tool_rounds() {
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio_util::sync::CancellationToken;
+    use xai_grok_shell::freehand::SessionMode;
+    use xai_grok_shell::freehand::store::{create_session_for_mode_in, is_real_user_message};
+
+    // `<monitor-event>` items must never be treated as real user prompts (for /rewind, replay, etc.).
+    assert!(!is_real_user_message(&json!({
+        "role": "user",
+        "content": "<monitor-event description=\"watch\" task_id=\"m1\">\nDONE\n</monitor-event>"
+    })));
+
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let tmp = tempfile::tempdir().unwrap();
+            let sessions_root = tmp.path().join("sessions");
+            let ws = tmp.path().join("ws");
+            fs::create_dir_all(&ws).unwrap();
+
+            let captured_bodies: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+            let captured_bg = Arc::clone(&captured_bodies);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let srv = tokio::spawn(async move {
+                for step in 1..=3usize {
+                    let (mut sock, _) = listener.accept().await.unwrap();
+                    let mut raw = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        let n = sock.read(&mut buf).await.unwrap();
+                        if n == 0 {
+                            break;
+                        }
+                        raw.extend_from_slice(&buf[..n]);
+                        let text = String::from_utf8_lossy(&raw);
+                        if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                            let cl: usize = head
+                                .lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    k.eq_ignore_ascii_case("content-length")
+                                        .then(|| v.trim().parse::<usize>().ok())?
+                                })
+                                .unwrap_or(0);
+                            if body.len() >= cl {
+                                captured_bg.lock().unwrap().push(body.to_string());
+                                break;
+                            }
+                        }
+                    }
+                    let response_obj = match step {
+                        1 => json!({
+                            "id": "resp-1",
+                            "status": "completed",
+                            "output": [{
+                                "type": "function_call",
+                                "id": "fc-1",
+                                "call_id": "call-mon-1",
+                                "name": "monitor",
+                                "arguments": json!({
+                                    "command": "sleep 0.1; echo MONITOR_MID_TURN_DONE_42",
+                                    "description": "watch background job"
+                                }).to_string()
+                            }],
+                            "usage": {"input_tokens": 20, "output_tokens": 10, "total_tokens": 30}
+                        }),
+                        2 => json!({
+                            "id": "resp-2",
+                            "status": "completed",
+                            "output": [{
+                                "type": "function_call",
+                                "id": "fc-2",
+                                "call_id": "call-work-2",
+                                "name": "run_terminal_cmd",
+                                "arguments": json!({
+                                    "command": "sleep 0.6; echo work_step_ok",
+                                    "description": "continue working while monitor runs"
+                                }).to_string()
+                            }],
+                            "usage": {"input_tokens": 25, "output_tokens": 10, "total_tokens": 35}
+                        }),
+                        _ => json!({
+                            "id": "resp-3",
+                            "status": "completed",
+                            "output": [{
+                                "type": "message",
+                                "role": "assistant",
+                                "content": [{"type": "output_text", "text": "Observed monitor DONE mid-turn."}]
+                            }],
+                            "usage": {"input_tokens": 30, "output_tokens": 8, "total_tokens": 38}
+                        }),
+                    };
+                    let sse = format!(
+                        "data: {}\n\ndata: [DONE]\n\n",
+                        json!({"type": "response.completed", "response": response_obj})
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        sse.len(),
+                        sse
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                }
+            });
+
+            let mut ep = sample_endpoint();
+            ep.base_url = format!("http://{addr}/v1");
+            let sdir = create_session_for_mode_in(
+                SessionMode::Prong,
+                &sessions_root,
+                &ws,
+                &ep,
+                false,
+                Some("mid-turn-monitor-test"),
+            )
+            .unwrap();
+            let mut agent =
+                FreehandAgent::open_with_mode(sdir, ep, SessionMode::Prong).unwrap();
+            agent
+                .attach_default_prong_toolkit_for_test(true)
+                .await
+                .unwrap();
+
+            let outcome = agent
+                .run_user_turn("Start monitor and keep working", None, CancellationToken::new(), |_| {})
+                .await
+                .unwrap();
+            srv.await.unwrap();
+            assert!(outcome.reply.contains("Observed monitor DONE mid-turn."));
+
+            let bodies = captured_bodies.lock().unwrap().clone();
+            assert_eq!(bodies.len(), 3);
+            assert!(
+                bodies[2].contains("<monitor-event")
+                    && bodies[2].contains("MONITOR_MID_TURN_DONE_42"),
+                "round 3 inside the same turn must already see the mid-turn <monitor-event>: {}",
+                bodies[2]
+            );
+        })
+        .await;
+}

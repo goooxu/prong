@@ -950,6 +950,7 @@ pub fn is_real_user_message(item: &Value) -> bool {
     let trimmed = text.trim_start();
     !trimmed.starts_with("[harness]")
         && !trimmed.starts_with("<system-reminder>")
+        && !trimmed.starts_with("<monitor-event")
         && !crate::freehand::compaction::is_compaction_summary_text(trimmed)
 }
 
@@ -1014,7 +1015,11 @@ fn is_synthetic_journal_user(ev: &Value) -> bool {
     ev.get("text")
         .and_then(Value::as_str)
         .map(str::trim_start)
-        .is_some_and(|t| t.starts_with("<system-reminder>") || t.starts_with("[harness]"))
+        .is_some_and(|t| {
+            t.starts_with("<system-reminder>")
+                || t.starts_with("<monitor-event")
+                || t.starts_with("[harness]")
+        })
 }
 
 /// Apply `rewind` boundaries to journal events (matching upstream FreeHand `export.py::after_rewinds`, `#985`):

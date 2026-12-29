@@ -102,7 +102,19 @@ pub(crate) struct BackgroundWakeEvent {
     pub task_id: Option<String>,
     /// Monotonic enqueue timestamp used to drop stale wakes that were queued before a user `Ctrl+C`.
     pub enqueued_at: Instant,
+    /// Shared exactly-once delivery claim for `MonitorEvent` notifications: set to `true` when
+    /// injected mid-turn between tool rounds (so `spawn_wake_loop` skips it) or when claimed by
+    /// `spawn_wake_loop` while idle (or dropped on `Ctrl+C`).
+    pub delivered: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
+
+/// Buffered `<monitor-event>` waiting to be drained between tool rounds of an active turn.
+struct PendingMonitorEvent {
+    message: String,
+    delivered: Arc<std::sync::atomic::AtomicBool>,
+}
+
+const MAX_PENDING_MID_TURN_MONITOR_EVENTS: usize = 64;
 
 /// Construction parameters for [`ProngToolkit`].
 pub(crate) struct ProngToolkitOptions {
@@ -151,6 +163,10 @@ pub(crate) struct ProngToolkit {
     cached_schemas: Vec<Value>,
     project_instructions: Option<String>,
     live_stats: Option<Arc<parking_lot::Mutex<ChildLiveStats>>>,
+    /// Queue of urgent `<monitor-event>` notifications drained between tool rounds (matching
+    /// `--grok`'s `NotificationPriority::Next` mid-turn injection) and coordinated with
+    /// `spawn_wake_loop` via each event's atomic `delivered` flag for exactly-once delivery.
+    mid_turn_monitor_queue: Arc<parking_lot::Mutex<std::collections::VecDeque<PendingMonitorEvent>>>,
     /// True when this toolkit belongs to a child subagent sharing the parent's `PermissionHandle`.
     /// Child subagents must never overwrite the parent's authentic first-party user transcript
     /// on the shared classifier.
@@ -371,6 +387,7 @@ pub fn project_prong_classifier_turns_with_history(
                 if !trimmed.is_empty()
                     && !trimmed.starts_with("[harness]")
                     && !trimmed.starts_with("<system-reminder>")
+                    && !trimmed.starts_with("<monitor-event")
                     && strip_compaction_summary_envelope(trimmed).is_none()
                 {
                     present_user_texts.insert(trimmed.to_owned());
@@ -384,6 +401,7 @@ pub fn project_prong_classifier_turns_with_history(
                 !trimmed.is_empty()
                     && !trimmed.starts_with("[harness]")
                     && !trimmed.starts_with("<system-reminder>")
+                    && !trimmed.starts_with("<monitor-event")
                     && !present_user_texts.contains(*trimmed)
             })
             .collect();
@@ -424,6 +442,7 @@ pub fn project_prong_classifier_turns_with_history(
             if !trimmed.is_empty()
                 && !trimmed.starts_with("[harness]")
                 && !trimmed.starts_with("<system-reminder>")
+                && !trimmed.starts_with("<monitor-event")
             {
                 if let Some(summary_body) = strip_compaction_summary_envelope(trimmed) {
                     if !summary_body.is_empty() {
@@ -510,10 +529,14 @@ impl ProngToolkit {
         // and completed-task auto-wake triggers to Minimal TUI & the parent session wake loop).
         let (notif_tx, mut notif_rx) = mpsc::unbounded_channel::<ToolNotification>();
         let notification_handle = ToolNotificationHandle::new(notif_tx);
+        let mid_turn_monitor_queue: Arc<
+            parking_lot::Mutex<std::collections::VecDeque<PendingMonitorEvent>>,
+        > = Arc::new(parking_lot::Mutex::new(std::collections::VecDeque::new()));
         {
             let gw_opt = opts.gateway.clone();
             let sid = opts.session_id.clone();
             let wake_tx = opts.wake_tx.clone();
+            let monitor_queue = Arc::clone(&mid_turn_monitor_queue);
             tokio::task::spawn_local(async move {
                 while let Some(notif) = notif_rx.recv().await {
                     match notif {
@@ -586,6 +609,7 @@ impl ProngToolkit {
                                     message,
                                     task_id: Some(task_id.clone()),
                                     enqueued_at: Instant::now(),
+                                    delivered: None,
                                 })
                                 .is_ok()
                             } else {
@@ -636,12 +660,30 @@ impl ProngToolkit {
                                     let _ = gw.ext_notification(ext).await;
                                 }
                             }
+                            let delivered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                            {
+                                let mut q = monitor_queue.lock();
+                                while q
+                                    .front()
+                                    .is_some_and(|e| e.delivered.load(std::sync::atomic::Ordering::Acquire))
+                                {
+                                    q.pop_front();
+                                }
+                                while q.len() >= MAX_PENDING_MID_TURN_MONITOR_EVENTS {
+                                    q.pop_front();
+                                }
+                                q.push_back(PendingMonitorEvent {
+                                    message: event.event_text.clone(),
+                                    delivered: Arc::clone(&delivered),
+                                });
+                            }
                             if let Some(ref tx) = wake_tx {
                                 let _ = tx.send(BackgroundWakeEvent {
                                     prompt_id: format!("notifications-{}", uuid::Uuid::now_v7()),
                                     message: event.event_text,
                                     task_id: None,
                                     enqueued_at: Instant::now(),
+                                    delivered: Some(delivered),
                                 });
                             }
                         }
@@ -780,8 +822,23 @@ impl ProngToolkit {
             cached_schemas,
             project_instructions,
             live_stats: None,
+            mid_turn_monitor_queue,
             is_subagent,
         })
+    }
+
+    /// Drain any undelivered `<monitor-event>` notifications so they are injected between
+    /// tool rounds of an active turn (matching `--grok`'s `NotificationPriority::Next`).
+    /// Each returned event is atomically marked delivered so `spawn_wake_loop` will skip it.
+    pub(crate) fn drain_mid_turn_monitor_events(&self) -> Vec<String> {
+        let mut q = self.mid_turn_monitor_queue.lock();
+        let mut out = Vec::new();
+        while let Some(ev) = q.pop_front() {
+            if !ev.delivered.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                out.push(ev.message);
+            }
+        }
+        out
     }
 
     /// Formatted `AGENTS.md` / `.prong/rules/*.md` project instructions section, if any.
@@ -1896,6 +1953,7 @@ impl ChildRunner for ProngChildRunner {
                 message: xai_grok_tools::reminders::wrap_reminder(&body),
                 task_id: Some(completion.request.id.clone()),
                 enqueued_at: Instant::now(),
+                delivered: None,
             });
         }
         terminal_published();
