@@ -3453,3 +3453,143 @@ fn prong_send_subagent_message_wakes_completed_subagent_and_task_resume_from_pre
         );
     });
 }
+
+#[tokio::test]
+async fn prong_subagent_exceeds_32_tool_rounds_by_default() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio_util::sync::CancellationToken;
+    use xai_grok_shell::freehand::SessionMode;
+    use xai_grok_shell::freehand::store::create_session_for_mode_in;
+
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let tmp = tempfile::tempdir().unwrap();
+            let sessions_root = tmp.path().join("sessions");
+            let ws = tmp.path().join("ws");
+            fs::create_dir_all(&ws).unwrap();
+            fs::write(ws.join("note.txt"), "hello subagent\n").unwrap();
+
+            // Mock /v1/responses SSE server: issue 34 consecutive `read_file` tool calls, then
+            // reply on round 35 (past the old hardcoded 32-round cap).
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let srv = tokio::spawn(async move {
+                for round in 1..=35usize {
+                    let (mut sock, _) = listener.accept().await.unwrap();
+                    let mut raw = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        let n = sock.read(&mut buf).await.unwrap();
+                        if n == 0 {
+                            break;
+                        }
+                        raw.extend_from_slice(&buf[..n]);
+                        let text = String::from_utf8_lossy(&raw);
+                        if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                            let cl: usize = head
+                                .lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    k.eq_ignore_ascii_case("content-length")
+                                        .then(|| v.trim().parse::<usize>().ok())?
+                                })
+                                .unwrap_or(0);
+                            if body.len() >= cl {
+                                break;
+                            }
+                        }
+                    }
+                    let response_obj = if round <= 34 {
+                        json!({
+                            "id": format!("resp-{round}"),
+                            "status": "completed",
+                            "output": [{
+                                "type": "function_call",
+                                "id": format!("fc-{round}"),
+                                "call_id": format!("call-{round}"),
+                                "name": "read_file",
+                                "arguments": json!({"target_file": "note.txt"}).to_string()
+                            }],
+                            "usage": {"input_tokens": 20, "output_tokens": 5, "total_tokens": 25}
+                        })
+                    } else {
+                        json!({
+                            "id": "resp-35",
+                            "status": "completed",
+                            "output": [{
+                                "type": "message",
+                                "role": "assistant",
+                                "content": [{"type": "output_text", "text": "SUBAGENT_DONE_AFTER_34_ROUNDS"}]
+                            }],
+                            "usage": {"input_tokens": 20, "output_tokens": 8, "total_tokens": 28}
+                        })
+                    };
+                    let sse = format!(
+                        "data: {}\n\ndata: [DONE]\n\n",
+                        json!({"type": "response.completed", "response": response_obj})
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        sse.len(),
+                        sse
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                }
+            });
+
+            let mut ep = sample_endpoint();
+            ep.base_url = format!("http://{addr}/v1");
+            let sdir = create_session_for_mode_in(
+                SessionMode::Prong,
+                &sessions_root,
+                &ws,
+                &ep,
+                false,
+                Some("parent-unbounded-subagent-test"),
+            )
+            .unwrap();
+            let mut parent =
+                FreehandAgent::open_with_mode(sdir, ep, SessionMode::Prong).unwrap();
+            parent
+                .attach_default_prong_toolkit_for_test(true)
+                .await
+                .unwrap();
+
+            let spawn = parent
+                .exec_prong_tool_for_test(
+                    "call-spawn-long",
+                    "task",
+                    &json!({
+                        "description": "long worker past 32 rounds",
+                        "prompt": "Run 34 read_file rounds and report",
+                        "run_in_background": true
+                    })
+                    .to_string(),
+                    &CancellationToken::new(),
+                )
+                .await;
+            let subagent_id = spawn
+                .lines()
+                .find_map(|l| l.strip_prefix("subagent_id:"))
+                .expect("subagent_id in task output")
+                .trim()
+                .to_string();
+
+            let out = parent
+                .exec_prong_tool_for_test(
+                    "call-wait-long",
+                    "get_task_output",
+                    &json!({"task_ids": [&subagent_id], "timeout_ms": 15000}).to_string(),
+                    &CancellationToken::new(),
+                )
+                .await;
+            srv.await.unwrap();
+            assert!(
+                out.contains("SUBAGENT_DONE_AFTER_34_ROUNDS"),
+                "default prong subagent must run past 32 tool rounds without truncation: {out}"
+            );
+        })
+        .await;
+}

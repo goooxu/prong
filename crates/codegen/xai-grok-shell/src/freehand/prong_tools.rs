@@ -118,6 +118,8 @@ pub(crate) struct ProngToolkitOptions {
     /// Optional pre-existing [`PermissionHandle`] (reused by child subagents).
     pub inherited_permissions: Option<PermissionHandle>,
     pub subagent_depth: u32,
+    /// Optional per-turn tool-round limit inherited by child subagents (`None` = unbounded, matching `--grok`).
+    pub max_turns: Option<usize>,
     /// Optional wake sink for auto-waking the parent session when a background task/subagent finishes.
     pub wake_tx: Option<mpsc::UnboundedSender<BackgroundWakeEvent>>,
 }
@@ -663,6 +665,7 @@ impl ProngToolkit {
             endpoint: endpoint.clone(),
             permissions: permissions.clone(),
             parent_depth: opts.subagent_depth,
+            max_turns: opts.max_turns,
         };
         let coord_cfg = CoordinatorConfig::default();
         tokio::task::spawn_local(
@@ -1381,6 +1384,7 @@ struct ProngChildRunner {
     endpoint: Arc<RwLock<FreehandEndpointConfig>>,
     permissions: PermissionHandle,
     parent_depth: u32,
+    max_turns: Option<usize>,
 }
 
 impl ChildRunner for ProngChildRunner {
@@ -1400,6 +1404,7 @@ impl ChildRunner for ProngChildRunner {
         let endpoint_arc = self.endpoint.clone();
         let permissions = self.permissions.clone();
         let next_depth = self.parent_depth.saturating_add(1);
+        let max_turns = self.max_turns;
 
         Box::pin(async move {
             use crate::extensions::notification::SessionUpdate as XaiUpdate;
@@ -1611,6 +1616,7 @@ impl ChildRunner for ProngChildRunner {
                 cli_permission_rules: vec![],
                 inherited_permissions: Some(permissions),
                 subagent_depth: next_depth,
+                max_turns,
                 wake_tx: None,
             })
             .await
@@ -1739,7 +1745,7 @@ impl ChildRunner for ProngChildRunner {
 
             let prompt = req.request.prompt.clone();
             let turn_res = child_agent
-                .run_user_turn(&prompt, Some(32), cancel.clone(), |_| {})
+                .run_user_turn(&prompt, max_turns, cancel.clone(), |_| {})
                 .await;
             inbox.close();
 
@@ -1757,6 +1763,14 @@ impl ChildRunner for ProngChildRunner {
                     let tool_calls = child_agent.meta.tool_calls as u32;
                     let turns = outcome.turns_total as u32;
                     let total_tokens = outcome.input_tokens + outcome.output_tokens;
+                    let reply = if outcome.reply.is_empty() && outcome.hit_max_rounds {
+                        format!(
+                            "Subagent reached max tool rounds ({}) without a final reply.",
+                            max_turns.unwrap_or(0)
+                        )
+                    } else {
+                        outcome.reply
+                    };
                     if let Some(ref gw) = gateway {
                         emit_xai_session_notification(
                             gw,
@@ -1776,7 +1790,7 @@ impl ChildRunner for ProngChildRunner {
                                 turns,
                                 duration_ms,
                                 tokens_used: total_tokens,
-                                output: Some(outcome.reply.clone()),
+                                output: Some(reply.clone()),
                                 will_wake: false,
                             },
                         )
@@ -1785,7 +1799,7 @@ impl ChildRunner for ProngChildRunner {
                     ChildRunOutput {
                         result: SubagentResult {
                             success: !was_cancelled,
-                            output: Arc::from(outcome.reply),
+                            output: Arc::from(reply),
                             error: None,
                             cancelled: was_cancelled,
                             subagent_id,
