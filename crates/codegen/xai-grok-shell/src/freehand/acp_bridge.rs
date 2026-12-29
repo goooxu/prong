@@ -107,6 +107,7 @@ pub struct SessionTurnControl {
     user_cancel: Option<CancellationToken>,
     wake_cancel: Option<CancellationToken>,
     pending_user_prompts: usize,
+    user_idle: Rc<tokio::sync::Notify>,
     cancel_epoch: u64,
     last_cancel_at: Option<std::time::Instant>,
 }
@@ -123,6 +124,8 @@ impl SessionTurnControl {
         if let Some(ref tok) = self.wake_cancel {
             tok.cancel();
         }
+        // Wake any waiter parked on `user_idle` so it re-checks `should_drop_wake` immediately.
+        self.user_idle.notify_waiters();
     }
 
     pub fn cancel_epoch(&self) -> u64 {
@@ -140,6 +143,13 @@ impl SessionTurnControl {
 
     pub fn end_user_prompt(&mut self) {
         self.pending_user_prompts = self.pending_user_prompts.saturating_sub(1);
+        if self.pending_user_prompts == 0 {
+            self.user_idle.notify_waiters();
+        }
+    }
+
+    pub fn user_idle_notifier(&self) -> Rc<tokio::sync::Notify> {
+        self.user_idle.clone()
     }
 
     pub fn has_pending_user_prompt(&self) -> bool {
@@ -347,44 +357,70 @@ impl FreehandSessionHost {
                     break;
                 }
                 let wake_epoch = turn_ctrl.borrow().cancel_epoch();
-                if turn_ctrl
-                    .borrow()
-                    .should_drop_wake(wake_epoch, wake.enqueued_at)
-                {
-                    tracing::debug!(
-                        session_id = %sid_key,
-                        prompt_id = %wake.prompt_id,
-                        "dropping stale background wake enqueued before user cancel"
-                    );
-                    continue;
-                }
-                // Real user prompts always take priority over background wakes: if a user prompt
-                // is already queued/active, drop or defer without contending for the lock.
-                if turn_ctrl.borrow().has_pending_user_prompt() {
-                    tracing::debug!(
-                        session_id = %sid_key,
-                        prompt_id = %wake.prompt_id,
-                        "deferring background wake: user prompt has priority"
-                    );
-                    continue;
-                }
+                let idle_notify = turn_ctrl.borrow().user_idle_notifier();
+                // Real user prompts always take priority over background wakes: instead of
+                // dropping a completion wake that arrives mid-turn, park until user turns finish
+                // (still dropping immediately if the user hits Ctrl+C).
+                let mut fh_guard = loop {
+                    if lifetime.is_cancelled() {
+                        break None;
+                    }
+                    if turn_ctrl
+                        .borrow()
+                        .should_drop_wake(wake_epoch, wake.enqueued_at)
+                    {
+                        tracing::debug!(
+                            session_id = %sid_key,
+                            prompt_id = %wake.prompt_id,
+                            "dropping stale background wake enqueued before user cancel"
+                        );
+                        break None;
+                    }
+                    if turn_ctrl.borrow().has_pending_user_prompt() {
+                        let notified = idle_notify.notified();
+                        if turn_ctrl.borrow().has_pending_user_prompt() {
+                            tokio::select! {
+                                biased;
+                                () = lifetime.cancelled() => break None,
+                                () = notified => continue,
+                            }
+                        }
+                    }
 
-                let mut fh_guard = handle.lock().await;
-                if lifetime.is_cancelled() {
-                    break;
-                }
-                if turn_ctrl
-                    .borrow()
-                    .should_drop_wake(wake_epoch, wake.enqueued_at)
-                    || turn_ctrl.borrow().has_pending_user_prompt()
-                {
-                    tracing::debug!(
-                        session_id = %sid_key,
-                        prompt_id = %wake.prompt_id,
-                        "dropping background wake after lock acquire: cancelled or user prompt arrived"
-                    );
+                    let guard = tokio::select! {
+                        biased;
+                        () = lifetime.cancelled() => break None,
+                        g = handle.lock() => g,
+                    };
+                    if lifetime.is_cancelled() {
+                        break None;
+                    }
+                    if turn_ctrl
+                        .borrow()
+                        .should_drop_wake(wake_epoch, wake.enqueued_at)
+                    {
+                        tracing::debug!(
+                            session_id = %sid_key,
+                            prompt_id = %wake.prompt_id,
+                            "dropping background wake after lock acquire: cancelled by user"
+                        );
+                        break None;
+                    }
+                    if turn_ctrl.borrow().has_pending_user_prompt() {
+                        // A user prompt arrived while we awaited the lock: release immediately
+                        // and wait for the user turn to finish instead of dropping this wake.
+                        drop(guard);
+                        tokio::task::yield_now().await;
+                        continue;
+                    }
+                    break Some(guard);
+                };
+                let Some(ref mut fh_guard) = fh_guard else {
+                    if lifetime.is_cancelled() {
+                        break;
+                    }
                     continue;
-                }
+                };
                 // Drop stale background wakes whose task was already consumed during the active
                 // turn (e.g. via `get_task_output`, `wait_tasks`, or `kill_task`), matching `--grok`.
                 if let Some(ref tid) = wake.task_id {
@@ -1164,6 +1200,7 @@ pub(crate) async fn handle_prompt(
 
     let cancel = CancellationToken::new();
     let turn_ctrl = agent.freehand_host.turn_control_for(sid.0.as_ref());
+    let prompt_start_epoch = turn_ctrl.borrow().cancel_epoch();
     // Claim user priority immediately (cancelling any active background wake so a real user
     // message never stalls behind a `<monitor-event>`), WITHOUT overwriting `wake_cancel`!
     let _user_guard = UserPromptSlotGuard::acquire(turn_ctrl.clone());
@@ -1272,27 +1309,47 @@ pub(crate) async fn handle_prompt(
 
     let (turn_res, usage_snapshot) = {
         let mut fh_guard = handle.lock().await;
-        // Install `user_cancel` only after acquiring the lock so `Ctrl+C` always targets the
-        // actual active turn and can never clobber an in-flight background wake's cancel token.
-        turn_ctrl
-            .borrow_mut()
-            .set_user_cancel(Some(cancel.clone()));
-        broadcast_freehand_queue_changed(
-            &agent.gateway,
-            &sid,
-            prompt_id.clone(),
-            Some(user_text.clone()),
-            Some("prompt".to_string()),
-        )
-        .await;
-        let res = fh_guard
-            .run_user_turn(&user_text, max_rounds, cancel.clone(), |ev| {
-                let _ = ev_tx.send(ev);
-            })
+        // If the user hit Ctrl+C while this prompt was waiting for a preempted wake to unwind,
+        // honour the cancellation immediately instead of starting a new turn.
+        if turn_ctrl.borrow().cancel_epoch() != prompt_start_epoch {
+            cancel.cancel();
+            let usage = build_prompt_usage(&fh_guard);
+            (
+                Ok(crate::freehand::runtime::TurnOutcome {
+                    session_id: fh_guard.session_id.clone(),
+                    reply: String::new(),
+                    turns_total: fh_guard.meta.turn,
+                    input_tokens: fh_guard.meta.input_tokens,
+                    output_tokens: fh_guard.meta.output_tokens,
+                    last_context_tokens: fh_guard.meta.last_context_tokens,
+                    transcript_edits: fh_guard.meta.transcript_edits,
+                    hit_max_rounds: false,
+                }),
+                usage,
+            )
+        } else {
+            // Install `user_cancel` only after acquiring the lock so `Ctrl+C` always targets the
+            // actual active turn and can never clobber an in-flight background wake's cancel token.
+            turn_ctrl
+                .borrow_mut()
+                .set_user_cancel(Some(cancel.clone()));
+            broadcast_freehand_queue_changed(
+                &agent.gateway,
+                &sid,
+                prompt_id.clone(),
+                Some(user_text.clone()),
+                Some("prompt".to_string()),
+            )
             .await;
-        let usage = build_prompt_usage(&fh_guard);
-        turn_ctrl.borrow_mut().set_user_cancel(None);
-        (res, usage)
+            let res = fh_guard
+                .run_user_turn(&user_text, max_rounds, cancel.clone(), |ev| {
+                    let _ = ev_tx.send(ev);
+                })
+                .await;
+            let usage = build_prompt_usage(&fh_guard);
+            turn_ctrl.borrow_mut().set_user_cancel(None);
+            (res, usage)
+        }
     };
     drop(ev_tx);
     let _ = pump_task.await;

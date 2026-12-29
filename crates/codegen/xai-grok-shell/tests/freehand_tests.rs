@@ -936,14 +936,27 @@ fn session_turn_control_drops_pre_cancel_wakes_and_prioritizes_user_prompt() {
     //    cannot steal the lock ahead of the user.
     let running_wake = CancellationToken::new();
     ctrl.set_wake_cancel(Some(running_wake.clone()));
+    let idle_notify = ctrl.user_idle_notifier();
     ctrl.begin_user_prompt();
     assert!(
         running_wake.is_cancelled(),
         "incoming user prompt must preempt and cancel any running background wake"
     );
     assert!(ctrl.has_pending_user_prompt());
-    ctrl.end_user_prompt();
-    assert!(!ctrl.has_pending_user_prompt());
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let waiter = idle_notify.notified();
+        tokio::pin!(waiter);
+        waiter.as_mut().enable();
+        ctrl.end_user_prompt();
+        assert!(!ctrl.has_pending_user_prompt());
+        tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .expect("user_idle notifier must fire when user prompt completes");
+    });
 }
 
 #[test]
