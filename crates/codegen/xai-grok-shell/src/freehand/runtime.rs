@@ -1101,6 +1101,21 @@ impl FreehandAgent {
                     self.items.push(user_text_item(&msg));
                 }
             }
+            if let Some(ref tk) = self.toolkit {
+                for msg in tk.drain_mid_turn_monitor_events() {
+                    let _ = append_journal_event(
+                        &self.session_dir,
+                        &json!({
+                            "ts": Utc::now().timestamp_millis() as f64 / 1000.0,
+                            "turn": self.meta.turn,
+                            "kind": "user",
+                            "text": msg,
+                            "context_only": true,
+                        }),
+                    );
+                    self.items.push(user_text_item(&msg));
+                }
+            }
             self.save_transcript(false)?;
             self.save_meta()?;
             round += 1;

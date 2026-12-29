@@ -223,6 +223,7 @@ fn is_user_start(item: &Value) -> bool {
     let trimmed = text.trim_start();
     !trimmed.starts_with("[harness]")
         && !trimmed.starts_with("<system-reminder>")
+        && !trimmed.starts_with("<monitor-event")
         && !is_compaction_summary_text(trimmed)
 }
 
