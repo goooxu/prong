@@ -361,7 +361,7 @@ impl FreehandSessionHost {
                 // Real user prompts always take priority over background wakes: instead of
                 // dropping a completion wake that arrives mid-turn, park until user turns finish
                 // (still dropping immediately if the user hits Ctrl+C).
-                let mut fh_guard = loop {
+                let fh_guard_opt = loop {
                     if lifetime.is_cancelled() {
                         break None;
                     }
@@ -415,7 +415,7 @@ impl FreehandSessionHost {
                     }
                     break Some(guard);
                 };
-                let Some(ref mut fh_guard) = fh_guard else {
+                let Some(mut fh_guard) = fh_guard_opt else {
                     if lifetime.is_cancelled() {
                         break;
                     }
