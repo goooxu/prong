@@ -32,11 +32,12 @@ impl AgentView {
         if key.code == KeyCode::Esc {
             return self.handle_card_esc();
         }
-        let perm_content_w = self
-            .pane_areas
-            .prompt
-            .width
-            .saturating_sub(QUESTION_VIEW_HPAD) as usize;
+        let prompt_w = if self.pane_areas.prompt.width > 0 {
+            self.pane_areas.prompt.width
+        } else {
+            crossterm::terminal::size().map(|(w, _)| w).unwrap_or(80)
+        };
+        let perm_content_w = prompt_w.saturating_sub(QUESTION_VIEW_HPAD) as usize;
         let Some(perm) = self.permission_queue.front_mut() else {
             return InputOutcome::Unchanged;
         };

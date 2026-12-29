@@ -256,10 +256,32 @@ impl PermissionViewState {
         .unwrap_or(current)
     }
 
+    pub fn classifier_reason(&self) -> Option<&str> {
+        self.request
+            .request
+            .meta
+            .as_ref()?
+            .get(xai_grok_workspace::permission::CLASSIFIER_REASON_META_KEY)?
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
     pub fn has_collapsible_bash(&self, content_w: usize) -> bool {
-        self.bash_command_raw.as_deref().is_some_and(|raw| {
-            count_raw_bash_rows(raw, content_w, PERMISSION_COLLAPSED_ROWS + 1)
-                > PERMISSION_COLLAPSED_ROWS
+        let cap = if self.classifier_reason().is_some() {
+            PERMISSION_REASON_COLLAPSED_BASH_ROWS
+        } else {
+            PERMISSION_COLLAPSED_ROWS
+        };
+        self.bash_command_raw
+            .as_deref()
+            .is_some_and(|raw| count_raw_bash_rows(raw, content_w, cap + 1) > cap)
+    }
+
+    pub fn has_collapsible_classifier_reason(&self, content_w: usize) -> bool {
+        self.classifier_reason().is_some_and(|reason| {
+            char_wrap_row_count(&format!("Why: {reason}"), content_w)
+                > PERMISSION_REASON_MAX_COLLAPSED_ROWS
         })
     }
 
@@ -270,7 +292,9 @@ impl PermissionViewState {
             .iter()
             .any(|o| o.option_id.0.as_ref() == ALLOW_EDITS_SESSION_OPTION_ID);
         let mcp_args = !self.description.is_empty() && !has_bash_body && !is_edit_prompt;
-        mcp_args || self.has_collapsible_bash(content_w)
+        mcp_args
+            || self.has_collapsible_bash(content_w)
+            || self.has_collapsible_classifier_reason(content_w)
     }
 }
 
@@ -305,6 +329,7 @@ pub fn permission_chrome_height_pub(
 }
 
 fn permission_chrome_height(state: &PermissionViewState, content_w: usize) -> u16 {
+    let reason_line_count = classifier_reason_visible_rows(state, content_w).min(u16::MAX as usize) as u16;
     let (bash_rows, bash_indicator) = bash_visible_rows(state, content_w);
     let bash_line_count = bash_rows
         .saturating_add(bash_indicator as usize)
@@ -314,6 +339,7 @@ fn permission_chrome_height(state: &PermissionViewState, content_w: usize) -> u1
         h += 1;
     }
     h += 1;
+    h = h.saturating_add(reason_line_count);
     h = h.saturating_add(bash_line_count);
     let (args_rows, indicator) = mcp_args_visible_rows(state, content_w);
     let args_rows = args_rows
@@ -346,6 +372,51 @@ pub fn permission_view_height(state: &PermissionViewState, screen_h: u16, conten
 }
 
 pub const PERMISSION_COLLAPSED_ROWS: usize = 5;
+/// When an Auto-review classifier reason is shown at the top of a permission prompt, fold the raw
+/// bash command to 1 line by default (expandable with `Ctrl-F`) so the user reads the reason first.
+const PERMISSION_REASON_COLLAPSED_BASH_ROWS: usize = 1;
+const PERMISSION_REASON_MAX_COLLAPSED_ROWS: usize = 3;
+
+fn classifier_reason_visible_rows(state: &PermissionViewState, content_w: usize) -> usize {
+    let Some(reason) = state.classifier_reason() else {
+        return 0;
+    };
+    let formatted = format!("Why: {reason}");
+    let total = char_wrap_row_count(&formatted, content_w);
+    if state.args_expanded {
+        total
+    } else {
+        total.min(PERMISSION_REASON_MAX_COLLAPSED_ROWS)
+    }
+}
+
+fn build_classifier_reason_lines(
+    state: &PermissionViewState,
+    theme: &Theme,
+    content_w: usize,
+) -> Vec<Line<'static>> {
+    let Some(reason) = state.classifier_reason() else {
+        return Vec::new();
+    };
+    let max_rows = if state.args_expanded {
+        usize::MAX
+    } else {
+        PERMISSION_REASON_MAX_COLLAPSED_ROWS
+    };
+    let label_style = Style::default()
+        .fg(theme.warning)
+        .add_modifier(Modifier::BOLD);
+    let body_style = Style::default().fg(theme.warning);
+    let mut lines = char_wrap_spans(
+        vec![
+            Span::styled("Why: ".to_owned(), label_style),
+            Span::styled(reason.to_owned(), body_style),
+        ],
+        content_w,
+    );
+    lines.truncate(max_rows);
+    lines
+}
 
 fn mcp_args_visible_rows(state: &PermissionViewState, content_w: usize) -> (usize, bool) {
     let total: usize = state
@@ -367,6 +438,13 @@ fn bash_visible_rows(state: &PermissionViewState, content_w: usize) -> (usize, b
         };
         if state.args_expanded {
             return (count_raw_bash_rows(raw, content_w, usize::MAX), false);
+        }
+        if state.classifier_reason().is_some() {
+            let capped = count_raw_bash_rows(raw, content_w, PERMISSION_REASON_COLLAPSED_BASH_ROWS + 1);
+            if capped > PERMISSION_REASON_COLLAPSED_BASH_ROWS {
+                return (PERMISSION_REASON_COLLAPSED_BASH_ROWS, true);
+            }
+            return (capped, false);
         }
         let capped = count_raw_bash_rows(raw, content_w, PERMISSION_COLLAPSED_ROWS + 1);
         if capped > PERMISSION_COLLAPSED_ROWS {
@@ -486,17 +564,16 @@ pub fn render_permission_view(
 
     let (bash_rows, bash_indicator) = bash_visible_rows(state, content_width as usize);
     let mut bash_lines: Vec<Line<'_>> =
-        if state.bash_highlights.is_some() || state.bash_command_raw.is_some() {
-            build_permission_bash_lines(
-                state.bash_command_raw.as_deref(),
-                content_width as usize,
-                bash_rows,
-            )
-        } else if let Some(ref scope) = state.mcp_scope {
-            build_mcp_scope_lines(scope, theme, content_width as usize)
-        } else {
-            Vec::new()
-        };
+        build_classifier_reason_lines(state, theme, content_width as usize);
+    if state.bash_highlights.is_some() || state.bash_command_raw.is_some() {
+        bash_lines.extend(build_permission_bash_lines(
+            state.bash_command_raw.as_deref(),
+            content_width as usize,
+            bash_rows,
+        ));
+    } else if let Some(ref scope) = state.mcp_scope {
+        bash_lines.extend(build_mcp_scope_lines(scope, theme, content_width as usize));
+    }
     if bash_indicator {
         bash_lines.push(truncation_indicator_line(theme));
     }
@@ -3033,5 +3110,41 @@ mod tests {
                 "must not soft-break at && for display: {rows:?}"
             );
         }
+    }
+
+    #[test]
+    fn classifier_reason_renders_why_line_and_collapses_bash_to_one_row() {
+        let mut state = long_bash_state();
+        let mut meta = serde_json::Map::new();
+        meta.insert(
+            xai_grok_workspace::permission::CLASSIFIER_REASON_META_KEY.to_owned(),
+            serde_json::Value::String("Runs benchmark code from an external archive.".to_owned()),
+        );
+        state.request.request.meta = Some(meta);
+
+        assert_eq!(
+            state.classifier_reason(),
+            Some("Runs benchmark code from an external archive.")
+        );
+        let (rows, truncated) = bash_visible_rows(&state, 80);
+        assert_eq!(rows, 1, "bash preview should fold to 1 line when classifier reason is shown");
+        assert!(truncated, "multi-line bash should advertise expand indicator");
+
+        let area = Rect::new(0, 0, 80, 14);
+        let mut buf = Buffer::empty(area);
+        let theme = Theme::current();
+        render_permission_view(&mut buf, area, &state, "", None, None, &theme, true);
+        let rendered: String = (0..area.height)
+            .map(|y| {
+                (0..area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            rendered.contains("Why: Runs benchmark code from an external archive."),
+            "permission prompt must render classifier reason prominently:\n{rendered}"
+        );
     }
 }

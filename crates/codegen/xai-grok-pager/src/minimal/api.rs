@@ -858,6 +858,12 @@ pub fn active_session_mode_label() -> &'static str {
     xai_grok_shell::freehand::effective_session_mode_fast(None).as_str()
 }
 
+/// Keep `agent.pane_areas.prompt` synced with Minimal's rendered modal rect so key handlers
+/// (like `Ctrl-F` expand/collapse on long bash permission prompts) measure against the real width.
+pub fn set_prompt_pane_area(agent: &mut AgentView, area: ratatui::layout::Rect) {
+    agent.pane_areas.prompt = area;
+}
+
 /// True when Prong is running on the flat-session FreeHand runtime (default `Prong` mode or `--freehand`).
 pub fn is_freehand_session_mode() -> bool {
     xai_grok_shell::freehand::effective_session_mode_fast(None).uses_freehand_runtime()

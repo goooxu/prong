@@ -1366,6 +1366,104 @@ async fn classifier_query_sends_low_effort_and_falls_back_on_http_422() {
     assert!(out2.contains("\"shouldBlock\":false"));
 }
 
+#[tokio::test]
+async fn classifier_query_retries_transient_transport_429_5xx_and_empty_sse_like_grok() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use xai_grok_shell::freehand::runtime::{
+        ClassifierQueryHints, call_responses_classifier_query,
+    };
+    use xai_grok_workspace::permission::{ClassifierMessage, ClassifierMessageRole};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = Arc::clone(&hits);
+
+    let srv = tokio::spawn(async move {
+        for _ in 0..5 {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let n = hits_srv.fetch_add(1, Ordering::SeqCst);
+            match n {
+                0 => {
+                    // Immediate connection drop (transport error).
+                    drop(sock);
+                }
+                1 => {
+                    let resp = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Type: application/json\r\nContent-Length: 42\r\nConnection: close\r\n\r\n{\"error\":{\"message\":\"rate limit exceeded\"}}";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                }
+                2 => {
+                    let resp = "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 0\r\nContent-Type: text/plain\r\nContent-Length: 11\r\nConnection: close\r\n\r\nunavailable";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                }
+                3 => {
+                    // Empty HTTP 200 SSE stream.
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                }
+                _ => {
+                    let sse = concat!(
+                        "data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"{\\\"shouldBlock\\\":false,\\\"reason\\\":\\\"safe\\\"}\"}]}]}}\n\n",
+                        "data: [DONE]\n\n"
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        sse.len(),
+                        sse
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                }
+            }
+        }
+    });
+
+    let mut ep = sample_endpoint();
+    ep.base_url = format!("http://{addr}/v1");
+    ep.api_key = None;
+
+    let http = reqwest::Client::new();
+    let msgs = vec![
+        ClassifierMessage {
+            role: ClassifierMessageRole::System,
+            text: "classify".into(),
+        },
+        ClassifierMessage {
+            role: ClassifierMessageRole::User,
+            text: "python3 quick_status.py".into(),
+        },
+    ];
+    let schema = json!({"type": "object"});
+    let mut hints = ClassifierQueryHints::default();
+
+    let out = call_responses_classifier_query(
+        &http,
+        &ep,
+        &msgs,
+        &schema,
+        Some("low"),
+        Some("prong-classifier-retry-1"),
+        &mut hints,
+    )
+    .await
+    .expect("classifier query should recover after transient transport/429/503/empty-SSE failures");
+    let _ = srv.await;
+
+    assert_eq!(hits.load(Ordering::SeqCst), 5);
+    assert!(out.contains("\"shouldBlock\":false"));
+    assert!(hints.json_schema_supported);
+    assert!(hints.reasoning_effort_supported);
+    assert!(hints.streaming_supported);
+}
+
 #[test]
 fn compact_harness_meter_formats_tokens_and_elapsed() {
     use xai_grok_shell::freehand::runtime::{format_compact_elapsed, format_compact_tokens};
@@ -2229,6 +2327,109 @@ fn auto_mode_fast_path_allows_typed_task_spawn_but_not_spoofed_access() {
 }
 
 #[test]
+fn auto_mode_deny_instead_of_prompt_denies_interactive_blocks_without_prompting() {
+    use agent_client_protocol as acp;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use xai_grok_workspace::permission::auto_mode::{ClassifierVerdict, FixedClassifier};
+    use xai_grok_workspace::permission::types::{
+        AccessKind, ClientType, Decision, PermissionRequest,
+    };
+    use xai_grok_workspace::permission::spawn_permission_manager_with_pin;
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let local = tokio::task::LocalSet::new();
+    local.block_on(&rt, async {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = xai_grok_paths::AbsPathBuf::new(tmp.path().to_path_buf()).unwrap();
+        let (gw_tx, mut gw_rx) =
+            tokio::sync::mpsc::unbounded_channel::<xai_acp_lib::AcpClientMessage>();
+        let gw = xai_acp_lib::AcpAgentGatewaySender::new(gw_tx);
+        let prompts = Arc::new(AtomicUsize::new(0));
+        let prompts_bg = Arc::clone(&prompts);
+        tokio::task::spawn_local(async move {
+            while let Some(msg) = gw_rx.recv().await {
+                if let xai_acp_lib::AcpClientMessage::RequestPermission(req) = msg {
+                    prompts_bg.fetch_add(1, Ordering::SeqCst);
+                    let _ = req.response_tx.send(Ok(acp::RequestPermissionResponse::new(
+                        acp::RequestPermissionOutcome::Cancelled,
+                    )));
+                }
+            }
+        });
+
+        let (handle, _events) = spawn_permission_manager_with_pin(
+            acp::SessionId::new("deny-instead-test"),
+            gw,
+            cwd,
+            ClientType::GrokPager, // interactive TUI client
+            None,
+            vec![],
+            vec![],
+            false,
+            None,
+            true,
+            None,
+        );
+        handle.set_auto_mode(true);
+        handle.set_classifier(Some(Arc::new(FixedClassifier(ClassifierVerdict::Block))));
+
+        let mk_req = || {
+            PermissionRequest::new(
+                AccessKind::Bash("ssh unknown-host 'hostname'".to_string()),
+                acp::ToolCallUpdate::new(
+                    acp::ToolCallId::new("tc-1"),
+                    acp::ToolCallUpdateFields::new(),
+                ),
+            )
+        };
+
+        // 1. Default (`false`): interactive client escalates to prompt (prompts 0 -> 1).
+        assert!(!handle.auto_deny_instead_of_prompt());
+        let res_default = handle.request(mk_req()).await;
+        assert!(
+            matches!(res_default.decision, Decision::Cancelled),
+            "default interactive block must prompt rather than PolicyDeny, got {:?}",
+            res_default.decision
+        );
+        assert_eq!(prompts.load(Ordering::SeqCst), 1);
+
+        // 2. Enabled (`true`): interactive client returns PolicyDeny with ZERO prompts (up to 3 consecutive).
+        handle.set_auto_deny_instead_of_prompt(true);
+        assert!(handle.auto_deny_instead_of_prompt());
+        for i in 0..3 {
+            let res = handle.request(mk_req()).await;
+            assert!(
+                matches!(res.decision, Decision::PolicyDeny(_)),
+                "denial #{i} with deny_instead_of_prompt=true must return PolicyDeny without prompting, got {:?}",
+                res.decision
+            );
+            assert!(
+                !res.event.as_ref().is_some_and(|e| e.user_prompted),
+                "denial #{i} must not prompt user"
+            );
+        }
+        assert_eq!(
+            prompts.load(Ordering::SeqCst),
+            1,
+            "3 consecutive denials with deny_instead_of_prompt=true must not open any prompt"
+        );
+
+        // 3. 4th consecutive denial hits AUTO_DENY_CONSECUTIVE_LIMIT (3) and escalates to prompt (prompts 1 -> 2).
+        let res_limit = handle.request(mk_req()).await;
+        assert!(
+            matches!(res_limit.decision, Decision::Cancelled),
+            "4th consecutive block must hit circuit-breaker and escalate to prompt, got {:?}",
+            res_limit.decision
+        );
+        assert_eq!(prompts.load(Ordering::SeqCst), 2);
+    });
+}
+
+#[test]
 fn host_scoped_ssh_allow_rule_bypasses_classifier_while_broad_ssh_stays_gated() {
     use xai_grok_workspace::permission::CompiledPolicy;
     use xai_grok_workspace::permission::types::{
@@ -2290,6 +2491,99 @@ fn host_scoped_ssh_allow_rule_bypasses_classifier_while_broad_ssh_stays_gated() 
             "broad pattern {broad_pat} must NOT bypass Auto-review classifier"
         );
     }
+}
+
+#[test]
+fn auto_mode_classifier_reason_forwarded_in_permission_prompt_meta() {
+    use agent_client_protocol as acp;
+    use std::sync::{Arc, Mutex};
+    use xai_grok_workspace::permission::auto_mode::{
+        ClassifierContext, ClassifierOutcome, ClassifierVerdict, PermissionClassifier,
+    };
+    use xai_grok_workspace::permission::types::{
+        AccessKind, CLASSIFIER_REASON_META_KEY, ClientType, PermissionRequest,
+    };
+    use xai_grok_workspace::permission::spawn_permission_manager_with_pin;
+
+    struct ReasonBlockClassifier(&'static str);
+    impl PermissionClassifier for ReasonBlockClassifier {
+        fn classify<'a>(
+            &'a self,
+            _tool_name: &'a str,
+            _access: &'a AccessKind,
+            _access_detail: Option<&'a str>,
+            _context: ClassifierContext,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ClassifierOutcome> + Send + 'a>>
+        {
+            let msg = self.0.to_owned();
+            Box::pin(async move { ClassifierOutcome::llm(ClassifierVerdict::Block, Some(msg)) })
+        }
+    }
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let local = tokio::task::LocalSet::new();
+    local.block_on(&rt, async {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = xai_grok_paths::AbsPathBuf::new(tmp.path().to_path_buf()).unwrap();
+        let (gw_tx, mut gw_rx) =
+            tokio::sync::mpsc::unbounded_channel::<xai_acp_lib::AcpClientMessage>();
+        let gw = xai_acp_lib::AcpAgentGatewaySender::new(gw_tx);
+        let captured_meta: Arc<Mutex<Option<acp::Meta>>> = Arc::new(Mutex::new(None));
+        let captured_bg = Arc::clone(&captured_meta);
+        tokio::task::spawn_local(async move {
+            while let Some(msg) = gw_rx.recv().await {
+                if let xai_acp_lib::AcpClientMessage::RequestPermission(req) = msg {
+                    *captured_bg.lock().unwrap() = req.request.meta.clone();
+                    let _ = req.response_tx.send(Ok(acp::RequestPermissionResponse::new(
+                        acp::RequestPermissionOutcome::Cancelled,
+                    )));
+                }
+            }
+        });
+
+        let (handle, _events) = spawn_permission_manager_with_pin(
+            acp::SessionId::new("reason-meta-test"),
+            gw,
+            cwd,
+            ClientType::GrokPager,
+            None,
+            vec![],
+            vec![],
+            false,
+            None,
+            true,
+            None,
+        );
+        handle.set_auto_mode(true);
+        handle.set_classifier(Some(Arc::new(ReasonBlockClassifier(
+            "Runs benchmark Python code extracted from an external archive.",
+        ))));
+
+        let _ = handle
+            .request(PermissionRequest::new(
+                AccessKind::Bash("ssh 10.0.0.1 'python eval.py'".to_string()),
+                acp::ToolCallUpdate::new(
+                    acp::ToolCallId::new("tc-reason"),
+                    acp::ToolCallUpdateFields::new(),
+                ),
+            ))
+            .await;
+
+        let meta = captured_meta
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("permission prompt must include meta");
+        assert_eq!(
+            meta.get(CLASSIFIER_REASON_META_KEY)
+                .and_then(|v| v.as_str()),
+            Some("Runs benchmark Python code extracted from an external archive."),
+            "classifier reason must be forwarded in RequestPermissionRequest._meta"
+        );
+    });
 }
 
 #[test]
@@ -2944,4 +3238,218 @@ async fn auto_compacts_and_retries_seamlessly_on_server_context_overflow() {
         }),
         "expected overflow compaction event in journal.jsonl"
     );
+}
+
+#[test]
+fn prong_send_subagent_message_wakes_completed_subagent_and_task_resume_from_preserves_history() {
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio_util::sync::CancellationToken;
+    use xai_grok_shell::freehand::SessionMode;
+    use xai_grok_shell::freehand::runtime::FreehandAgent;
+    use xai_grok_shell::freehand::store::create_session_for_mode_in;
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let local = tokio::task::LocalSet::new();
+    local.block_on(&rt, async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen_bodies: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_srv = Arc::clone(&seen_bodies);
+
+        let srv = tokio::spawn(async move {
+            for call_idx in 0..3usize {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut raw = Vec::new();
+                let mut tmp = [0u8; 8192];
+                let mut content_len: Option<usize> = None;
+                let mut header_end: Option<usize> = None;
+                loop {
+                    let n = sock.read(&mut tmp).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let hdr = String::from_utf8_lossy(&raw[..pos]);
+                        for line in hdr.lines() {
+                            if let Some(v) =
+                                line.to_ascii_lowercase().strip_prefix("content-length:")
+                            {
+                                content_len = v.trim().parse::<usize>().ok();
+                            }
+                        }
+                    }
+                    if let (Some(he), Some(cl)) = (header_end, content_len)
+                        && raw.len() >= he + cl
+                    {
+                        break;
+                    }
+                }
+                let body = header_end
+                    .map(|he| String::from_utf8_lossy(&raw[he..]).to_string())
+                    .unwrap_or_default();
+                seen_srv.lock().unwrap().push(body);
+
+                let reply = match call_idx {
+                    0 => "INITIAL_DONE_11",
+                    1 => "WOKEN_ACK_99",
+                    _ => "RESUMED_ACK_77",
+                };
+                let sse = format!(
+                    "data: {{\"type\":\"response.completed\",\"response\":{{\"id\":\"r_{call_idx}\",\"output\":[{{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{{\"type\":\"output_text\",\"text\":\"{reply}\"}}]}}],\"usage\":{{\"input_tokens\":20,\"output_tokens\":4,\"total_tokens\":24}}}}}}\n\ndata: [DONE]\n\n"
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    sse.len(),
+                    sse
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path().join("repo");
+        fs::create_dir_all(&cwd).unwrap();
+        let mut ep = sample_endpoint();
+        ep.base_url = format!("http://{addr}/v1");
+
+        let dir = create_session_for_mode_in(
+            SessionMode::Prong,
+            tmp.path(),
+            &cwd,
+            &ep,
+            false,
+            Some("parent-wake-resume-test"),
+        )
+        .unwrap();
+        let mut parent =
+            FreehandAgent::open_with_mode(dir.clone(), ep, SessionMode::Prong).unwrap();
+        parent
+            .attach_default_prong_toolkit_for_test(true)
+            .await
+            .unwrap();
+
+        // 1. Spawn background subagent A and wait for it to COMPLETE.
+        let spawn_out = parent
+            .exec_prong_tool_for_test(
+                "call-spawn-a",
+                "task",
+                r#"{"description":"worker A","prompt":"INITIAL_TASK_11","run_in_background":true}"#,
+                &CancellationToken::new(),
+            )
+            .await;
+        let subagent_a = spawn_out
+            .lines()
+            .find_map(|l| l.strip_prefix("subagent_id:"))
+            .expect("subagent_id in spawn output")
+            .trim()
+            .to_string();
+
+        let wait_a1 = parent
+            .exec_prong_tool_for_test(
+                "call-wait-a1",
+                "get_task_output",
+                &json!({"task_ids": [&subagent_a], "timeout_ms": 10000}).to_string(),
+                &CancellationToken::new(),
+            )
+            .await;
+        assert!(
+            wait_a1.contains("INITIAL_DONE_11"),
+            "subagent A must complete first turn: {wait_a1}"
+        );
+        assert!(
+            dir.join("subagents")
+                .join(&subagent_a)
+                .join("transcript.json")
+                .is_file(),
+            "completed subagent session must persist under <parent_session_dir>/subagents/<id>/"
+        );
+
+        // 2. Send follow-up message to COMPLETED subagent A via `send_subagent_message` -> wakes in place!
+        let wake_out = parent
+            .exec_prong_tool_for_test(
+                "call-wake-a",
+                "send_subagent_message",
+                &json!({"subagent_id": &subagent_a, "text": "WAKE_FOLLOWUP_99"}).to_string(),
+                &CancellationToken::new(),
+            )
+            .await;
+        assert!(
+            wake_out.contains("Message accepted"),
+            "send_subagent_message must wake completed subagent A in place, got: {wake_out}"
+        );
+
+        let wait_a2 = parent
+            .exec_prong_tool_for_test(
+                "call-wait-a2",
+                "get_task_output",
+                &json!({"task_ids": [&subagent_a], "timeout_ms": 10000}).to_string(),
+                &CancellationToken::new(),
+            )
+            .await;
+        assert!(
+            wait_a2.contains("WOKEN_ACK_99"),
+            "woken subagent A must finish follow-up turn: {wait_a2}"
+        );
+
+        // 3. Resume completed subagent A into a new subagent B via `task(resume_from=...)`.
+        let spawn_b = parent
+            .exec_prong_tool_for_test(
+                "call-spawn-b",
+                "task",
+                &json!({
+                    "description": "worker B resumed from A",
+                    "prompt": "RESUME_FOLLOWUP_77",
+                    "resume_from": &subagent_a,
+                    "run_in_background": true
+                })
+                .to_string(),
+                &CancellationToken::new(),
+            )
+            .await;
+        let subagent_b = spawn_b
+            .lines()
+            .find_map(|l| l.strip_prefix("subagent_id:"))
+            .expect("subagent_id for resumed worker B")
+            .trim()
+            .to_string();
+        let wait_b = parent
+            .exec_prong_tool_for_test(
+                "call-wait-b",
+                "get_task_output",
+                &json!({"task_ids": [&subagent_b], "timeout_ms": 10000}).to_string(),
+                &CancellationToken::new(),
+            )
+            .await;
+        assert!(
+            wait_b.contains("RESUMED_ACK_77"),
+            "resumed subagent B must complete cleanly: {wait_b}"
+        );
+
+        let _ = srv.await;
+        let bodies = seen_bodies.lock().unwrap().clone();
+        assert_eq!(bodies.len(), 3);
+        assert!(
+            bodies[1].contains("INITIAL_TASK_11")
+                && bodies[1].contains("INITIAL_DONE_11")
+                && bodies[1].contains("WAKE_FOLLOWUP_99"),
+            "woken subagent A must carry prior conversation + wake message"
+        );
+        assert!(
+            bodies[2].contains("INITIAL_TASK_11")
+                && bodies[2].contains("WAKE_FOLLOWUP_99")
+                && bodies[2].contains("WOKEN_ACK_99")
+                && bodies[2].contains("RESUME_FOLLOWUP_77"),
+            "task(resume_from=A) subagent B must inherit A's full persisted transcript"
+        );
+    });
 }

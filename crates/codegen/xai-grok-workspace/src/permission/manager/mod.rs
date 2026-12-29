@@ -72,6 +72,10 @@ pub enum PermissionHandle {
         /// True when the installed auto classifier has a live `ClassifyTextFn` (session sampling side-query).
         /// False for heuristic-only fallbacks.
         side_query_wired: Arc<AtomicBool>,
+        /// When true, interactive sessions treat classifier `Block` verdicts as deny-and-continue
+        /// (`Decision::PolicyDeny`) instead of immediately escalating to a modal prompt (up to the
+        /// consecutive/total denial circuit-breakers). Defaults to `false` (upstream behavior).
+        auto_deny_instead_of_prompt: Arc<AtomicBool>,
         /// Managed-policy pin cached at spawn.
         /// When `Some`, the agent re-clamps every client-supplied yolo to non-yolo; `None` means no pin.
         yolo_pin: Option<&'static str>,
@@ -180,6 +184,28 @@ impl PermissionHandle {
         } = self
         {
             side_query_wired.store(wired, Ordering::Relaxed);
+        }
+    }
+
+    /// Control whether interactive Auto-mode classifier `Block` verdicts return `PolicyDeny`
+    /// (guiding the model to try a safer alternative) instead of prompting the user immediately.
+    pub fn set_auto_deny_instead_of_prompt(&self, enabled: bool) {
+        if let PermissionHandle::Actor {
+            auto_deny_instead_of_prompt,
+            ..
+        } = self
+        {
+            auto_deny_instead_of_prompt.store(enabled, Ordering::Relaxed);
+        }
+    }
+
+    pub fn auto_deny_instead_of_prompt(&self) -> bool {
+        match self {
+            PermissionHandle::AllowAll => false,
+            PermissionHandle::Actor {
+                auto_deny_instead_of_prompt,
+                ..
+            } => auto_deny_instead_of_prompt.load(Ordering::Relaxed),
         }
     }
 
@@ -445,6 +471,8 @@ pub fn spawn_permission_manager_with_pin(
     let auto_state = Arc::new(AtomicBool::new(seed_auto));
     let auto_state_actor = auto_state.clone();
     let side_query_wired = Arc::new(AtomicBool::new(false));
+    let auto_deny_instead_of_prompt = Arc::new(AtomicBool::new(false));
+    let auto_deny_instead_of_prompt_actor = auto_deny_instead_of_prompt.clone();
     let in_flight = Arc::new(AtomicUsize::new(0));
     let in_flight_actor = in_flight.clone();
     let user_prompt_notify = Arc::new(Mutex::new(None::<mpsc::UnboundedSender<()>>));
@@ -729,6 +757,7 @@ pub fn spawn_permission_manager_with_pin(
                         policy_forced_prompt || shell_forced_prompt || hook_forced_prompt;
                     let mut auto_forced_prompt = false;
                     let mut auto_prompt_reason: Option<&'static str> = None;
+                    let mut auto_classifier_reason: Option<String> = None;
 
                     if let Some(Decision::Reject(reason)) = policy_decision {
                         tracing::info!(
@@ -969,7 +998,9 @@ pub fn spawn_permission_manager_with_pin(
                                         }
                                     }
                                     ClassifierVerdict::Block
-                                        if client_type.can_present_permission_prompt() =>
+                                        if client_type.can_present_permission_prompt()
+                                            && !auto_deny_instead_of_prompt_actor
+                                                .load(Ordering::Relaxed) =>
                                     {
                                         tracing::info!(
                                             tool = %tool_name,
@@ -977,6 +1008,10 @@ pub fn spawn_permission_manager_with_pin(
                                         );
                                         auto_forced_prompt = true;
                                         auto_prompt_reason = Some(reasons::AUTO_CLASSIFIER_DENY);
+                                        auto_classifier_reason = outcome
+                                            .as_ref()
+                                            .and_then(|o| o.reason())
+                                            .map(str::to_owned);
                                     }
                                     ClassifierVerdict::Block
                                         if auto_consecutive_denials
@@ -1030,6 +1065,10 @@ pub fn spawn_permission_manager_with_pin(
                                         );
                                         auto_forced_prompt = true;
                                         auto_prompt_reason = Some(reasons::AUTO_DENIAL_LIMIT);
+                                        auto_classifier_reason = outcome
+                                            .as_ref()
+                                            .and_then(|o| o.reason())
+                                            .map(str::to_owned);
                                     }
                                     ClassifierVerdict::Unavailable if is_timeout => {
                                         tracing::info!(
@@ -1038,6 +1077,8 @@ pub fn spawn_permission_manager_with_pin(
                                         );
                                         auto_forced_prompt = true;
                                         auto_prompt_reason = Some(reasons::AUTO_CLASSIFIER_TIMEOUT);
+                                        auto_classifier_reason =
+                                            Some("Auto-review classifier timed out".to_owned());
                                     }
                                     ClassifierVerdict::Unavailable => {
                                         tracing::info!(
@@ -1047,6 +1088,8 @@ pub fn spawn_permission_manager_with_pin(
                                         auto_forced_prompt = true;
                                         auto_prompt_reason =
                                             Some(reasons::AUTO_CLASSIFIER_UNAVAILABLE);
+                                        auto_classifier_reason =
+                                            Some("Auto-review classifier unavailable".to_owned());
                                     }
                                 }
                             }
@@ -1337,7 +1380,7 @@ pub fn spawn_permission_manager_with_pin(
                         }
                     }
                     let prompt_outcome = tokio::select! {
-                        outcome = prompter.request(&access, &tool_call_update, protected_edit, hook_ask.as_ref()) => outcome,
+                        outcome = prompter.request(&access, &tool_call_update, protected_edit, hook_ask.as_ref(), auto_classifier_reason.as_deref()) => outcome,
                         _ = respond_to.closed() => PromptOutcome::Cancelled,
                     };
                     // A subagent message or a plain tool has no grant store: every "always" answer holds for this call only.
@@ -1469,6 +1512,7 @@ pub fn spawn_permission_manager_with_pin(
             yolo_state,
             auto_state,
             side_query_wired,
+            auto_deny_instead_of_prompt,
             yolo_pin,
             deny_read_globs: Arc::new(deny_read_globs),
             in_flight,
@@ -2197,6 +2241,7 @@ mod tests {
             yolo_state: Arc::new(AtomicBool::new(false)),
             auto_state: Arc::new(AtomicBool::new(false)),
             side_query_wired: Arc::new(AtomicBool::new(false)),
+            auto_deny_instead_of_prompt: Arc::new(AtomicBool::new(false)),
             yolo_pin: None,
             deny_read_globs: Arc::new(vec![]),
             in_flight: Arc::new(AtomicUsize::new(0)),

@@ -52,10 +52,13 @@ pub(super) fn todo_panel_height(
 pub(super) fn render_todo_panel(
     buf: &mut Buffer,
     area: Rect,
-    theme: &Theme,
+    _theme: &Theme,
     lines: &[Line<'static>],
 ) {
-    buf.set_style(area, theme.muted().bg(Color::Reset));
+    // Do NOT pre-paint `theme.muted()` onto `area`: on Minimal's terminal-native palette,
+    // `muted()` sets `Modifier::DIM`, and `Buffer::set_line()` uses `Style::patch()`, which
+    // would bleed `DIM` onto bright `Pending` and bold `InProgress` rows.
+    buf.set_style(area, Style::default().bg(Color::Reset));
     for (i, line) in lines.iter().enumerate() {
         let y = area.y + i as u16;
         if y >= area.y + area.height {
@@ -254,6 +257,67 @@ mod tests {
             line_text(overflow).contains("ctrl+t"),
             "overflow row advertises the expand chord: {:?}",
             line_text(overflow)
+        );
+    }
+
+    #[test]
+    fn render_todo_panel_does_not_bleed_dim_into_pending_or_in_progress_rows() {
+        let mut a = agent();
+        a.todo.update_todos(vec![
+            todo("done item", TodoStatus::Completed),
+            todo("active item", TodoStatus::InProgress),
+            todo("pending item", TodoStatus::Pending),
+        ]);
+        let mut theme = Theme::current();
+        // Simulate Minimal's terminal-native palette where `muted()` uses `Modifier::DIM`.
+        theme.gray = Color::Reset;
+        let lines: Vec<Line<'static>> = a
+            .todo
+            .todos()
+            .iter()
+            .map(|t| {
+                let (glyph, style) = match t.status {
+                    TodoStatus::Pending => ("\u{25a1}", Style::default().fg(theme.text_primary)),
+                    TodoStatus::InProgress => (
+                        "\u{25b6}",
+                        Style::default()
+                            .fg(theme.warning)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    TodoStatus::Completed => (xai_grok_pager::glyphs::check_mark(), theme.muted()),
+                    TodoStatus::Cancelled => (
+                        xai_grok_pager::glyphs::ballot_x(),
+                        theme.muted().add_modifier(Modifier::CROSSED_OUT),
+                    ),
+                };
+                Line::from(vec![
+                    Span::styled(format!("{glyph} "), style),
+                    Span::styled(t.content.clone(), style),
+                ])
+            })
+            .collect();
+
+        let area = Rect::new(0, 0, 40, 3);
+        let mut buf = Buffer::empty(area);
+        render_todo_panel(&mut buf, area, &theme, &lines);
+
+        // Row 0: Completed -> stays DIM via `theme.muted()`.
+        assert!(
+            buf[(2, 0)].modifier.contains(Modifier::DIM),
+            "completed row should stay dimmed"
+        );
+        // Row 1: InProgress -> BOLD, NOT DIM.
+        assert!(
+            buf[(2, 1)].modifier.contains(Modifier::BOLD)
+                && !buf[(2, 1)].modifier.contains(Modifier::DIM),
+            "in-progress row must be bold and not dimmed, got {:?}",
+            buf[(2, 1)].modifier
+        );
+        // Row 2: Pending -> normal text_primary, NOT DIM.
+        assert!(
+            !buf[(2, 2)].modifier.contains(Modifier::DIM),
+            "pending row must not inherit DIM from panel background, got {:?}",
+            buf[(2, 2)].modifier
         );
     }
 }

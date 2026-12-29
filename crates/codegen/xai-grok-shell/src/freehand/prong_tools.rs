@@ -13,8 +13,11 @@ use crate::freehand::FreehandEndpointConfig;
 use crate::freehand::runtime::{
     ClassifierQueryHints, FreehandAgent, call_responses_classifier_query,
 };
-use crate::freehand::store::{create_session_for_mode_in, extract_item_text};
-use crate::freehand::{SessionMode, flat_sessions_root_for};
+use crate::freehand::store::{
+    atomic_write_json, create_session_for_mode_in, extract_item_text, read_transcript_items,
+    validate_session_id,
+};
+use crate::freehand::SessionMode;
 use crate::session::acp_conversion::{acp_plan_update, acp_tool_update};
 use xai_grok_workspace::resolution as permission_resolution;
 use agent_client_protocol::{self as acp, Client as _};
@@ -653,6 +656,7 @@ impl ProngToolkit {
         let sub_event_tx = sub_sender.event_sender();
         let runner = ProngChildRunner {
             parent_session_id: opts.session_id.clone(),
+            parent_session_dir: opts.session_dir.clone(),
             gateway: opts.gateway.clone(),
             wake_tx: opts.wake_tx.clone(),
             cwd: opts.cwd.clone(),
@@ -1179,6 +1183,7 @@ fn wire_responses_auto_classifier(
     endpoint: Arc<RwLock<FreehandEndpointConfig>>,
 ) {
     let auto_cfg = crate::util::config::resolve_auto_mode_config_from_disk();
+    permissions.set_auto_deny_instead_of_prompt(auto_cfg.deny_instead_of_prompt.unwrap_or(false));
     let (prompt_type, classifier_effort) =
         crate::util::config::auto_mode_classifier_defaults(&auto_cfg, true);
     let classifier_effort_str: Option<String> =
@@ -1369,6 +1374,7 @@ async fn emit_xai_session_notification(
 
 struct ProngChildRunner {
     parent_session_id: acp::SessionId,
+    parent_session_dir: PathBuf,
     gateway: Option<GatewaySender>,
     wake_tx: Option<mpsc::UnboundedSender<BackgroundWakeEvent>>,
     cwd: PathBuf,
@@ -1388,8 +1394,9 @@ impl ChildRunner for ProngChildRunner {
 
     fn run(&self, req: ChildRunRequest<Self::Control>) -> Self::RunFuture {
         let parent_sid = self.parent_session_id.clone();
+        let parent_session_dir = self.parent_session_dir.clone();
         let gateway = self.gateway.clone();
-        let cwd = self.cwd.clone();
+        let default_cwd = self.cwd.clone();
         let endpoint_arc = self.endpoint.clone();
         let permissions = self.permissions.clone();
         let next_depth = self.parent_depth.saturating_add(1);
@@ -1408,56 +1415,17 @@ impl ChildRunner for ProngChildRunner {
             let context_window_tokens = ep.context_window.unwrap_or(0);
             let inbox = ChildMessageInbox::default();
             let live_stats = Arc::new(parking_lot::Mutex::new(ChildLiveStats::default()));
+            let is_wake = req.wake_origin.is_some();
+            let resume_from = req.request.resume_from.clone();
+            let cwd = req
+                .request
+                .cwd
+                .as_deref()
+                .map(PathBuf::from)
+                .filter(|p| p.is_dir())
+                .unwrap_or(default_cwd);
 
-            let _ = req
-                .reporter
-                .started(
-                    xai_grok_tools::implementations::grok_build::task::coordinator::StartedChild {
-                        child_session_id: child_sid.clone(),
-                        persona: Some(subagent_type.clone()),
-                        resumed_from: None,
-                        child_cwd: cwd.to_string_lossy().to_string(),
-                        worktree_path: None,
-                        effective_model_id: ep.model.clone(),
-                        definition_background: false,
-                        control: ProngChildControl {
-                            cancel: cancel.clone(),
-                            inbox: inbox.clone(),
-                            live_stats: live_stats.clone(),
-                        },
-                    },
-                )
-                .await;
-
-            // Emit `SubagentSpawned` BEFORE launching the child so Minimal TUI renders
-            // the live `Subagent running: <description>` card and routes nested child tool updates.
-            if let Some(ref gw) = gateway {
-                emit_xai_session_notification(
-                    gw,
-                    &parent_sid,
-                    XaiUpdate::SubagentSpawned {
-                        subagent_id: subagent_id.clone(),
-                        attempt_id: attempt_id.clone(),
-                        parent_session_id: parent_sid.0.to_string(),
-                        parent_prompt_id: None,
-                        child_session_id: child_sid.clone(),
-                        subagent_type: subagent_type.clone(),
-                        description: description.clone(),
-                        effective_context_source: Some("new".to_string()),
-                        context_normalized: false,
-                        capability_mode: None,
-                        persona: Some(subagent_type.clone()),
-                        role: None,
-                        model: Some(ep.model.clone()),
-                        resumed_from: None,
-                        workflow_run_id: None,
-                        agent_address: req.agent_address.as_ref().map(ToString::to_string),
-                    },
-                )
-                .await;
-            }
-
-            let finish_failed = |err_msg: String, cancelled: bool| {
+            let finish_failed = |err_msg: String, cancelled: bool, spawned_emitted: bool| {
                 let gw = gateway.clone();
                 let parent_sid = parent_sid.clone();
                 let subagent_id = subagent_id.clone();
@@ -1466,7 +1434,7 @@ impl ChildRunner for ProngChildRunner {
                 let subagent_type = subagent_type.clone();
                 async move {
                     let duration_ms = started.elapsed().as_millis() as u64;
-                    if let Some(ref gw) = gw {
+                    if spawned_emitted && let Some(ref gw) = gw {
                         emit_xai_session_notification(
                             gw,
                             &parent_sid,
@@ -1504,42 +1472,138 @@ impl ChildRunner for ProngChildRunner {
                 }
             };
 
-            // Create ephemeral child session directory under ~/.prong/sessions/.subagents/
-            let sub_root = flat_sessions_root_for(SessionMode::Prong).join(".subagents");
-            let session_dir = match create_session_for_mode_in(
-                SessionMode::Prong,
-                &sub_root,
-                &cwd,
-                &ep,
-                false,
-                Some(&child_sid),
-            ) {
-                Ok(dir) => dir,
-                Err(err) => {
-                    return finish_failed(format!("failed creating subagent session: {err}"), false)
-                        .await;
-                }
-            };
-
-            let mut child_agent =
-                match FreehandAgent::open_with_mode(session_dir.clone(), ep.clone(), SessionMode::Prong) {
-                    Ok(a) => a,
+            // Persist subagent sessions under `<parent_session_dir>/subagents/<child_sid>/` so:
+            // - completed subagents can be woken in-place via `send_subagent_message` (same ID),
+            // - `task(resume_from=...)` can seed a fresh child from the source child's transcript,
+            // - deleting the parent session cleans up all its subagents automatically.
+            let sub_root = parent_session_dir.join("subagents");
+            let (session_dir, effective_resumed_from, created_fresh) = if is_wake {
+                let valid_id = match validate_session_id(&child_sid) {
+                    Ok(id) => id,
                     Err(err) => {
-                        let _ = std::fs::remove_dir_all(&session_dir);
                         return finish_failed(
-                            format!("failed opening subagent session: {err}"),
+                            format!("invalid subagent id for wake: {err}"),
+                            false,
                             false,
                         )
                         .await;
                     }
                 };
+                let existing = sub_root.join(valid_id);
+                if !existing.join("session.json").is_file() {
+                    return finish_failed(
+                        format!(
+                            "persisted subagent session '{}' not found for wake",
+                            child_sid
+                        ),
+                        false,
+                        false,
+                    )
+                    .await;
+                }
+                (existing, Some(child_sid.clone()), false)
+            } else {
+                let seed_items = if let Some(ref src_id) = resume_from {
+                    let valid_src = match validate_session_id(src_id) {
+                        Ok(id) => id,
+                        Err(err) => {
+                            return finish_failed(
+                                format!("invalid resume_from subagent id: {err}"),
+                                false,
+                                false,
+                            )
+                            .await;
+                        }
+                    };
+                    let src_dir = sub_root.join(valid_src);
+                    if !src_dir.join("transcript.json").is_file() {
+                        return finish_failed(
+                            format!("resume_from subagent '{}' not found on disk", src_id),
+                            false,
+                            false,
+                        )
+                        .await;
+                    }
+                    match read_transcript_items(&src_dir) {
+                        Ok(items) => Some(items),
+                        Err(err) => {
+                            return finish_failed(
+                                format!("failed reading resume_from transcript '{}': {err}", src_id),
+                                false,
+                                false,
+                            )
+                            .await;
+                        }
+                    }
+                } else {
+                    None
+                };
+
+                let dir = match create_session_for_mode_in(
+                    SessionMode::Prong,
+                    &sub_root,
+                    &cwd,
+                    &ep,
+                    false,
+                    Some(&child_sid),
+                ) {
+                    Ok(dir) => dir,
+                    Err(err) => {
+                        return finish_failed(
+                            format!("failed creating subagent session: {err}"),
+                            false,
+                            false,
+                        )
+                        .await;
+                    }
+                };
+                if let Some(items) = seed_items {
+                    let payload = json!({ "items": items });
+                    if let Err(err) = atomic_write_json(&dir.join("transcript.json"), &payload)
+                        .and_then(|_| {
+                            atomic_write_json(
+                                &dir.join(".state").join("transcript.last_good.json"),
+                                &payload,
+                            )
+                        })
+                    {
+                        let _ = std::fs::remove_dir_all(&dir);
+                        return finish_failed(
+                            format!("failed seeding resumed subagent transcript: {err}"),
+                            false,
+                            false,
+                        )
+                        .await;
+                    }
+                }
+                (dir, resume_from.clone(), true)
+            };
+
+            let mut child_agent = match FreehandAgent::open_with_mode(
+                session_dir.clone(),
+                ep.clone(),
+                SessionMode::Prong,
+            ) {
+                Ok(a) => a,
+                Err(err) => {
+                    if created_fresh {
+                        let _ = std::fs::remove_dir_all(&session_dir);
+                    }
+                    return finish_failed(
+                        format!("failed opening subagent session: {err}"),
+                        false,
+                        false,
+                    )
+                    .await;
+                }
+            };
 
             child_agent.disable_snapshots("subagent");
             let mut toolkit = match ProngToolkit::new(ProngToolkitOptions {
                 session_id: acp::SessionId::new(child_sid.clone()),
                 cwd: cwd.clone(),
                 session_dir: session_dir.clone(),
-                endpoint: ep,
+                endpoint: ep.clone(),
                 gateway: gateway.clone(),
                 interactive: false,
                 yolo_mode: false,
@@ -1553,9 +1617,12 @@ impl ChildRunner for ProngChildRunner {
             {
                 Ok(tk) => tk,
                 Err(err) => {
-                    let _ = std::fs::remove_dir_all(&session_dir);
+                    if created_fresh {
+                        let _ = std::fs::remove_dir_all(&session_dir);
+                    }
                     return finish_failed(
                         format!("failed initializing subagent toolkit/security review: {err}"),
+                        false,
                         false,
                     )
                     .await;
@@ -1564,6 +1631,64 @@ impl ChildRunner for ProngChildRunner {
             toolkit.set_live_stats(live_stats.clone());
             child_agent.attach_prong_toolkit(toolkit);
             child_agent.attach_child_inbox(inbox.clone());
+
+            // Report `started` only after the child session and toolkit are open and ready,
+            // so waking `send_subagent_message` calls only observe `Message accepted` once
+            // the resumed session can actually run (and pre-start errors roll back cleanly).
+            let _ = req
+                .reporter
+                .started(
+                    xai_grok_tools::implementations::grok_build::task::coordinator::StartedChild {
+                        child_session_id: child_sid.clone(),
+                        persona: Some(subagent_type.clone()),
+                        resumed_from: effective_resumed_from.clone(),
+                        child_cwd: cwd.to_string_lossy().to_string(),
+                        worktree_path: None,
+                        effective_model_id: ep.model.clone(),
+                        definition_background: false,
+                        control: ProngChildControl {
+                            cancel: cancel.clone(),
+                            inbox: inbox.clone(),
+                            live_stats: live_stats.clone(),
+                        },
+                    },
+                )
+                .await;
+
+            // Emit `SubagentSpawned` so Minimal TUI renders the live subagent card and routes
+            // nested child tool updates.
+            if let Some(ref gw) = gateway {
+                emit_xai_session_notification(
+                    gw,
+                    &parent_sid,
+                    XaiUpdate::SubagentSpawned {
+                        subagent_id: subagent_id.clone(),
+                        attempt_id: attempt_id.clone(),
+                        parent_session_id: parent_sid.0.to_string(),
+                        parent_prompt_id: None,
+                        child_session_id: child_sid.clone(),
+                        subagent_type: subagent_type.clone(),
+                        description: description.clone(),
+                        effective_context_source: Some(
+                            if effective_resumed_from.is_some() {
+                                "resumed"
+                            } else {
+                                "new"
+                            }
+                            .to_string(),
+                        ),
+                        context_normalized: false,
+                        capability_mode: None,
+                        persona: Some(subagent_type.clone()),
+                        role: None,
+                        model: Some(ep.model.clone()),
+                        resumed_from: effective_resumed_from,
+                        workflow_run_id: None,
+                        agent_address: req.agent_address.as_ref().map(ToString::to_string),
+                    },
+                )
+                .await;
+            }
 
             // Periodic `SubagentProgress` publisher so elapsed time and tool-call counters tick live in Minimal TUI.
             let progress_stop = CancellationToken::new();
@@ -1622,7 +1747,8 @@ impl ChildRunner for ProngChildRunner {
             if let Some(task) = progress_task {
                 let _ = task.await;
             }
-            let _ = std::fs::remove_dir_all(&session_dir);
+            // Keep `<parent_session_dir>/subagents/<child_sid>/` on disk so subsequent
+            // `send_subagent_message` wakes and `task(resume_from=...)` calls preserve full context.
             let duration_ms = started.elapsed().as_millis() as u64;
 
             match turn_res {
@@ -1776,7 +1902,15 @@ impl ChildRunner for ProngChildRunner {
     }
 
     fn supports_wake(&self) -> bool {
-        false
+        true
+    }
+
+    fn durable_resume_type(&self, resume_id: &str, _parent_session_id: &str) -> Option<String> {
+        let valid_id = validate_session_id(resume_id).ok()?;
+        let dir = self.parent_session_dir.join("subagents").join(valid_id);
+        dir.join("session.json")
+            .is_file()
+            .then(|| "general-purpose".to_string())
     }
 }
 

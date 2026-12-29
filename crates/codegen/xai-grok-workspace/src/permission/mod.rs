@@ -89,6 +89,7 @@ pub use state::cleanup_stale_permission_state;
 #[cfg(test)]
 pub(crate) use state::{StateFileAccess, load_state_from_disk, persist_state};
 pub use types::{
-    AccessKind, ClientType, Decision, HOOK_ASK_META_KEY, HookAsk, PermissionCommand,
+    AccessKind, CLASSIFIER_REASON_META_KEY, ClientType, Decision, HOOK_ASK_META_KEY, HookAsk,
+    PermissionCommand,
     PermissionEvent, PermissionRequest, PermissionResolution,
 };
