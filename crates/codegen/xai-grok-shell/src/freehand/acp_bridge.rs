@@ -20,7 +20,8 @@ use crate::freehand::store::{
     read_transcript_items, set_title, validate_session_id,
 };
 use crate::freehand::{
-    SessionMode, flat_sessions_root_for, resolve_endpoint_config_with_catalog,
+    FreehandEndpointConfig, SessionMode, flat_sessions_root_for,
+    resolve_endpoint_config_with_catalog,
 };
 use crate::session::fork::{ForkSessionRequest, ForkSessionResponse};
 use crate::session::{
@@ -95,10 +96,22 @@ async fn send_harness_note_ext(
     }
 }
 
+/// Lock-free metadata snapshot mirrored alongside each live `FreehandAgent` so read-only RPCs
+/// (`/session-info`, `/context`, `x.ai/session/usage`, `/recap`) return immediately even while a
+/// long multi-round turn holds the session's `AsyncMutex`.
+#[derive(Clone)]
+struct LiveSessionMeta {
+    session_id: String,
+    session_dir: PathBuf,
+    cwd: PathBuf,
+    endpoint: FreehandEndpointConfig,
+}
+
 /// Resident flat sessions owned by `MvpAgent` for `Prong` default and `--freehand` modes.
 #[derive(Default)]
 pub(crate) struct FreehandSessionHost {
     sessions: RefCell<HashMap<String, Rc<AsyncMutex<FreehandAgent>>>>,
+    live_meta: RefCell<HashMap<String, Rc<RefCell<LiveSessionMeta>>>>,
     pending: RefCell<HashMap<String, PendingFreehandSession>>,
     active_cancels: Rc<RefCell<HashMap<String, CancellationToken>>>,
     session_lifetimes: RefCell<HashMap<String, CancellationToken>>,
@@ -107,6 +120,19 @@ pub(crate) struct FreehandSessionHost {
 impl FreehandSessionHost {
     fn get_session(&self, sid: &acp::SessionId) -> Option<Rc<AsyncMutex<FreehandAgent>>> {
         self.sessions.borrow().get(sid.0.as_ref()).cloned()
+    }
+
+    fn get_live_meta(&self, sid: &acp::SessionId) -> Option<LiveSessionMeta> {
+        self.live_meta
+            .borrow()
+            .get(sid.0.as_ref())
+            .map(|m| m.borrow().clone())
+    }
+
+    fn update_live_endpoint(&self, sid: &acp::SessionId, endpoint: FreehandEndpointConfig) {
+        if let Some(m) = self.live_meta.borrow().get(sid.0.as_ref()) {
+            m.borrow_mut().endpoint = endpoint;
+        }
     }
 
     fn get_pending(&self, sid: &acp::SessionId) -> Option<PendingFreehandSession> {
@@ -189,14 +215,29 @@ impl FreehandSessionHost {
 
     fn insert_session(&self, sid: String, agent: FreehandAgent) -> Rc<AsyncMutex<FreehandAgent>> {
         self.pending.borrow_mut().remove(&sid);
+        let meta = Rc::new(RefCell::new(LiveSessionMeta {
+            session_id: agent.session_id.clone(),
+            session_dir: agent.session_dir.clone(),
+            cwd: agent.cwd.clone(),
+            endpoint: agent.endpoint.clone(),
+        }));
         let rc = Rc::new(AsyncMutex::new(agent));
-        self.sessions.borrow_mut().insert(sid, rc.clone());
+        self.sessions.borrow_mut().insert(sid.clone(), rc.clone());
+        self.live_meta.borrow_mut().insert(sid, meta);
         rc
     }
 
-    fn insert_alias(&self, alias: String, handle: Rc<AsyncMutex<FreehandAgent>>) {
+    fn insert_alias(
+        &self,
+        alias: String,
+        canonical_id: &str,
+        handle: Rc<AsyncMutex<FreehandAgent>>,
+    ) {
         self.pending.borrow_mut().remove(&alias);
-        self.sessions.borrow_mut().insert(alias, handle);
+        self.sessions.borrow_mut().insert(alias.clone(), handle);
+        if let Some(meta) = self.live_meta.borrow().get(canonical_id).cloned() {
+            self.live_meta.borrow_mut().insert(alias, meta);
+        }
     }
 
     fn spawn_wake_loop(
@@ -367,6 +408,7 @@ impl FreehandSessionHost {
             cancel.cancel();
         }
         let removed_live = self.sessions.borrow_mut().remove(sid.0.as_ref()).is_some();
+        self.live_meta.borrow_mut().remove(sid.0.as_ref());
         let removed_pending = self.pending.borrow_mut().remove(sid.0.as_ref()).is_some();
         removed_live || removed_pending
     }
@@ -863,7 +905,7 @@ async fn attach_freehand_session(
         if session_id.0.as_ref() != canonical_id {
             agent
                 .freehand_host
-                .insert_alias(session_id.0.to_string(), handle);
+                .insert_alias(session_id.0.to_string(), &canonical_id, handle);
         }
         (
             endpoint.model,
@@ -1202,6 +1244,9 @@ pub(crate) async fn handle_set_model(
             new_ep.context_window = Some(cw.get());
         }
         fh.endpoint = new_ep.clone();
+        agent
+            .freehand_host
+            .update_live_endpoint(&args.session_id, new_ep.clone());
         fh.sync_toolkit_endpoint().await;
         let _ = atomic_write_json(
             &fh.session_dir.join("config.json"),
@@ -1257,6 +1302,9 @@ pub(crate) async fn handle_set_config_option(
             let effort = fh.endpoint.reasoning_effort.clone();
             fh.endpoint = resolve_agent_endpoint(agent, Some(val), effort.as_deref());
         }
+        agent
+            .freehand_host
+            .update_live_endpoint(&args.session_id, fh.endpoint.clone());
         fh.sync_toolkit_endpoint().await;
         let _ = atomic_write_json(
             &fh.session_dir.join("config.json"),
@@ -1442,27 +1490,34 @@ async fn handle_ext_session_list(
     .map_err(|e| acp::Error::internal_error().data(e.to_string()))
 }
 
-fn build_prompt_usage(fh: &FreehandAgent) -> PromptUsage {
+fn build_prompt_usage_from_meta(
+    meta: &crate::freehand::store::SessionMeta,
+    model: &str,
+) -> PromptUsage {
     let totals = PromptUsageModel {
-        input_tokens: fh.meta.input_tokens,
-        output_tokens: fh.meta.output_tokens,
-        total_tokens: fh.meta.input_tokens + fh.meta.output_tokens,
-        cached_read_tokens: fh.meta.cached_tokens,
-        cache_creation_tokens: fh.meta.cache_write_tokens,
-        reasoning_tokens: fh.meta.reasoning_tokens,
-        model_calls: fh.meta.model_calls,
+        input_tokens: meta.input_tokens,
+        output_tokens: meta.output_tokens,
+        total_tokens: meta.input_tokens + meta.output_tokens,
+        cached_read_tokens: meta.cached_tokens,
+        cache_creation_tokens: meta.cache_write_tokens,
+        reasoning_tokens: meta.reasoning_tokens,
+        model_calls: meta.model_calls,
         ..Default::default()
     };
     let mut model_usage = indexmap::IndexMap::new();
-    if !fh.endpoint.model.is_empty() && totals.total_tokens > 0 {
-        model_usage.insert(fh.endpoint.model.clone(), totals.clone());
+    if !model.is_empty() && totals.total_tokens > 0 {
+        model_usage.insert(model.to_string(), totals.clone());
     }
     PromptUsage {
         totals,
         model_usage,
-        num_turns: fh.meta.turn,
+        num_turns: meta.turn,
         usage_is_incomplete: false,
     }
+}
+
+fn build_prompt_usage(fh: &FreehandAgent) -> PromptUsage {
+    build_prompt_usage_from_meta(&fh.meta, &fh.endpoint.model)
 }
 
 async fn handle_ext_session_info(
@@ -1485,15 +1540,39 @@ async fn handle_ext_session_info(
     let sid = acp::SessionId::new(sid_str);
     let (session_id, cwd, model, turns, last_ctx, context_total) =
         if let Some(handle) = agent.freehand_host.get_session(&sid) {
-            let fh = handle.lock().await;
-            (
-                fh.session_id.clone(),
-                fh.cwd.to_string_lossy().to_string(),
-                fh.endpoint.model.clone(),
-                fh.meta.turn,
-                fh.meta.last_context_tokens,
-                fh.endpoint.context_window.unwrap_or(0),
-            )
+            if let Ok(fh) = handle.try_lock() {
+                (
+                    fh.session_id.clone(),
+                    fh.cwd.to_string_lossy().to_string(),
+                    fh.endpoint.model.clone(),
+                    fh.meta.turn,
+                    fh.meta.last_context_tokens,
+                    fh.endpoint.context_window.unwrap_or(0),
+                )
+            } else if let Some(live) = agent.freehand_host.get_live_meta(&sid) {
+                // Turn is actively holding the session lock; serve fresh counters from
+                // `.state/meta.json` (persisted every round) so `/session-info` & `/context`
+                // respond immediately mid-turn instead of blocking until turn completion.
+                let meta = crate::freehand::store::read_meta(&live.session_dir);
+                (
+                    live.session_id,
+                    live.cwd.to_string_lossy().to_string(),
+                    live.endpoint.model,
+                    meta.turn,
+                    meta.last_context_tokens,
+                    live.endpoint.context_window.unwrap_or(0),
+                )
+            } else {
+                let fh = handle.lock().await;
+                (
+                    fh.session_id.clone(),
+                    fh.cwd.to_string_lossy().to_string(),
+                    fh.endpoint.model.clone(),
+                    fh.meta.turn,
+                    fh.meta.last_context_tokens,
+                    fh.endpoint.context_window.unwrap_or(0),
+                )
+            }
         } else if let Some(pending) = agent.freehand_host.get_pending(&sid) {
             (
                 pending.session_id,
@@ -1547,11 +1626,19 @@ async fn handle_ext_session_usage(
         .or_else(|| agent.freehand_host.first_session_id());
 
     let usage = match sid_str
-        .and_then(|s| agent.freehand_host.get_session(&acp::SessionId::new(s)))
+        .map(acp::SessionId::new)
+        .and_then(|sid| agent.freehand_host.get_session(&sid).map(|h| (sid, h)))
     {
-        Some(handle) => {
-            let fh = handle.lock().await;
-            build_prompt_usage(&fh)
+        Some((sid, handle)) => {
+            if let Ok(fh) = handle.try_lock() {
+                build_prompt_usage(&fh)
+            } else if let Some(live) = agent.freehand_host.get_live_meta(&sid) {
+                let meta = crate::freehand::store::read_meta(&live.session_dir);
+                build_prompt_usage_from_meta(&meta, &live.endpoint.model)
+            } else {
+                let fh = handle.lock().await;
+                build_prompt_usage(&fh)
+            }
         }
         None => PromptUsage::default(),
     };
@@ -1931,11 +2018,20 @@ async fn handle_ext_recap(
         return crate::extensions::to_raw_response(&json!({ "ok": true }));
     };
 
-    let (endpoint, transcript_excerpt) = {
+    let (endpoint, items_snapshot) = if let Ok(fh) = handle.try_lock() {
+        (fh.endpoint.clone(), fh.items.clone())
+    } else if let Some(live) = agent.freehand_host.get_live_meta(&sid) {
+        let items = read_transcript_items(&live.session_dir).unwrap_or_default();
+        (live.endpoint, items)
+    } else {
         let fh = handle.lock().await;
+        (fh.endpoint.clone(), fh.items.clone())
+    };
+
+    let transcript_excerpt = {
         let mut lines = Vec::new();
         let mut assistant_turns = 0usize;
-        for item in fh.items.iter().rev().take(24).rev() {
+        for item in items_snapshot.iter().rev().take(24).rev() {
             let role = item.get("role").and_then(Value::as_str).unwrap_or("");
             if role == "user" && crate::freehand::store::is_real_user_message(item) {
                 let txt = extract_item_text(item);
@@ -1963,7 +2059,7 @@ async fn handle_ext_recap(
             }
             return crate::extensions::to_raw_response(&json!({ "ok": true }));
         }
-        (fh.endpoint.clone(), lines.join("\n"))
+        lines.join("\n")
     };
 
     // Fire-and-forget read-only side-query; never mutates `transcript.json`.
