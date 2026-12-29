@@ -276,6 +276,7 @@ mod permission_analytics_tests {
             queue_depth: Some(1),
             security_findings: Some(vec!["opaque_shell".into()]),
             classifier_verdict: Some(classifier_verdict.into()),
+            classifier_reason: None,
             remember_tool_approvals: Some(true),
         }
     }
@@ -341,6 +342,7 @@ mod permission_analytics_tests {
             queue_depth: Some(1),
             security_findings: None,
             classifier_verdict: None,
+            classifier_reason: None,
             remember_tool_approvals: Some(true),
         };
         let decision = Decision::Allow;
@@ -388,6 +390,7 @@ mod permission_analytics_tests {
             queue_depth: Some(1),
             security_findings: None,
             classifier_verdict: None,
+            classifier_reason: None,
             remember_tool_approvals: Some(true),
         };
         let decision = Decision::Allow;

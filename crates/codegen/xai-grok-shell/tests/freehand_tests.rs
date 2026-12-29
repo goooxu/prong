@@ -2562,7 +2562,7 @@ fn auto_mode_classifier_reason_forwarded_in_permission_prompt_meta() {
             "Runs benchmark Python code extracted from an external archive.",
         ))));
 
-        let _ = handle
+        let res = handle
             .request(PermissionRequest::new(
                 AccessKind::Bash("ssh 10.0.0.1 'python eval.py'".to_string()),
                 acp::ToolCallUpdate::new(
@@ -2571,6 +2571,14 @@ fn auto_mode_classifier_reason_forwarded_in_permission_prompt_meta() {
                 ),
             ))
             .await;
+
+        assert_eq!(
+            res.event
+                .as_ref()
+                .and_then(|ev| ev.classifier_reason.as_deref()),
+            Some("Runs benchmark Python code extracted from an external archive."),
+            "PermissionEvent must record classifier_reason for audit logs"
+        );
 
         let meta = captured_meta
             .lock()
@@ -2584,6 +2592,156 @@ fn auto_mode_classifier_reason_forwarded_in_permission_prompt_meta() {
             "classifier reason must be forwarded in RequestPermissionRequest._meta"
         );
     });
+}
+
+#[tokio::test]
+async fn journal_records_classifier_reason_on_classified_tool_result() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio_util::sync::CancellationToken;
+    use xai_grok_shell::freehand::SessionMode;
+    use xai_grok_shell::freehand::store::{create_session_for_mode_in, read_journal_events};
+
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let tmp = tempfile::tempdir().unwrap();
+            let sessions_root = tmp.path().join("sessions");
+            let ws = tmp.path().join("ws");
+            fs::create_dir_all(&ws).unwrap();
+
+            // Mock /v1/responses server handles 3 requests:
+            // 1) Main turn round 1: calls `run_terminal_cmd` with an ssh command.
+            // 2) Auto-review classifier side-query: blocks with a specific reason string.
+            // 3) Main turn round 2: final assistant reply after denial.
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let srv = tokio::spawn(async move {
+                for step in 1..=3usize {
+                    let (mut sock, _) = listener.accept().await.unwrap();
+                    let mut raw = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        let n = sock.read(&mut buf).await.unwrap();
+                        if n == 0 {
+                            break;
+                        }
+                        raw.extend_from_slice(&buf[..n]);
+                        let text = String::from_utf8_lossy(&raw);
+                        if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                            let cl: usize = head
+                                .lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    k.eq_ignore_ascii_case("content-length")
+                                        .then(|| v.trim().parse::<usize>().ok())?
+                                })
+                                .unwrap_or(0);
+                            if body.len() >= cl {
+                                break;
+                            }
+                        }
+                    }
+                    let response_obj = match step {
+                        1 => json!({
+                            "id": "resp-1",
+                            "status": "completed",
+                            "output": [{
+                                "type": "function_call",
+                                "id": "fc-1",
+                                "call_id": "call-ssh-1",
+                                "name": "run_terminal_cmd",
+                                "arguments": json!({
+                                    "command": "ssh unknown-host 'hostname'",
+                                    "description": "probe unknown host"
+                                }).to_string()
+                            }],
+                            "usage": {"input_tokens": 20, "output_tokens": 10, "total_tokens": 30}
+                        }),
+                        2 => json!({
+                            "id": "resp-cls",
+                            "status": "completed",
+                            "output": [{
+                                "type": "message",
+                                "role": "assistant",
+                                "content": [{
+                                    "type": "output_text",
+                                    "text": "{\"shouldBlock\": true, \"reason\": \"SSH target unknown-host was not authorized by the user.\"}"
+                                }]
+                            }],
+                            "usage": {"input_tokens": 10, "output_tokens": 10, "total_tokens": 20}
+                        }),
+                        _ => json!({
+                            "id": "resp-3",
+                            "status": "completed",
+                            "output": [{
+                                "type": "message",
+                                "role": "assistant",
+                                "content": [{"type": "output_text", "text": "Stopped after denial."}]
+                            }],
+                            "usage": {"input_tokens": 25, "output_tokens": 6, "total_tokens": 31}
+                        }),
+                    };
+                    let sse = format!(
+                        "data: {}\n\ndata: [DONE]\n\n",
+                        json!({"type": "response.completed", "response": response_obj})
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        sse.len(),
+                        sse
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                }
+            });
+
+            let mut ep = sample_endpoint();
+            ep.base_url = format!("http://{addr}/v1");
+            let sdir = create_session_for_mode_in(
+                SessionMode::Prong,
+                &sessions_root,
+                &ws,
+                &ep,
+                false,
+                Some("journal-classifier-reason-test"),
+            )
+            .unwrap();
+            let (gw_tx, _gw_rx) =
+                tokio::sync::mpsc::unbounded_channel::<xai_acp_lib::AcpClientMessage>();
+            let gw = xai_acp_lib::AcpAgentGatewaySender::new(gw_tx);
+            let mut agent =
+                FreehandAgent::open_with_mode(sdir.clone(), ep, SessionMode::Prong).unwrap();
+            agent
+                .attach_auto_mode_prong_toolkit_for_test(gw)
+                .await
+                .unwrap();
+
+            let outcome = agent
+                .run_user_turn("Check local files only", None, CancellationToken::new(), |_| {})
+                .await
+                .unwrap();
+            srv.await.unwrap();
+            assert!(outcome.reply.contains("Stopped after denial."));
+
+            let journal = read_journal_events(&sdir);
+            let tool_res = journal
+                .iter()
+                .find(|ev| {
+                    ev.get("kind").and_then(Value::as_str) == Some("tool_result")
+                        && ev.get("call_id").and_then(Value::as_str) == Some("call-ssh-1")
+                })
+                .expect("tool_result event in journal.jsonl");
+            assert_eq!(
+                tool_res.get("permission_reason").and_then(Value::as_str),
+                Some("auto_classifier_deny")
+            );
+            assert_eq!(
+                tool_res.get("classifier_reason").and_then(Value::as_str),
+                Some("SSH target unknown-host was not authorized by the user."),
+                "journal.jsonl must persist classifier_reason for post-mortem inspection"
+            );
+        })
+        .await;
 }
 
 #[test]

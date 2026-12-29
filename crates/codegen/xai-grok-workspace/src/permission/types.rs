@@ -47,6 +47,8 @@ pub struct PermissionEvent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub classifier_verdict: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub classifier_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remember_tool_approvals: Option<bool>,
 }
 
@@ -317,6 +319,7 @@ mod tests {
             queue_depth: Some(3),
             security_findings: Some(vec!["opaque_shell".into()]),
             classifier_verdict: Some("block".into()),
+            classifier_reason: Some("touches remote host outside user request".into()),
             remember_tool_approvals: Some(true),
         };
         let json = serde_json::to_value(&event).unwrap();
@@ -398,6 +401,7 @@ mod tests {
             queue_depth: None,
             security_findings: None,
             classifier_verdict: None,
+            classifier_reason: None,
             remember_tool_approvals: None,
         };
         let json = serde_json::to_string(&event).unwrap();
@@ -407,6 +411,7 @@ mod tests {
         assert!(!json.contains("decision_reason"));
         assert!(!json.contains("classifier_source"));
         assert!(!json.contains("classifier_latency_ms"));
+        assert!(!json.contains("classifier_reason"));
         assert!(!json.contains("auto_denials_consecutive"));
         assert!(!json.contains("auto_denials_total"));
         assert!(!json.contains("wait_ms"));
