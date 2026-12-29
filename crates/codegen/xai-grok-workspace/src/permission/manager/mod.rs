@@ -72,6 +72,10 @@ pub enum PermissionHandle {
         /// True when the installed auto classifier has a live `ClassifyTextFn` (session sampling side-query).
         /// False for heuristic-only fallbacks.
         side_query_wired: Arc<AtomicBool>,
+        /// When true, interactive sessions treat classifier `Block` verdicts as deny-and-continue
+        /// (`Decision::PolicyDeny`) instead of immediately escalating to a modal prompt (up to the
+        /// consecutive/total denial circuit-breakers). Defaults to `false` (upstream behavior).
+        auto_deny_instead_of_prompt: Arc<AtomicBool>,
         /// Managed-policy pin cached at spawn.
         /// When `Some`, the agent re-clamps every client-supplied yolo to non-yolo; `None` means no pin.
         yolo_pin: Option<&'static str>,
@@ -180,6 +184,28 @@ impl PermissionHandle {
         } = self
         {
             side_query_wired.store(wired, Ordering::Relaxed);
+        }
+    }
+
+    /// Control whether interactive Auto-mode classifier `Block` verdicts return `PolicyDeny`
+    /// (guiding the model to try a safer alternative) instead of prompting the user immediately.
+    pub fn set_auto_deny_instead_of_prompt(&self, enabled: bool) {
+        if let PermissionHandle::Actor {
+            auto_deny_instead_of_prompt,
+            ..
+        } = self
+        {
+            auto_deny_instead_of_prompt.store(enabled, Ordering::Relaxed);
+        }
+    }
+
+    pub fn auto_deny_instead_of_prompt(&self) -> bool {
+        match self {
+            PermissionHandle::AllowAll => false,
+            PermissionHandle::Actor {
+                auto_deny_instead_of_prompt,
+                ..
+            } => auto_deny_instead_of_prompt.load(Ordering::Relaxed),
         }
     }
 
@@ -445,6 +471,8 @@ pub fn spawn_permission_manager_with_pin(
     let auto_state = Arc::new(AtomicBool::new(seed_auto));
     let auto_state_actor = auto_state.clone();
     let side_query_wired = Arc::new(AtomicBool::new(false));
+    let auto_deny_instead_of_prompt = Arc::new(AtomicBool::new(false));
+    let auto_deny_instead_of_prompt_actor = auto_deny_instead_of_prompt.clone();
     let in_flight = Arc::new(AtomicUsize::new(0));
     let in_flight_actor = in_flight.clone();
     let user_prompt_notify = Arc::new(Mutex::new(None::<mpsc::UnboundedSender<()>>));
@@ -969,7 +997,9 @@ pub fn spawn_permission_manager_with_pin(
                                         }
                                     }
                                     ClassifierVerdict::Block
-                                        if client_type.can_present_permission_prompt() =>
+                                        if client_type.can_present_permission_prompt()
+                                            && !auto_deny_instead_of_prompt_actor
+                                                .load(Ordering::Relaxed) =>
                                     {
                                         tracing::info!(
                                             tool = %tool_name,
@@ -1469,6 +1499,7 @@ pub fn spawn_permission_manager_with_pin(
             yolo_state,
             auto_state,
             side_query_wired,
+            auto_deny_instead_of_prompt,
             yolo_pin,
             deny_read_globs: Arc::new(deny_read_globs),
             in_flight,
@@ -2197,6 +2228,7 @@ mod tests {
             yolo_state: Arc::new(AtomicBool::new(false)),
             auto_state: Arc::new(AtomicBool::new(false)),
             side_query_wired: Arc::new(AtomicBool::new(false)),
+            auto_deny_instead_of_prompt: Arc::new(AtomicBool::new(false)),
             yolo_pin: None,
             deny_read_globs: Arc::new(vec![]),
             in_flight: Arc::new(AtomicUsize::new(0)),

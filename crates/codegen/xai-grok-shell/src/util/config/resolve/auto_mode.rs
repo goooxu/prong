@@ -152,6 +152,9 @@ fn merge_auto_mode_config(
         classifier_model: config.classifier_model.or(remote.classifier_model),
         classify_timeout_ms: config.classify_timeout_ms.or(remote.classify_timeout_ms),
         reasoning_effort: config.reasoning_effort.or(remote.reasoning_effort),
+        deny_instead_of_prompt: config
+            .deny_instead_of_prompt
+            .or(remote.deny_instead_of_prompt),
     }
 }
 

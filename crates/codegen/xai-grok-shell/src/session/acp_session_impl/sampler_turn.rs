@@ -812,6 +812,8 @@ impl SessionActor {
         // When auto mode is enabled and unconfigured, the classifier uses the current model at low reasoning effort (if the model supports it)
         // It uses the `just_command` prompt; local config and remote settings override these
         let auto_cfg = crate::util::config::resolve_auto_mode_config_from_disk();
+        self.permissions
+            .set_auto_deny_instead_of_prompt(auto_cfg.deny_instead_of_prompt.unwrap_or(false));
         let session_model = self
             .chat_state_handle
             .get_sampling_config()

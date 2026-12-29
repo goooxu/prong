@@ -4147,6 +4147,11 @@ pub struct AutoModeConfig {
     /// `None` means the wire fn's built-in default (`low` if the effective model supports reasoning effort, else unset).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<ReasoningEffort>,
+    /// When `true`, interactive Auto-mode sessions return `PolicyDeny` with rewrite guidance when
+    /// the classifier blocks an action instead of popping up a confirmation modal (up to the
+    /// consecutive/total denial circuit-breakers). Defaults to `false` (upstream prompt behavior).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deny_instead_of_prompt: Option<bool>,
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Features {

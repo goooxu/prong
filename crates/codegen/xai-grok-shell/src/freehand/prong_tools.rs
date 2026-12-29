@@ -1179,6 +1179,7 @@ fn wire_responses_auto_classifier(
     endpoint: Arc<RwLock<FreehandEndpointConfig>>,
 ) {
     let auto_cfg = crate::util::config::resolve_auto_mode_config_from_disk();
+    permissions.set_auto_deny_instead_of_prompt(auto_cfg.deny_instead_of_prompt.unwrap_or(false));
     let (prompt_type, classifier_effort) =
         crate::util::config::auto_mode_classifier_defaults(&auto_cfg, true);
     let classifier_effort_str: Option<String> =

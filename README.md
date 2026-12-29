@@ -83,6 +83,11 @@ env_key = "OPENAI_API_KEY"       # omit for keyless local/internal endpoints
 # Optional: override the default session mode ("prong" is the default)
 # [session]
 # mode = "prong"                 # "prong", "grok", or "freehand"
+#
+# Optional: return PolicyDeny with rewrite guidance on Auto-review classifier blocks
+# instead of prompting interactively (up to 3 consecutive / 20 total denials)
+# [auto_mode]
+# deny_instead_of_prompt = true  # default: false
 ```
 
 ## Session modes (`prong` default vs. `--grok` vs. `--freehand`)
