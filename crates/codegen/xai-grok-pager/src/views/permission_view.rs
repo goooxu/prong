@@ -278,6 +278,13 @@ impl PermissionViewState {
             .is_some_and(|raw| count_raw_bash_rows(raw, content_w, cap + 1) > cap)
     }
 
+    pub fn has_collapsible_classifier_reason(&self, content_w: usize) -> bool {
+        self.classifier_reason().is_some_and(|reason| {
+            char_wrap_row_count(&format!("Why: {reason}"), content_w)
+                > PERMISSION_REASON_MAX_COLLAPSED_ROWS
+        })
+    }
+
     pub fn has_collapsible_display(&self, content_w: usize) -> bool {
         let has_bash_body = self.bash_highlights.is_some() || self.bash_command_raw.is_some();
         let is_edit_prompt = self
@@ -285,7 +292,9 @@ impl PermissionViewState {
             .iter()
             .any(|o| o.option_id.0.as_ref() == ALLOW_EDITS_SESSION_OPTION_ID);
         let mcp_args = !self.description.is_empty() && !has_bash_body && !is_edit_prompt;
-        mcp_args || self.has_collapsible_bash(content_w)
+        mcp_args
+            || self.has_collapsible_bash(content_w)
+            || self.has_collapsible_classifier_reason(content_w)
     }
 }
 
