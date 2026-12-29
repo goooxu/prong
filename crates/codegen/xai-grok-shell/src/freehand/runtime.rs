@@ -2608,23 +2608,23 @@ pub async fn call_responses_classifier_query(
                 }
                 return Err(err.into_anyhow());
             }
-            Err(ApiCallError::Http {
+            Err(err @ ApiCallError::Http {
                 status: 400 | 422, ..
-            }) if use_schema => {
+            }) if use_schema && !err.is_context_overflow() => {
                 // Backend may reject `text.format` json_schema; retry without it.
                 use_schema = false;
                 continue;
             }
-            Err(ApiCallError::Http {
+            Err(err @ ApiCallError::Http {
                 status: 400 | 422, ..
-            }) if use_effort => {
+            }) if use_effort && !err.is_context_overflow() => {
                 // Non-reasoning model may reject `reasoning.effort`; retry without it.
                 use_effort = false;
                 continue;
             }
-            Err(ApiCallError::Http {
+            Err(err @ ApiCallError::Http {
                 status: 400 | 422, ..
-            }) if use_stream => {
+            }) if use_stream && !err.is_context_overflow() => {
                 // Backend may reject SSE streaming; fall back to non-streaming.
                 use_stream = false;
                 continue;
