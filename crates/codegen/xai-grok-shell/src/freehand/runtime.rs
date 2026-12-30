@@ -616,13 +616,22 @@ impl FreehandAgent {
             }
             _ => String::new(),
         };
+        let (total_in, total_out) = if self.mode == SessionMode::Prong {
+            let sub = crate::freehand::store::read_subagent_usage_totals(&self.session_dir);
+            (
+                self.meta.input_tokens.saturating_add(sub.input_tokens),
+                self.meta.output_tokens.saturating_add(sub.output_tokens),
+            )
+        } else {
+            (self.meta.input_tokens, self.meta.output_tokens)
+        };
         let base = format!(
             "[harness] turn {} | context {}{} | total in {} out {}",
             self.meta.turn,
             format_compact_tokens(used),
             window_part,
-            format_compact_tokens(self.meta.input_tokens),
-            format_compact_tokens(self.meta.output_tokens),
+            format_compact_tokens(total_in),
+            format_compact_tokens(total_out),
         );
         if self.mode == SessionMode::Prong {
             base
@@ -1120,12 +1129,22 @@ impl FreehandAgent {
 
         let (final_reply, hit_max_rounds) = loop_res?;
 
+        let (total_in, total_out) = if self.mode == SessionMode::Prong {
+            let sub = crate::freehand::store::read_subagent_usage_totals(&self.session_dir);
+            (
+                self.meta.input_tokens.saturating_add(sub.input_tokens),
+                self.meta.output_tokens.saturating_add(sub.output_tokens),
+            )
+        } else {
+            (self.meta.input_tokens, self.meta.output_tokens)
+        };
+
         Ok(TurnOutcome {
             session_id: self.session_id.clone(),
             reply: final_reply,
             turns_total: self.meta.turn,
-            input_tokens: self.meta.input_tokens,
-            output_tokens: self.meta.output_tokens,
+            input_tokens: total_in,
+            output_tokens: total_out,
             last_context_tokens: self.meta.last_context_tokens,
             transcript_edits: self.meta.transcript_edits,
             hit_max_rounds,

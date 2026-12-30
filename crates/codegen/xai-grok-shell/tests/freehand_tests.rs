@@ -3453,3 +3453,150 @@ fn prong_send_subagent_message_wakes_completed_subagent_and_task_resume_from_pre
         );
     });
 }
+
+#[tokio::test]
+async fn prong_meter_and_usage_aggregate_persisted_subagent_tokens() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio_util::sync::CancellationToken;
+    use xai_grok_shell::freehand::SessionMode;
+    use xai_grok_shell::freehand::runtime::FreehandEvent;
+    use xai_grok_shell::freehand::store::{
+        SessionMeta, aggregate_session_meta, atomic_write_json, create_session_for_mode_in,
+        read_subagent_usage_totals,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let sessions_root = tmp.path().join("sessions");
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&ws).unwrap();
+
+    let mut ep = sample_endpoint();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    ep.base_url = format!("http://{addr}/v1");
+
+    let parent_dir = create_session_for_mode_in(
+        SessionMode::Prong,
+        &sessions_root,
+        &ws,
+        &ep,
+        false,
+        Some("parent-usage-agg"),
+    )
+    .unwrap();
+
+    // Seed two persisted child subagents plus one nested grandchild subagent under parent_dir.
+    let sub1_state = parent_dir.join("subagents").join("sub-1").join(".state");
+    let sub2_state = parent_dir.join("subagents").join("sub-2").join(".state");
+    let nested_state = parent_dir
+        .join("subagents")
+        .join("sub-1")
+        .join("subagents")
+        .join("sub-nested")
+        .join(".state");
+    fs::create_dir_all(&sub1_state).unwrap();
+    fs::create_dir_all(&sub2_state).unwrap();
+    fs::create_dir_all(&nested_state).unwrap();
+
+    let mut m1 = SessionMeta::default();
+    m1.model_calls = 10;
+    m1.input_tokens = 1_000_000;
+    m1.cached_tokens = 900_000;
+    m1.output_tokens = 12_000;
+    m1.reasoning_tokens = 5_000;
+    atomic_write_json(&sub1_state.join("meta.json"), &m1).unwrap();
+
+    let mut m2 = SessionMeta::default();
+    m2.model_calls = 4;
+    m2.input_tokens = 500_000;
+    m2.cached_tokens = 450_000;
+    m2.output_tokens = 8_000;
+    m2.reasoning_tokens = 3_000;
+    atomic_write_json(&sub2_state.join("meta.json"), &m2).unwrap();
+
+    let mut mn = SessionMeta::default();
+    mn.model_calls = 2;
+    mn.input_tokens = 100_000;
+    mn.cached_tokens = 80_000;
+    mn.output_tokens = 5_000;
+    mn.reasoning_tokens = 1_000;
+    atomic_write_json(&nested_state.join("meta.json"), &mn).unwrap();
+
+    let sub_totals = read_subagent_usage_totals(&parent_dir);
+    assert_eq!(sub_totals.subagent_count, 3);
+    assert_eq!(sub_totals.model_calls, 16);
+    assert_eq!(sub_totals.input_tokens, 1_600_000);
+    assert_eq!(sub_totals.cached_tokens, 1_430_000);
+    assert_eq!(sub_totals.output_tokens, 25_000);
+    assert_eq!(sub_totals.reasoning_tokens, 9_000);
+
+    let mut parent_meta = SessionMeta::default();
+    parent_meta.turn = 3;
+    parent_meta.model_calls = 3;
+    parent_meta.input_tokens = 400_000;
+    parent_meta.output_tokens = 5_000;
+    parent_meta.last_context_tokens = 50_000;
+    let agg = aggregate_session_meta(&parent_dir, &parent_meta);
+    assert_eq!(agg.turn, 3, "parent turn count stays main-agent scoped");
+    assert_eq!(agg.last_context_tokens, 50_000, "context stays parent scoped");
+    assert_eq!(agg.model_calls, 19);
+    assert_eq!(agg.input_tokens, 2_000_000);
+    assert_eq!(agg.output_tokens, 30_000);
+    assert_eq!(agg.reasoning_tokens, 9_000);
+
+    // Run a real parent turn: parent round reports in=400k, out=5k, so [harness] meter and
+    // TurnOutcome must report aggregated total in=2.0M, out=30k (parent + 3 subagents).
+    let srv = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 4096];
+        let _ = sock.read(&mut buf).await;
+        let response_obj = json!({
+            "id": "resp-agg-1",
+            "status": "completed",
+            "output": [{
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "All done."}]
+            }],
+            "usage": {
+                "input_tokens": 400_000,
+                "output_tokens": 5_000,
+                "total_tokens": 405_000
+            }
+        });
+        let sse = format!(
+            "data: {}\n\ndata: [DONE]\n\n",
+            json!({"type": "response.completed", "response": response_obj})
+        );
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            sse.len(),
+            sse
+        );
+        let _ = sock.write_all(resp.as_bytes()).await;
+        let _ = sock.shutdown().await;
+    });
+
+    let mut agent =
+        FreehandAgent::open_with_mode(parent_dir.clone(), ep, SessionMode::Prong).unwrap();
+    let mut meters = Vec::new();
+    let outcome = agent
+        .run_user_turn("status?", None, CancellationToken::new(), |ev| {
+            if let FreehandEvent::Meter(m) = ev {
+                meters.push(m);
+            }
+        })
+        .await
+        .unwrap();
+    srv.await.unwrap();
+
+    assert_eq!(outcome.input_tokens, 2_000_000);
+    assert_eq!(outcome.output_tokens, 30_000);
+    assert!(
+        meters.iter().any(|m| m.contains("total in 2M out 30k")),
+        "harness meter must include persisted subagent tokens: {meters:?}"
+    );
+    // Parent's own meta.json must stay parent-only so repeated reads never double-count.
+    assert_eq!(agent.meta.input_tokens, 400_000);
+    assert_eq!(agent.meta.output_tokens, 5_000);
+}
