@@ -1352,8 +1352,8 @@ pub(crate) async fn handle_prompt(
                     session_id: fh_guard.session_id.clone(),
                     reply: String::new(),
                     turns_total: fh_guard.meta.turn,
-                    input_tokens: fh_guard.meta.input_tokens,
-                    output_tokens: fh_guard.meta.output_tokens,
+                    input_tokens: usage.totals.input_tokens,
+                    output_tokens: usage.totals.output_tokens,
                     last_context_tokens: fh_guard.meta.last_context_tokens,
                     transcript_edits: fh_guard.meta.transcript_edits,
                     hit_max_rounds: false,
@@ -1688,16 +1688,18 @@ async fn handle_ext_session_list(
 
 fn build_prompt_usage_from_meta(
     meta: &crate::freehand::store::SessionMeta,
+    session_dir: &std::path::Path,
     model: &str,
 ) -> PromptUsage {
+    let agg = crate::freehand::store::aggregate_session_meta(session_dir, meta);
     let totals = PromptUsageModel {
-        input_tokens: meta.input_tokens,
-        output_tokens: meta.output_tokens,
-        total_tokens: meta.input_tokens + meta.output_tokens,
-        cached_read_tokens: meta.cached_tokens,
-        cache_creation_tokens: meta.cache_write_tokens,
-        reasoning_tokens: meta.reasoning_tokens,
-        model_calls: meta.model_calls,
+        input_tokens: agg.input_tokens,
+        output_tokens: agg.output_tokens,
+        total_tokens: agg.input_tokens.saturating_add(agg.output_tokens),
+        cached_read_tokens: agg.cached_tokens,
+        cache_creation_tokens: agg.cache_write_tokens,
+        reasoning_tokens: agg.reasoning_tokens,
+        model_calls: agg.model_calls,
         ..Default::default()
     };
     let mut model_usage = indexmap::IndexMap::new();
@@ -1713,7 +1715,7 @@ fn build_prompt_usage_from_meta(
 }
 
 fn build_prompt_usage(fh: &FreehandAgent) -> PromptUsage {
-    build_prompt_usage_from_meta(&fh.meta, &fh.endpoint.model)
+    build_prompt_usage_from_meta(&fh.meta, &fh.session_dir, &fh.endpoint.model)
 }
 
 async fn handle_ext_session_info(
@@ -1830,7 +1832,7 @@ async fn handle_ext_session_usage(
                 build_prompt_usage(&fh)
             } else if let Some(live) = agent.freehand_host.get_live_meta(&sid) {
                 let meta = crate::freehand::store::read_meta(&live.session_dir);
-                build_prompt_usage_from_meta(&meta, &live.endpoint.model)
+                build_prompt_usage_from_meta(&meta, &live.session_dir, &live.endpoint.model)
             } else {
                 let fh = handle.lock().await;
                 build_prompt_usage(&fh)

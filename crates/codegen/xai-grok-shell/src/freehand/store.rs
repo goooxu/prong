@@ -507,6 +507,90 @@ pub fn read_meta(session_dir: &Path) -> SessionMeta {
     read_meta_checked(session_dir).unwrap_or_default()
 }
 
+/// Aggregated token & call counters across persisted child subagents under
+/// `<session_dir>/subagents/<subagent_id>/.state/meta.json` (including nested subagents).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct SubagentUsageTotals {
+    pub subagent_count: usize,
+    pub model_calls: u64,
+    pub input_tokens: u64,
+    pub cached_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub output_tokens: u64,
+    pub reasoning_tokens: u64,
+    pub total_tokens: u64,
+}
+
+fn accumulate_subagent_usage(session_dir: &Path, depth: usize, totals: &mut SubagentUsageTotals) {
+    const MAX_SUBAGENT_TREE_DEPTH: usize = 8;
+    if depth >= MAX_SUBAGENT_TREE_DEPTH {
+        return;
+    }
+    let sub_root = session_dir.join("subagents");
+    let Ok(entries) = fs::read_dir(&sub_root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_dir() {
+            continue;
+        }
+        let child_dir = entry.path();
+        if let Some(child_meta) = read_meta_checked(&child_dir) {
+            totals.subagent_count += 1;
+            totals.model_calls = totals.model_calls.saturating_add(child_meta.model_calls);
+            totals.input_tokens = totals.input_tokens.saturating_add(child_meta.input_tokens);
+            totals.cached_tokens = totals.cached_tokens.saturating_add(child_meta.cached_tokens);
+            totals.cache_write_tokens = totals
+                .cache_write_tokens
+                .saturating_add(child_meta.cache_write_tokens);
+            totals.output_tokens = totals.output_tokens.saturating_add(child_meta.output_tokens);
+            totals.reasoning_tokens = totals
+                .reasoning_tokens
+                .saturating_add(child_meta.reasoning_tokens);
+            let child_total = if child_meta.total_tokens > 0 {
+                child_meta.total_tokens
+            } else {
+                child_meta
+                    .input_tokens
+                    .saturating_add(child_meta.output_tokens)
+            };
+            totals.total_tokens = totals.total_tokens.saturating_add(child_total);
+        }
+        accumulate_subagent_usage(&child_dir, depth + 1, totals);
+    }
+}
+
+/// Sum persisted token usage across all child subagents of `session_dir` (recursively).
+/// Because each subagent writes only its own `.state/meta.json` (and `task(resume_from=...)`
+/// starts a fresh `meta.json` at zero), summing the tree never double-counts.
+pub fn read_subagent_usage_totals(session_dir: &Path) -> SubagentUsageTotals {
+    let mut totals = SubagentUsageTotals::default();
+    accumulate_subagent_usage(session_dir, 0, &mut totals);
+    totals
+}
+
+/// Combine a parent session's own [`SessionMeta`] with all persisted child subagent spend,
+/// preserving parent-scoped fields (`turn`, `last_context_tokens`, `status`, etc.).
+pub fn aggregate_session_meta(session_dir: &Path, parent_meta: &SessionMeta) -> SessionMeta {
+    let sub = read_subagent_usage_totals(session_dir);
+    let mut agg = parent_meta.clone();
+    agg.model_calls = agg.model_calls.saturating_add(sub.model_calls);
+    agg.input_tokens = agg.input_tokens.saturating_add(sub.input_tokens);
+    agg.cached_tokens = agg.cached_tokens.saturating_add(sub.cached_tokens);
+    agg.cache_write_tokens = agg
+        .cache_write_tokens
+        .saturating_add(sub.cache_write_tokens);
+    agg.output_tokens = agg.output_tokens.saturating_add(sub.output_tokens);
+    agg.reasoning_tokens = agg.reasoning_tokens.saturating_add(sub.reasoning_tokens);
+    agg.total_tokens = agg
+        .input_tokens
+        .saturating_add(agg.output_tokens);
+    agg
+}
+
 pub fn read_messages(session_dir: &Path) -> Vec<UserMessageRecord> {
     fs::read_to_string(session_dir.join("messages.json"))
         .ok()
